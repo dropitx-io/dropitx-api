@@ -33,6 +33,7 @@ class ApiKeyAuth:
     user_id: str
     key_id: str
     team_id: str | None = None
+    key_name: str | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -128,7 +129,7 @@ async def get_api_key(request: Request) -> ApiKeyAuth:
         client = get_admin_client()
         resp = await asyncio.to_thread(
             lambda: client.table("api_keys")
-            .select("id, user_id, team_id, revoked_at")
+            .select("id, user_id, team_id, name, revoked_at")
             .eq("key_hash", key_hash)
             .execute(),
         )
@@ -162,6 +163,7 @@ async def get_api_key(request: Request) -> ApiKeyAuth:
             user_id=row["user_id"],
             key_id=row["id"],
             team_id=team_id,
+            key_name=row.get("name"),
         )
 
     except HTTPException:
