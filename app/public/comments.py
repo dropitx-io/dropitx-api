@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
 from app.dependencies import User, get_client_ip, get_optional_user
+from app.public.comment_access import check_parent, load_comment_share, resolve_commenter
 from core.rate_limit import check_upload_rate_limit, rate_limit_exceeded
 from core.supabase import get_admin_client
 
@@ -18,14 +19,14 @@ router = APIRouter()
 
 
 class CommentCreate(BaseModel):
-    """Request to add a comment."""
+    """Request to add a comment. ``author_name`` is used only for an anonymous caller."""
     author_name: str = Field(default="Anonymous", max_length=100)
     content: str = Field(..., min_length=1, max_length=5000)
     parent_id: str | None = None
 
 
 class CommentResponse(BaseModel):
-    """A single comment."""
+    """A single comment. ``verified`` means the server knows who wrote it (``user_id`` is set)."""
     id: str
     share_slug: str
     author_name: str
@@ -33,6 +34,20 @@ class CommentResponse(BaseModel):
     created_at: str
     user_id: str | None = None
     parent_id: str | None = None
+    verified: bool = False
+
+    @classmethod
+    def from_row(cls, row: dict) -> "CommentResponse":
+        return cls(
+            id=str(row["id"]),
+            share_slug=row["share_slug"],
+            author_name=row["author_name"],
+            content=row["content"],
+            created_at=str(row["created_at"]),
+            user_id=row.get("user_id"),
+            parent_id=str(row["parent_id"]) if row.get("parent_id") else None,
+            verified=row.get("user_id") is not None,
+        )
 
 
 class CommentListResponse(BaseModel):
@@ -46,27 +61,20 @@ class CommentListResponse(BaseModel):
 @router.get("/{slug}/comments", response_model=CommentListResponse, tags=["Comments"])
 async def list_comments(
     slug: str,
+    request: Request,
     page: int = Query(default=1, ge=1),
     per_page: int = Query(default=20, ge=1, le=100),
+    user: User | None = Depends(get_optional_user),
 ):
-    """List comments for a share (paginated)."""
+    """List comments for a share (paginated, newest first).
+
+    Comments follow the share: a private share needs its owner, and a password share
+    needs the password in the `X-Share-Password` header (the owner needs none).
+    """
+    commenter = await resolve_commenter(request, user)
+    await load_comment_share(slug, request, commenter.viewer)
+
     client = get_admin_client()
-
-    # Verify share exists
-    try:
-        share_resp = await asyncio.to_thread(
-            lambda: client.table("shares")
-            .select("slug")
-            .eq("slug", slug)
-            .execute()
-        )
-    except Exception as exc:
-        logger.error("Failed to verify slug for comments: %s", exc)
-        raise HTTPException(status_code=500, detail="Failed to load comments") from exc
-
-    if not share_resp.data:
-        raise HTTPException(status_code=404, detail="Share not found")
-
     offset = (page - 1) * per_page
 
     try:
@@ -82,25 +90,9 @@ async def list_comments(
         logger.error("Failed to fetch comments: %s", exc)
         raise HTTPException(status_code=500, detail="Failed to load comments") from exc
 
-    rows = resp.data or []
-    total = resp.count or 0
-
-    comments = [
-        CommentResponse(
-            id=r["id"],
-            share_slug=r["share_slug"],
-            author_name=r["author_name"],
-            content=r["content"],
-            created_at=r["created_at"],
-            user_id=r.get("user_id"),
-            parent_id=r.get("parent_id"),
-        )
-        for r in rows
-    ]
-
     return CommentListResponse(
-        comments=comments,
-        total=total,
+        comments=[CommentResponse.from_row(r) for r in resp.data or []],
+        total=resp.count or 0,
         page=page,
         per_page=per_page,
     )
@@ -113,39 +105,31 @@ async def add_comment(
     request: Request,
     user: User | None = Depends(get_optional_user),
 ):
-    """Add a comment to a share. Rate limited."""
-    # Rate limit
+    """Add a comment to a share. Rate limited.
+
+    A caller authenticated by session or API key is the author: the server sets
+    ``author_name`` (the key's name, or the profile's display name) and ignores the
+    body's. An API key that does not validate is a 401. Access follows the share, as
+    for listing: a password share needs the `X-Share-Password` header.
+    """
     ip = get_client_ip(request)
     rate = await asyncio.to_thread(check_upload_rate_limit, ip)
     if not rate.success:
         raise rate_limit_exceeded(rate)
 
-    client = get_admin_client()
+    commenter = await resolve_commenter(request, user)
+    await load_comment_share(slug, request, commenter.viewer)
+    await check_parent(slug, body.parent_id)
 
-    # Verify share exists
-    try:
-        share_resp = await asyncio.to_thread(
-            lambda: client.table("shares")
-            .select("slug")
-            .eq("slug", slug)
-            .execute()
-        )
-    except Exception as exc:
-        logger.error("Failed to verify slug for comment: %s", exc)
-        raise HTTPException(status_code=500, detail="Failed to add comment") from exc
-
-    if not share_resp.data:
-        raise HTTPException(status_code=404, detail="Share not found")
-
-    # Insert comment
     comment_data = {
         "share_slug": slug,
-        "user_id": user.id if user else None,
-        "author_name": body.author_name,
+        "user_id": commenter.user_id,
+        "author_name": commenter.author_name or body.author_name,
         "content": body.content,
         "parent_id": body.parent_id,
     }
 
+    client = get_admin_client()
     try:
         resp = await asyncio.to_thread(
             lambda: client.table("share_comments")
@@ -156,14 +140,6 @@ async def add_comment(
         logger.error("Failed to insert comment: %s", exc)
         raise HTTPException(status_code=500, detail="Failed to add comment") from exc
 
-    row = resp.data[0] if resp.data else {}
-
-    return CommentResponse(
-        id=row.get("id", ""),
-        share_slug=slug,
-        author_name=body.author_name,
-        content=body.content,
-        created_at=row.get("created_at", ""),
-        user_id=user.id if user else None,
-        parent_id=body.parent_id,
-    )
+    if not resp.data:
+        raise HTTPException(status_code=500, detail="Failed to add comment")
+    return CommentResponse.from_row(resp.data[0])
