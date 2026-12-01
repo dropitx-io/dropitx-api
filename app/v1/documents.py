@@ -19,6 +19,7 @@ from app.v1.document_helpers import (
     fetch_listing_content,
     find_document,
     infer_mime,
+    storage_content_type,
     team_key_may_read,
 )
 from core.nanoid import generate_delete_token, generate_slug
@@ -141,7 +142,7 @@ async def create_document(
             lambda: client.storage.from_(_STORAGE_BUCKET).upload(
                 path=storage_path,
                 file=body.content.encode("utf-8"),
-                file_options={"content-type": infer_mime(body.filename)},
+                file_options={"content-type": storage_content_type(body.filename)},
             ),
         )
     except Exception as exc:
@@ -313,6 +314,7 @@ async def update_document(
         update_data["file_size"] = len(body.content.encode("utf-8"))
     if body.filename is not None:
         update_data["filename"] = body.filename
+        update_data["mime_type"] = infer_mime(body.filename)
     if body.title is not None:
         update_data["title"] = body.title
     if body.is_private is not None:
@@ -328,7 +330,7 @@ async def update_document(
                 lambda: client.storage.from_(bucket_for(row)).update(
                     path=row["storage_path"],
                     file=body.content.encode("utf-8"),
-                    file_options={"content-type": infer_mime(
+                    file_options={"content-type": storage_content_type(
                         update_data.get("filename", row.get("filename")),
                     )},
                 ),
