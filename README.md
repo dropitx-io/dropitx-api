@@ -173,7 +173,7 @@ Interactive Swagger docs at `/docs`, ReDoc at `/redoc`.
 | `POST` | `/api/v1/documents` | Create document |
 | `GET` | `/api/v1/documents` | List documents (paginated) |
 | `GET` | `/api/v1/documents/{slug}` | Get document |
-| `PATCH` | `/api/v1/documents/{slug}` | Update document |
+| `PATCH` | `/api/v1/documents/{slug}` | Update document. Every update moves `revision` on by one; send `expected_revision` (body) or `If-Match: "r<n>"` to get 409 `revision_conflict` instead of overwriting a newer edit |
 | `DELETE` | `/api/v1/documents/{slug}` | Delete document |
 
 ### JWT Endpoints — API Key Management

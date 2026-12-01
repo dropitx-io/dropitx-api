@@ -6,7 +6,7 @@ import asyncio
 import logging
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response
 from pydantic import BaseModel, Field
 
 from app.dashboard.team_helpers import record_share_removed, record_team_event
@@ -14,13 +14,19 @@ from app.dependencies import ApiKeyAuth, get_api_key
 from app.v1.document_helpers import (
     bucket_for,
     content_is_gone,
+    current_revision,
+    etag_for,
+    expected_revision_from,
     extract_plain_text,
     fetch_content,
     fetch_listing_content,
     find_document,
     infer_mime,
+    revision_conflict,
     storage_content_type,
+    swap_revision,
     team_key_may_read,
+    undo_swap,
 )
 from core.nanoid import generate_delete_token, generate_slug
 from core.supabase import get_admin_client
@@ -61,6 +67,8 @@ class DocumentUpdate(BaseModel):
     # E2E encryption (when updating encrypted content)
     encryption_iv: str | None = None
     encryption_salt: str | None = None
+    # Optimistic concurrency: the revision the caller read. A different current revision is a 409.
+    expected_revision: int | None = Field(default=None, ge=1)
 
 
 class DocumentResponse(BaseModel):
@@ -73,6 +81,8 @@ class DocumentResponse(BaseModel):
     view_count: int = 0
     created_at: datetime
     updated_at: datetime
+    # Number of the current content; moves on with every PATCH or restore
+    revision: int = 1
     # E2E encryption
     encrypted: bool = False
     encryption_iv: str | None = None
@@ -97,6 +107,7 @@ def _to_response(row: dict, content: str) -> DocumentResponse:
         view_count=row.get("view_count", 0),
         created_at=row["created_at"],
         updated_at=row["updated_at"],
+        revision=row.get("revision", 1),
         encrypted=row.get("encrypted", False),
         encryption_iv=row.get("encryption_iv"),
         encryption_salt=row.get("encryption_salt"),
@@ -127,6 +138,7 @@ def _compute_expires_at(expires_in: int | None) -> str | None:
 @router.post("", response_model=DocumentResponse, status_code=201, summary="Create document")
 async def create_document(
     body: DocumentCreate,
+    response: Response,
     auth: ApiKeyAuth = Depends(get_api_key),
 ) -> DocumentResponse:
     """Create a new document owned by the API key holder."""
@@ -203,6 +215,7 @@ async def create_document(
                 "share_id": share_row["id"], "slug": slug,
             })
 
+    response.headers["ETag"] = etag_for(share_row)
     return _to_response(share_row, body.content)
 
 
@@ -254,6 +267,7 @@ async def list_documents(
 @router.get("/{slug}", response_model=DocumentResponse, summary="Get document by slug")
 async def get_document(
     slug: str,
+    response: Response,
     auth: ApiKeyAuth = Depends(get_api_key),
 ) -> DocumentResponse:
     """Get a single document by slug."""
@@ -273,6 +287,7 @@ async def get_document(
         raise HTTPException(status_code=410, detail="Document has been burned")
 
     content = await fetch_content(client, row, binary_as_empty=True)
+    response.headers["ETag"] = etag_for(row)
     return _to_response(row, content)
 
 
@@ -280,52 +295,80 @@ async def get_document(
 async def update_document(
     slug: str,
     body: DocumentUpdate,
+    response: Response,
+    if_match: str | None = Header(default=None),
     auth: ApiKeyAuth = Depends(get_api_key),
 ) -> DocumentResponse:
     """Update an existing document. Saves a revision before updating.
 
     A team key may edit an open team share but never reads or changes a private or
     password-protected one, nor a share's privacy.
+
+    Every successful update moves the document's `revision` on by one. When the caller
+    states the revision it read (`expected_revision` in the body, or `If-Match: "r<n>"`)
+    and the document has moved on, nothing is written and the answer is 409
+    `revision_conflict` with the `current_revision`. Without a precondition the update
+    is last-writer-wins, as before.
     """
     if not body.content and body.filename is None and body.title is None and body.is_private is None:
         raise HTTPException(status_code=400, detail="No fields to update")
 
+    expected = expected_revision_from(body.expected_revision, if_match)
     client = get_admin_client()
-    row = await find_document(client, slug, auth, for_content=True)
-    if auth.team_id is not None and body.is_private is not None:
-        raise HTTPException(status_code=403, detail="Team keys cannot change a document's privacy")
 
-    # Save current state as a revision before updating
-    if body.content:
-        from app.v1.revisions import save_revision
-        current_content = await fetch_content(client, row)
-        await save_revision(
-            row["id"],
-            current_content,
-            filename=row.get("filename"),
-            title=row.get("title"),
-        )
+    # A write without a precondition that loses the compare-and-swap re-reads once and
+    # tries again, so old clients keep last-writer-wins without corrupting the counter.
+    attempts = 1 if expected is not None else 2
+    for attempt in range(attempts):
+        row = await find_document(client, slug, auth, for_content=True)
+        if auth.team_id is not None and body.is_private is not None:
+            raise HTTPException(status_code=403, detail="Team keys cannot change a document's privacy")
+        if expected is not None and expected != row["revision"]:
+            raise revision_conflict(row["revision"])
 
-    update_data: dict = {}
-    if body.content:
-        update_data["content_text"] = extract_plain_text(
-            body.content, body.filename or row.get("filename"),
-        )
-        update_data["file_size"] = len(body.content.encode("utf-8"))
-    if body.filename is not None:
-        update_data["filename"] = body.filename
-        update_data["mime_type"] = infer_mime(body.filename)
-    if body.title is not None:
-        update_data["title"] = body.title
-    if body.is_private is not None:
-        update_data["is_private"] = body.is_private
-    if body.encryption_iv is not None:
-        update_data["encryption_iv"] = body.encryption_iv
-    if body.encryption_salt is not None:
-        update_data["encryption_salt"] = body.encryption_salt
-
-    try:
+        # Save the content being replaced as a snapshot of its own revision number
         if body.content:
+            from app.v1.revisions import save_revision
+            current_content = await fetch_content(client, row)
+            await save_revision(
+                row["id"],
+                current_content,
+                revision=row["revision"],
+                filename=row.get("filename"),
+                title=row.get("title"),
+            )
+
+        update_data: dict = {}
+        if body.content:
+            update_data["content_text"] = extract_plain_text(
+                body.content, body.filename or row.get("filename"),
+            )
+            update_data["file_size"] = len(body.content.encode("utf-8"))
+        if body.filename is not None:
+            update_data["filename"] = body.filename
+            update_data["mime_type"] = infer_mime(body.filename)
+        if body.title is not None:
+            update_data["title"] = body.title
+        if body.is_private is not None:
+            update_data["is_private"] = body.is_private
+        if body.encryption_iv is not None:
+            update_data["encryption_iv"] = body.encryption_iv
+        if body.encryption_salt is not None:
+            update_data["encryption_salt"] = body.encryption_salt
+
+        # Claim the next revision on the row first, then write the object.
+        try:
+            updated = await swap_revision(client, row, update_data)
+        except Exception as exc:
+            logger.error("Document update failed for %s: %s", slug, exc)
+            raise HTTPException(status_code=500, detail="Failed to update document") from exc
+        if updated is not None:
+            break
+        if attempt == attempts - 1:
+            raise revision_conflict(await current_revision(client, row["id"]))
+
+    if body.content:
+        try:
             await asyncio.to_thread(
                 lambda: client.storage.from_(bucket_for(row)).update(
                     path=row["storage_path"],
@@ -335,16 +378,13 @@ async def update_document(
                     )},
                 ),
             )
-
-        resp = await asyncio.to_thread(
-            lambda: client.table("shares").update(update_data).eq("id", row["id"]).execute(),
-        )
-        updated = resp.data[0]
-    except Exception as exc:
-        logger.error("Document update failed for %s: %s", slug, exc)
-        raise HTTPException(status_code=500, detail="Failed to update document") from exc
+        except Exception as exc:
+            logger.error("Document storage update failed for %s: %s", slug, exc)
+            await undo_swap(client, row, updated, update_data)
+            raise HTTPException(status_code=500, detail="Failed to update document") from exc
 
     final_content = body.content if body.content else await fetch_content(client, row)
+    response.headers["ETag"] = etag_for(updated)
     return _to_response(updated, final_content)
 
 

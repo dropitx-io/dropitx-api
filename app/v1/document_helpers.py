@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from datetime import datetime, timezone
 
 from fastapi import HTTPException
@@ -143,3 +144,88 @@ async def fetch_listing_content(client, row: dict) -> str:
     except HTTPException:
         logger.warning("Listing document %s without content", row.get("slug"))
         return ""
+
+
+# ---------------------------------------------------------------------------
+# Optimistic concurrency (G5)
+# ---------------------------------------------------------------------------
+
+_IF_MATCH = re.compile(r'^(?:W/)?"?r(\d+)"?$')
+
+
+def expected_revision_from(body_value: int | None, if_match: str | None) -> int | None:
+    """The revision the caller says it read: the body field wins over `If-Match: "r<n>"`.
+
+    `If-Match: *` states no revision. Anything else that is not `"r<n>"` is a 400, so a
+    typo never turns into an unchecked write.
+    """
+    if body_value is not None:
+        return body_value
+    if if_match is None or if_match.strip() == "*":
+        return None
+    match = _IF_MATCH.match(if_match.strip())
+    if not match:
+        raise HTTPException(status_code=400, detail='If-Match must look like "r<revision>"')
+    return int(match.group(1))
+
+
+def revision_conflict(current_revision: int | None) -> HTTPException:
+    """409 for a write that was based on a revision the document has moved past."""
+    return HTTPException(
+        status_code=409,
+        detail={"code": "revision_conflict", "current_revision": current_revision},
+    )
+
+
+def etag_for(row: dict) -> str:
+    return f'"r{row.get("revision", 1)}"'
+
+
+async def current_revision(client, share_id: str) -> int | None:
+    """The revision stored on the row right now (None when the share is gone)."""
+    resp = await asyncio.to_thread(
+        lambda: client.table("shares").select("revision").eq("id", share_id).execute(),
+    )
+    rows = resp.data or []
+    return rows[0]["revision"] if rows else None
+
+
+# Columns a document write may change together with the revision. A literal set so the
+# schema inventory test can check every name against infra/init.
+_SWAPPABLE = (
+    "content_text", "file_size", "filename", "mime_type", "title", "is_private",
+    "encryption_iv", "encryption_salt",
+)
+
+
+async def swap_revision(client, row: dict, values: dict) -> dict | None:
+    """Compare-and-swap: write `values` and move the revision on, only if the row is still
+    at `row["revision"]`. Returns the updated row, or None when another writer got there first."""
+    revision = row["revision"]
+    payload = {k: v for k, v in values.items() if k in _SWAPPABLE}
+    payload["revision"] = revision + 1
+    resp = await asyncio.to_thread(
+        lambda: client.table("shares")
+        .update(payload)
+        .eq("id", row["id"])
+        .eq("revision", revision)
+        .execute(),
+    )
+    rows = resp.data or []
+    return rows[0] if rows else None
+
+
+async def undo_swap(client, row: dict, updated: dict, values: dict) -> None:
+    """Best effort: put the row back as it was when the storage write that followed failed."""
+    previous = {k: row.get(k) for k in values if k in _SWAPPABLE}
+    previous["revision"] = row["revision"]
+    try:
+        await asyncio.to_thread(
+            lambda: client.table("shares")
+            .update(previous)
+            .eq("id", row["id"])
+            .eq("revision", updated["revision"])
+            .execute(),
+        )
+    except Exception:
+        logger.error("Could not roll back share %s to revision %s", row.get("slug"), row["revision"], exc_info=True)
