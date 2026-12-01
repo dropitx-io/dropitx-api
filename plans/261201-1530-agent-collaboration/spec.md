@@ -46,10 +46,10 @@ New helper `app/public/comment_access.py::load_comment_share(slug, request, view
 3. Private and the viewer may not view it (`can_view_share`) → 404, identical body to a missing slug.
 4. Password-protected and the viewer is not the owner:
    - header `X-Share-Password` absent → **401** `{"detail": "Password required"}`;
-   - wrong password → 401 `Incorrect password`, counted by `check_password_rate_limit(ip, slug)` (429 after the limit, as `/unlock`).
+   - wrong password → 401 `Incorrect password`. Only wrong passwords count toward `check_password_rate_limit(ip, slug)` (429 after the limit), as `/download` does, so an agent polling with the right password is never locked out.
 5. Burned share / consumed one-time download: comments stay readable by those who may view the share (the conversation outlives the content).
 
-"Viewer" is the identity resolved in G2 (Firebase user, or the owner of an API key). A **team** key views a share only if the share is in that team and is neither private nor password-protected (the existing `team_key_may_read` rule).
+"Viewer" is the identity resolved in G2 (Firebase user, or the owner of a personal API key). A **team** key is a viewer that owns nothing: it never sees a private share and needs the password for a password share, like any non-owner.
 
 Frontend companion: after a successful unlock the share page passes the password it already holds to the comments section, which sends it as `X-Share-Password` on list and post.
 
@@ -66,7 +66,7 @@ Identity resolution for `GET` and `POST /api/shares/{slug}/comments` (`resolve_c
 On `POST`:
 
 - Authenticated: `user_id` = the user (key owner for a key). `author_name` is set by the server and the body value is ignored: for an API key, the key's `name` (for example `claude-code`); for a web user, `user_profiles.display_name`, else `username`, else `"User"`.
-- Anonymous: allowed only where an anonymous viewer may see the share (public, no password); `author_name` from the body (default `Anonymous`).
+- Anonymous: allowed wherever an anonymous viewer may see the share (public, or a password share with the right `X-Share-Password`); `author_name` from the body (default `Anonymous`).
 - `parent_id`, when present, must be a comment of the **same** share → else 400 `Invalid parent_id`.
 - The response and the list items gain `verified: bool` (`user_id is not null`). Agents treat an unverified comment as a label someone typed.
 
