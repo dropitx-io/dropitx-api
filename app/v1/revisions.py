@@ -9,7 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
 
 from app.dependencies import ApiKeyAuth, get_api_key
-from app.v1.document_helpers import bucket_for, find_document, fetch_content, infer_mime
+from app.v1.document_helpers import bucket_for, find_document, fetch_content, infer_mime, storage_content_type
 from models.share import ShareRevision, RevisionListResponse
 from core.supabase import get_admin_client
 
@@ -192,7 +192,9 @@ async def restore_revision(
             lambda: client.storage.from_(bucket_for(row)).update(
                 path=row["storage_path"],
                 file=restored_content.encode("utf-8"),
-                file_options={"content-type": infer_mime(row.get("filename"))},
+                file_options={"content-type": storage_content_type(
+                    rev_row.get("filename") or row.get("filename"),
+                )},
             ),
         )
     except Exception as exc:
@@ -209,14 +211,17 @@ async def restore_revision(
         plain_text = extract_text_from_markdown(restored_content)
 
     new_title = rev_row.get("title") or row.get("title")
+    restored_meta = {
+        "content_text": plain_text[:5000],
+        "file_size": len(restored_content.encode("utf-8")),
+        "title": new_title,
+        "filename": filename,
+    }
+    if filename != row.get("filename"):
+        restored_meta["mime_type"] = infer_mime(filename)
     try:
         await asyncio.to_thread(
-            lambda: client.table("shares").update({
-                "content_text": plain_text[:5000],
-                "file_size": len(restored_content.encode("utf-8")),
-                "title": new_title,
-                "filename": filename,
-            }).eq("id", share_id).execute(),
+            lambda: client.table("shares").update(restored_meta).eq("id", share_id).execute(),
         )
     except Exception as exc:
         logger.error("DB update failed during restore: %s", exc)

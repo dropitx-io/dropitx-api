@@ -15,7 +15,7 @@ logger = logging.getLogger(__name__)
 
 _STORAGE_BUCKET = "shares"
 _UPLOAD_BUCKET = "html-files"
-_MIME_TEXT = "text/plain; charset=utf-8"
+_MIME_TEXT = "text/plain"
 
 
 def extract_plain_text(content: str, filename: str | None) -> str:
@@ -26,15 +26,20 @@ def extract_plain_text(content: str, filename: str | None) -> str:
 
 
 def infer_mime(filename: str | None) -> str:
-    """Infer MIME type from filename extension."""
+    """Bare media type for a filename, as stored in `shares.mime_type` (no parameters)."""
     if not filename:
         return _MIME_TEXT
     low = filename.lower()
     if low.endswith(".html") or low.endswith(".htm"):
-        return "text/html; charset=utf-8"
+        return "text/html"
     if low.endswith(".md") or low.endswith(".markdown"):
-        return "text/markdown; charset=utf-8"
+        return "text/markdown"
     return _MIME_TEXT
+
+
+def storage_content_type(filename: str | None) -> str:
+    """Content-Type of the stored object: the media type plus its UTF-8 charset."""
+    return f"{infer_mime(filename)}; charset=utf-8"
 
 
 def team_key_may_read(row: dict, auth: ApiKeyAuth) -> bool:
