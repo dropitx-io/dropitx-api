@@ -61,6 +61,14 @@ class Seed:
         self.users.append(uid)
         return User(id=uid, email=f"{uid}@example.com")
 
+    def username(self, user: User, name: str | None = None) -> str:
+        """Give `user` a public profile name (removed with the user)."""
+        name = name or f"u{uuid.uuid4().hex[:10]}"
+        self.db.table("user_profiles").insert(
+            {"user_id": user.id, "username": name, "display_name": name.title()}
+        ).execute()
+        return name
+
     def share(self, owner: User, *, body: str = PRIVATE_BODY, **overrides) -> dict:
         slug = f"acl-{uuid.uuid4().hex[:12]}"
         path = f"shares/{slug}.html"
