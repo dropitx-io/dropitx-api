@@ -7,7 +7,7 @@ import logging
 from dataclasses import dataclass
 
 import httpx
-from fastapi import Request
+from fastapi import Depends, Request
 from fastapi.exceptions import HTTPException
 
 from core.security import verify_firebase_jwt, hash_api_key
@@ -34,6 +34,11 @@ class ApiKeyAuth:
     key_id: str
     team_id: str | None = None
     key_name: str | None = None
+    # Empty means every scope: keys created before scopes existed keep full access.
+    scopes: tuple[str, ...] = ()
+
+    def allows(self, scope: str) -> bool:
+        return not self.scopes or scope in self.scopes
 
 
 # ---------------------------------------------------------------------------
@@ -129,7 +134,7 @@ async def get_api_key(request: Request) -> ApiKeyAuth:
         client = get_admin_client()
         resp = await asyncio.to_thread(
             lambda: client.table("api_keys")
-            .select("id, user_id, team_id, name, revoked_at")
+            .select("id, user_id, team_id, name, scopes, revoked_at")
             .eq("key_hash", key_hash)
             .execute(),
         )
@@ -164,6 +169,7 @@ async def get_api_key(request: Request) -> ApiKeyAuth:
             key_id=row["id"],
             team_id=team_id,
             key_name=row.get("name"),
+            scopes=tuple(row.get("scopes") or ()),
         )
 
     except HTTPException:
@@ -171,6 +177,24 @@ async def get_api_key(request: Request) -> ApiKeyAuth:
     except Exception as exc:
         logger.error("API key lookup failed: %s", exc)
         raise HTTPException(status_code=401, detail="API key validation failed") from exc
+
+
+def ensure_scope(auth: ApiKeyAuth, scope: str) -> None:
+    """403 `insufficient_scope` unless the key may do what `scope` names."""
+    if not auth.allows(scope):
+        raise HTTPException(
+            status_code=403, detail={"code": "insufficient_scope", "required": scope},
+        )
+
+
+def require_scope(scope: str):
+    """Dependency: a valid API key that holds `scope` (an empty scope list holds them all)."""
+
+    async def dependency(auth: ApiKeyAuth = Depends(get_api_key)) -> ApiKeyAuth:
+        ensure_scope(auth, scope)
+        return auth
+
+    return dependency
 
 
 async def _update_last_used(key_id: str) -> None:

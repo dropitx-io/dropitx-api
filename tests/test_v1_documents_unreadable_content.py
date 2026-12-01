@@ -13,8 +13,8 @@ from tests.conftest import PUBLIC_BODY
 CIPHERTEXT = b"\xb6\xff\x00\x13\x9c binary ciphertext \xfe"
 
 
-def _use_personal_key(user) -> None:
-    app.dependency_overrides[get_api_key] = lambda: ApiKeyAuth(user_id=user.id, key_id="k")
+def _use_personal_key(seed, user) -> None:
+    app.dependency_overrides[get_api_key] = lambda key=seed.key_auth(user): key
 
 
 def _encrypted_share(seed, owner) -> dict:
@@ -35,7 +35,7 @@ class TestListingWithUnreadableContent:
         owner = seed.user()
         readable = seed.share(owner, is_private=False, body=PUBLIC_BODY)
         encrypted = _encrypted_share(seed, owner)
-        _use_personal_key(owner)
+        _use_personal_key(seed, owner)
 
         resp = client.get("/api/v1/documents")
 
@@ -49,7 +49,7 @@ class TestListingWithUnreadableContent:
         owner = seed.user()
         readable = seed.share(owner, is_private=False, body=PUBLIC_BODY)
         gone = _missing_object_share(seed, owner)
-        _use_personal_key(owner)
+        _use_personal_key(seed, owner)
 
         resp = client.get("/api/v1/documents")
 
@@ -63,7 +63,7 @@ class TestListingWithUnreadableContent:
         readable = seed.share(owner, is_private=False, body=PUBLIC_BODY)
         missing = seed.share(owner, is_private=False)
         seed.db.storage.from_("html-files").remove([missing["storage_path"]])
-        _use_personal_key(owner)
+        _use_personal_key(seed, owner)
 
         resp = client.get("/api/v1/documents")
 
@@ -77,7 +77,7 @@ class TestGettingUnreadableContent:
     def test_an_encrypted_binary_document_is_returned_without_content(self, client, seed):
         owner = seed.user()
         encrypted = _encrypted_share(seed, owner)
-        _use_personal_key(owner)
+        _use_personal_key(seed, owner)
 
         resp = client.get(f"/api/v1/documents/{encrypted['slug']}")
 
@@ -88,7 +88,7 @@ class TestGettingUnreadableContent:
     def test_a_burned_document_is_gone(self, client, seed):
         owner = seed.user()
         gone = _missing_object_share(seed, owner)
-        _use_personal_key(owner)
+        _use_personal_key(seed, owner)
 
         resp = client.get(f"/api/v1/documents/{gone['slug']}")
 

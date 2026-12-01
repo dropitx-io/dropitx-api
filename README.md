@@ -172,7 +172,7 @@ Interactive Swagger docs at `/docs`, ReDoc at `/redoc`.
 |--------|------|-------------|
 | `POST` | `/api/v1/documents` | Create document |
 | `GET` | `/api/v1/documents` | List documents (paginated) |
-| `GET` | `/api/v1/documents/{slug}` | Get document |
+| `GET` | `/api/v1/documents/{slug}` | Get document (`updated_by` names the user and key that wrote the current content; each revision has an `author`) |
 | `PATCH` | `/api/v1/documents/{slug}` | Update document. Every update moves `revision` on by one; send `expected_revision` (body) or `If-Match: "r<n>"` to get 409 `revision_conflict` instead of overwriting a newer edit |
 | `DELETE` | `/api/v1/documents/{slug}` | Delete document |
 
@@ -180,7 +180,7 @@ Interactive Swagger docs at `/docs`, ReDoc at `/redoc`.
 
 | Method | Path | Description |
 |--------|------|-------------|
-| `POST` | `/api/v1/keys` | Create API key (returns raw key once) |
+| `POST` | `/api/v1/keys` | Create API key (returns raw key once). Optional `scopes`: any of `read`, `comment`, `write`, `delete`, `share`; empty (default) means all. A missing scope is 403 `insufficient_scope`; changing a document's `is_private` needs `share` |
 | `GET` | `/api/v1/keys` | List API keys (optionally filter by team) |
 | `DELETE` | `/api/v1/keys/{id}` | Revoke API key (soft delete) |
 

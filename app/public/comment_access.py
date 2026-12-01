@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 
 from fastapi import HTTPException, Request
 
-from app.dependencies import User, _extract_bearer, get_api_key, get_client_ip
+from app.dependencies import User, _extract_bearer, ensure_scope, get_api_key, get_client_ip
 from app.public._share_auth import can_view_share
 from core.rate_limit import check_password_rate_limit, rate_limit_exceeded
 from core.security import verify_password
@@ -49,11 +49,15 @@ class Commenter:
 ANONYMOUS = Commenter()
 
 
-async def resolve_commenter(request: Request, user: User | None) -> Commenter:
-    """Identify the caller. A `shk_`/`sht_` key that does not validate is a 401, never anonymous."""
+async def resolve_commenter(request: Request, user: User | None, scope: str = "read") -> Commenter:
+    """Identify the caller. A `shk_`/`sht_` key that does not validate is a 401, never anonymous.
+
+    A key must hold `scope` (`read` to list comments, `comment` to post one), else 403.
+    """
     token = _extract_bearer(request)
     if token and token.startswith(("shk_", "sht_")):
         auth = await get_api_key(request)
+        ensure_scope(auth, scope)
         return Commenter(
             user_id=auth.user_id,
             author_name=auth.key_name or "API key",

@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 # ---------------------------------------------------------------------------
@@ -212,6 +212,16 @@ class SearchResult(BaseModel):
 # Version History
 # ---------------------------------------------------------------------------
 
+class Author(BaseModel):
+    """Who wrote some content: the user, the API key they used and that key's name at the time.
+
+    All None for content written before authorship was recorded or through the web.
+    """
+    user_id: str | None = None
+    key_id: str | None = None
+    key_name: str | None = None
+
+
 class ShareRevision(BaseModel):
     """A single revision snapshot."""
     id: str
@@ -221,6 +231,19 @@ class ShareRevision(BaseModel):
     filename: str | None = None
     title: str | None = None
     created_at: datetime
+    # Author of the content this snapshot holds
+    author: Author = Field(default_factory=Author)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _author_from_columns(cls, data):
+        if isinstance(data, dict) and "author" not in data:
+            data = {**data, "author": Author(
+                user_id=data.get("author_user_id"),
+                key_id=data.get("author_key_id"),
+                key_name=data.get("author_key_name"),
+            )}
+        return data
 
 
 class RevisionListResponse(BaseModel):

@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from fastapi import HTTPException
 
 from app.dependencies import ApiKeyAuth
+from models.share import Author
 from core.extract_text import extract_text_from_html, extract_text_from_markdown
 
 logger = logging.getLogger(__name__)
@@ -181,6 +182,38 @@ def etag_for(row: dict) -> str:
     return f'"r{row.get("revision", 1)}"'
 
 
+# ---------------------------------------------------------------------------
+# Authorship (G7)
+# ---------------------------------------------------------------------------
+
+
+def writer_columns(auth: ApiKeyAuth) -> dict:
+    """`shares.updated_by_*` for content this key is writing now."""
+    return {
+        "updated_by_user_id": auth.user_id,
+        "updated_by_key_id": auth.key_id,
+        "updated_by_key_name": auth.key_name,
+    }
+
+
+def author_of(row: dict) -> Author:
+    """Who wrote the content a share row holds."""
+    return Author(
+        user_id=row.get("updated_by_user_id"),
+        key_id=row.get("updated_by_key_id"),
+        key_name=row.get("updated_by_key_name"),
+    )
+
+
+def snapshot_author(row: dict) -> dict:
+    """`share_revisions.author_*` for a snapshot of the content `row` holds: whoever wrote it."""
+    return {
+        "author_user_id": row.get("updated_by_user_id"),
+        "author_key_id": row.get("updated_by_key_id"),
+        "author_key_name": row.get("updated_by_key_name"),
+    }
+
+
 async def current_revision(client, share_id: str) -> int | None:
     """The revision stored on the row right now (None when the share is gone)."""
     resp = await asyncio.to_thread(
@@ -195,6 +228,7 @@ async def current_revision(client, share_id: str) -> int | None:
 _SWAPPABLE = (
     "content_text", "file_size", "filename", "mime_type", "title", "is_private",
     "encryption_iv", "encryption_salt",
+    "updated_by_user_id", "updated_by_key_id", "updated_by_key_name",
 )
 
 

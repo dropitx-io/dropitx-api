@@ -42,6 +42,7 @@ async def create_key(
         "key_prefix": key_prefix,
         "user_id": user.id,
         "team_id": body.team_id,
+        "scopes": body.scopes,
     }
 
     try:
@@ -58,6 +59,7 @@ async def create_key(
         name=row["name"],
         key_prefix=row["key_prefix"],
         team_id=row.get("team_id"),
+        scopes=row.get("scopes") or [],
         last_used_at=row.get("last_used_at"),
         created_at=row["created_at"],
         key=raw_key,
@@ -75,7 +77,7 @@ async def list_keys(
     try:
         query = (
             client.table("api_keys")
-            .select("id, name, key_prefix, team_id, last_used_at, created_at, revoked_at")
+            .select("id, name, key_prefix, team_id, scopes, last_used_at, created_at, revoked_at")
             .eq("user_id", user.id)
             .is_("revoked_at", "null")
         )
@@ -94,6 +96,7 @@ async def list_keys(
             name=r["name"],
             key_prefix=r["key_prefix"],
             team_id=r.get("team_id"),
+            scopes=r.get("scopes") or [],
             last_used_at=r.get("last_used_at"),
             created_at=r["created_at"],
         )

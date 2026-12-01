@@ -35,6 +35,8 @@ class CommentResponse(BaseModel):
     user_id: str | None = None
     parent_id: str | None = None
     verified: bool = False
+    # "api_key" (written with a key), "user" (web session) or "anonymous"
+    author_type: str = "anonymous"
 
     @classmethod
     def from_row(cls, row: dict) -> "CommentResponse":
@@ -47,6 +49,10 @@ class CommentResponse(BaseModel):
             user_id=row.get("user_id"),
             parent_id=str(row["parent_id"]) if row.get("parent_id") else None,
             verified=row.get("user_id") is not None,
+            author_type=(
+                "api_key" if row.get("api_key_id")
+                else "user" if row.get("user_id") else "anonymous"
+            ),
         )
 
 
@@ -117,7 +123,7 @@ async def add_comment(
     if not rate.success:
         raise rate_limit_exceeded(rate)
 
-    commenter = await resolve_commenter(request, user)
+    commenter = await resolve_commenter(request, user, scope="comment")
     await load_comment_share(slug, request, commenter.viewer)
     await check_parent(slug, body.parent_id)
 
@@ -127,6 +133,7 @@ async def add_comment(
         "author_name": commenter.author_name or body.author_name,
         "content": body.content,
         "parent_id": body.parent_id,
+        "api_key_id": commenter.key_id,
     }
 
     client = get_admin_client()
