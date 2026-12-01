@@ -108,7 +108,7 @@ Interactive Swagger docs at `/docs`, ReDoc at `/redoc`.
 | `GET` | `/api/shares/{slug}/versions` | Read-only version history |
 | `GET` | `/api/shares/{slug}/preview` | File preview (images, PDF, code, text, media) |
 | `GET` | `/api/shares/{slug}/qrcode` | Generate QR code (SVG or PNG) |
-| `GET` | `/api/shares/{slug}/comments` | List comments on share |
+| `GET` | `/api/shares/{slug}/comments` | List comments on share, newest first. `?since=<ISO 8601>` returns only newer comments, oldest first (bad timestamp: 422; no offset means UTC) |
 | `POST` | `/api/shares/{slug}/unlock` | Verify share password |
 | `POST` | `/api/shares/{slug}/burn` | Burn a share (owner JWT or `delete_token` in the body): deletes its content (file, thumbnails, multi-file files, version snapshots, v1 revisions) and keeps the row as a burned tombstone that answers 410; 410 if already burned |
 | `POST` | `/api/shares/{slug}/comments` | Add comment to share |
@@ -172,9 +172,10 @@ Interactive Swagger docs at `/docs`, ReDoc at `/redoc`.
 |--------|------|-------------|
 | `POST` | `/api/v1/documents` | Create document |
 | `GET` | `/api/v1/documents` | List documents (paginated); `?scope=shared` lists the documents granted to the caller |
-| `GET` | `/api/v1/documents/{slug}` | Get document (`updated_by` names the user and key that wrote the current content; each revision has an `author`) |
+| `GET` | `/api/v1/documents/{slug}` | Get document (`updated_by` names the user and key that wrote the current content; each revision has an `author`; also `comment_count` and `last_comment_at`, so one call shows whether anything changed) |
 | `PATCH` | `/api/v1/documents/{slug}` | Update document. Every update moves `revision` on by one; send `expected_revision` (body) or `If-Match: "r<n>"` to get 409 `revision_conflict` instead of overwriting a newer edit |
 | `DELETE` | `/api/v1/documents/{slug}` | Delete document |
+| `GET` | `/api/v1/documents/{slug}/revisions` | List revision snapshots, newest first. `?since=<ISO 8601>` lists only snapshots created after it (bad timestamp: 422) |
 | `GET` / `PUT` | `/api/v1/documents/{slug}/access` | Owner only (personal key with `share` scope; 404 for anyone else): list or grant `{"username", "role": "viewer\|commenter\|editor"}` to another account. A grantee reads (viewer), comments (commenter) or edits (editor) the page with a personal key or web session, bypassing its password; delete, privacy and grants stay with the owner |
 | `DELETE` | `/api/v1/documents/{slug}/access/{user_id}` | Revoke a grant |
 

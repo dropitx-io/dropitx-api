@@ -5,10 +5,13 @@ from __future__ import annotations
 import asyncio
 import logging
 
+from datetime import datetime
+
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
 from app.dependencies import User, get_client_ip, get_optional_user
+from app.since import parse_since
 from app.public.comment_access import check_parent, load_comment_share, resolve_commenter
 from core.rate_limit import check_upload_rate_limit, rate_limit_exceeded
 from core.supabase import get_admin_client
@@ -70,9 +73,13 @@ async def list_comments(
     request: Request,
     page: int = Query(default=1, ge=1),
     per_page: int = Query(default=20, ge=1, le=100),
+    since: datetime | None = Depends(parse_since),
     user: User | None = Depends(get_optional_user),
 ):
     """List comments for a share (paginated, newest first).
+
+    With `since` (ISO 8601) only comments created after it are returned, oldest first, so an
+    agent can poll for what is new and read it in order.
 
     Comments follow the share: a private share needs its owner, and a password share
     needs the password in the `X-Share-Password` header (the owner needs none).
@@ -83,15 +90,14 @@ async def list_comments(
     client = get_admin_client()
     offset = (page - 1) * per_page
 
+    def fetch():
+        query = client.table("share_comments").select("*", count="exact").eq("share_slug", slug)
+        if since is not None:
+            query = query.gt("created_at", since)
+        return query.order("created_at", desc=since is None).range(offset, offset + per_page - 1).execute()
+
     try:
-        resp = await asyncio.to_thread(
-            lambda: client.table("share_comments")
-            .select("*", count="exact")
-            .eq("share_slug", slug)
-            .order("created_at", desc=True)
-            .range(offset, offset + per_page - 1)
-            .execute()
-        )
+        resp = await asyncio.to_thread(fetch)
     except Exception as exc:
         logger.error("Failed to fetch comments: %s", exc)
         raise HTTPException(status_code=500, detail="Failed to load comments") from exc

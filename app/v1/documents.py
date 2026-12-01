@@ -91,6 +91,9 @@ class DocumentResponse(BaseModel):
     revision: int = 1
     # Who wrote the current content (nulls when unknown)
     updated_by: Author = Field(default_factory=Author)
+    # Comment activity, filled on the single-document GET only (null in lists)
+    comment_count: int | None = None
+    last_comment_at: datetime | None = None
     # E2E encryption
     encrypted: bool = False
     encryption_iv: str | None = None
@@ -103,9 +106,17 @@ class DocumentResponse(BaseModel):
     expires_at: datetime | None = None
 
 
-def _to_response(row: dict, content: str) -> DocumentResponse:
-    """Map a DB row + content bytes into a DocumentResponse."""
+def _to_response(
+    row: dict, content: str, activity: tuple[int, datetime | str | None] | None = None,
+) -> DocumentResponse:
+    """Map a DB row + content bytes into a DocumentResponse.
+
+    `activity` is (comment_count, last_comment_at) when the caller looked it up.
+    """
+    comment_count, last_comment_at = activity if activity else (None, None)
     return DocumentResponse(
+        comment_count=comment_count,
+        last_comment_at=last_comment_at,
         id=row["id"],
         slug=row["slug"],
         filename=row.get("filename"),
@@ -124,6 +135,24 @@ def _to_response(row: dict, content: str) -> DocumentResponse:
         one_time_download=row.get("one_time_download", False),
         expires_at=row.get("expires_at"),
     )
+
+
+async def comment_activity(client, slug: str) -> tuple[int, str | None]:
+    """How many comments the page has and when the newest was written (replies included)."""
+    try:
+        resp = await asyncio.to_thread(
+            lambda: client.table("share_comments")
+            .select("created_at", count="exact")
+            .eq("share_slug", slug)
+            .order("created_at", desc=True)
+            .range(0, 0)
+            .execute(),
+        )
+    except Exception as exc:
+        logger.error("Failed to read comment activity for %s: %s", slug, exc)
+        raise HTTPException(status_code=500, detail="Failed to read comment activity") from exc
+    newest = resp.data[0]["created_at"] if resp.data else None
+    return resp.count or 0, newest
 
 
 # ---------------------------------------------------------------------------
@@ -318,7 +347,7 @@ async def get_document(
 
     content = await fetch_content(client, row, binary_as_empty=True)
     response.headers["ETag"] = etag_for(row)
-    return _to_response(row, content)
+    return _to_response(row, content, await comment_activity(client, slug))
 
 
 @router.patch("/{slug}", response_model=DocumentResponse, summary="Update document")

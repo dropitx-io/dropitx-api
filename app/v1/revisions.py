@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import logging
 
+from datetime import datetime
+
 from fastapi import APIRouter, Body, Depends, Header, HTTPException, Query, Response
 from pydantic import BaseModel, Field
 
@@ -24,6 +26,7 @@ from app.v1.document_helpers import (
     undo_swap,
     writer_columns,
 )
+from app.since import parse_since
 from models.share import ShareRevision, RevisionListResponse
 from core.supabase import get_admin_client
 
@@ -87,33 +90,38 @@ async def list_revisions(
     slug: str,
     page: int = Query(default=1, ge=1),
     limit: int = Query(default=20, ge=1, le=100),
+    since: datetime | None = Depends(parse_since),
     auth: ApiKeyAuth = Depends(require_scope("read")),
 ) -> RevisionListResponse:
-    """List all revisions for a document, newest first."""
+    """List revisions for a document, newest first.
+
+    With `since` (ISO 8601) only snapshots created after it are listed, and `total` counts
+    just those.
+    """
     client = get_admin_client()
     row = await find_document(client, slug, auth, for_content=True, need="viewer")
     share_id = row["id"]
     offset = (page - 1) * limit
 
+    def count_all():
+        query = client.table("share_revisions").select("id", count="exact").eq("share_id", share_id)
+        if since is not None:
+            query = query.gt("created_at", since)
+        return query.execute()
+
+    def fetch_page():
+        query = client.table("share_revisions").select("*").eq("share_id", share_id)
+        if since is not None:
+            query = query.gt("created_at", since)
+        return query.order("revision", desc=True).range(offset, offset + limit - 1).execute()
+
     try:
         # Get total count
-        count_resp = await asyncio.to_thread(
-            lambda: client.table("share_revisions")
-            .select("id", count="exact")
-            .eq("share_id", share_id)
-            .execute(),
-        )
+        count_resp = await asyncio.to_thread(count_all)
         total = count_resp.count if count_resp.count is not None else 0
 
         # Get page of revisions
-        resp = await asyncio.to_thread(
-            lambda: client.table("share_revisions")
-            .select("*")
-            .eq("share_id", share_id)
-            .order("revision", desc=True)
-            .range(offset, offset + limit - 1)
-            .execute(),
-        )
+        resp = await asyncio.to_thread(fetch_page)
         rows = resp.data or []
     except Exception as exc:
         logger.error("Failed to list revisions for %s: %s", slug, exc)
