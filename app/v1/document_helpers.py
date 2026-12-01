@@ -11,6 +11,7 @@ from fastapi import HTTPException
 
 from app.dependencies import ApiKeyAuth
 from models.share import Author
+from app.public._share_auth import role_allows, viewer_access
 from core.extract_text import extract_text_from_html, extract_text_from_markdown
 
 logger = logging.getLogger(__name__)
@@ -50,9 +51,13 @@ def team_key_may_read(row: dict, auth: ApiKeyAuth) -> bool:
 
 
 async def find_document(
-    client, slug: str, auth: ApiKeyAuth, *, for_content: bool = False,
+    client, slug: str, auth: ApiKeyAuth, *, for_content: bool = False, need: str = "owner",
 ) -> dict:
     """Fetch a share row by slug, enforcing ownership/team access.
+
+    A personal key is the owner, or a user the owner granted the page to with a role of at
+    least `need` ("viewer", "commenter", "editor"; the default "owner" admits nobody else).
+    Team keys are never grantees.
 
     With ``for_content`` the caller is about to return the share's content (or its
     revisions): a team key then gets the same 404 as for a missing slug when the share
@@ -89,7 +94,7 @@ async def find_document(
             logger.error("Team share check failed: %s", exc)
             raise HTTPException(status_code=500, detail="Access check failed") from exc
     else:
-        if row.get("user_id") != auth.user_id:
+        if not role_allows(await viewer_access(row, auth.user_id), need):
             raise HTTPException(status_code=403, detail="Not your document")
 
     if for_content and not team_key_may_read(row, auth):

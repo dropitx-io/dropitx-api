@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 from fastapi import HTTPException, Request
 
 from app.dependencies import User, _extract_bearer, ensure_scope, get_api_key, get_client_ip
-from app.public._share_auth import can_view_share
+from app.public._share_auth import can_access_share, role_allows, viewer_access
 from core.rate_limit import check_password_rate_limit, rate_limit_exceeded
 from core.security import verify_password
 from core.supabase import get_admin_client
@@ -94,13 +94,17 @@ def _is_expired(row: dict) -> bool:
     return datetime.now(timezone.utc) > expires
 
 
-async def load_comment_share(slug: str, request: Request, viewer: User | None) -> dict:
+async def load_comment_share(
+    slug: str, request: Request, viewer: User | None, *, posting: bool = False,
+) -> dict:
     """The share whose comments `viewer` asks for, or the HTTP error they get instead.
 
     Missing, expired and not-visible-private shares all answer the same 404. A share
     with a password needs it in the ``X-Share-Password`` header unless the viewer owns
-    it; only wrong passwords count toward the password rate limit, so an agent that
-    polls with the right one is never locked out. A burned share keeps its comments.
+    it, nor a user it was granted to; only wrong passwords count toward the password rate
+    limit, so an agent that polls with the right one is never locked out. A burned share
+    keeps its comments. A user with a `viewer` grant reads the comments of a private share
+    but may not post (403); `commenter` and `editor` may.
     """
     client = get_admin_client()
     try:
@@ -112,12 +116,14 @@ async def load_comment_share(slug: str, request: Request, viewer: User | None) -
         raise HTTPException(status_code=500, detail="Failed to load comments") from exc
 
     rows = resp.data or []
-    if not rows or _is_expired(rows[0]) or not can_view_share(rows[0], viewer):
+    if not rows or _is_expired(rows[0]) or not await can_access_share(rows[0], viewer):
         raise HTTPException(status_code=404, detail="Share not found")
     row = rows[0]
 
-    is_owner = viewer is not None and viewer.id == row.get("user_id")
-    if row.get("password_hash") and not is_owner:
+    role = await viewer_access(row, viewer.id if viewer else None)
+    if posting and role not in (None, "owner") and row.get("is_private") and not role_allows(role, "commenter"):
+        raise HTTPException(status_code=403, detail="Your access to this share does not allow comments")
+    if row.get("password_hash") and role is None:
         password = request.headers.get(PASSWORD_HEADER)
         if not password:
             raise HTTPException(status_code=401, detail="Password required")

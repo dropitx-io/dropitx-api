@@ -15,7 +15,12 @@ from pydantic import BaseModel, Field
 
 from app.dashboard.team_helpers import record_share_removed
 from app.dependencies import User, get_client_ip, get_current_user, get_optional_user
-from app.public._share_auth import authorize_owner, can_view_share, require_share_visible
+from app.public._share_auth import (
+    authorize_owner,
+    can_view_share,
+    require_share_accessible,
+    viewer_access,
+)
 from core.rate_limit import (
     check_password_rate_limit,
     check_public_read_rate_limit,
@@ -118,7 +123,7 @@ async def _fetch_share(
     row = rows[0]
 
     if enforce_private:
-        require_share_visible(row, viewer)
+        await require_share_accessible(row, viewer)
     if owner_check is not None:
         authorize_owner(row, *owner_check)
 
@@ -256,8 +261,9 @@ async def get_share_content(
     # Check download limit
     _check_download_limit(row)
 
-    # Check password protection: only the owner reads a protected share without the password
-    if row.get("password_hash") and not _is_owner(row, user):
+    # Check password protection: only the owner, or a user the owner granted the page to,
+    # reads a protected share without the password
+    if row.get("password_hash") and not await _is_owner_or_grantee(row, user):
         return ShareContentResponse(
             slug=row["slug"],
             filename=row.get("filename"),
@@ -358,6 +364,10 @@ def _is_owner(row: dict, viewer: User | None) -> bool:
     return viewer is not None and row.get("user_id") is not None and viewer.id == row["user_id"]
 
 
+async def _is_owner_or_grantee(row: dict, viewer: User | None) -> bool:
+    return viewer is not None and await viewer_access(row, viewer.id) is not None
+
+
 @router.get(
     "/shares/{slug}",
     response_model=ShareMeta,
@@ -388,7 +398,7 @@ async def get_share_meta(
         raise HTTPException(status_code=404, detail="Share not found")
     row = rows[0]
 
-    require_share_visible(row, user)
+    await require_share_accessible(row, user)
     if _is_expired(row):
         raise HTTPException(status_code=410, detail="Share has expired")
 
@@ -651,8 +661,8 @@ async def download_share(
     # Check download limit BEFORE serving
     _check_download_limit(row)
 
-    # Check password protection
-    if row.get("password_hash"):
+    # Check password protection (the owner and a granted user need no password to read)
+    if row.get("password_hash") and not await _is_owner_or_grantee(row, user):
         if not password:
             raise HTTPException(
                 status_code=403,
@@ -738,7 +748,7 @@ async def get_download_status(
     try:
         resp = await asyncio.to_thread(
             lambda: client.table("shares")
-            .select("slug,is_private,user_id,one_time_download,download_count,max_downloads,burn_after_reading,expires_at,burned")
+            .select("id,slug,is_private,user_id,one_time_download,download_count,max_downloads,burn_after_reading,expires_at,burned")
             .eq("slug", slug)
             .execute()
         )
@@ -751,7 +761,7 @@ async def get_download_status(
         raise HTTPException(status_code=404, detail="Share not found")
 
     row = rows[0]
-    require_share_visible(row, user)
+    await require_share_accessible(row, user)
 
     # Check if burned
     if row.get("burned"):

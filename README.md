@@ -171,10 +171,12 @@ Interactive Swagger docs at `/docs`, ReDoc at `/redoc`.
 | Method | Path | Description |
 |--------|------|-------------|
 | `POST` | `/api/v1/documents` | Create document |
-| `GET` | `/api/v1/documents` | List documents (paginated) |
+| `GET` | `/api/v1/documents` | List documents (paginated); `?scope=shared` lists the documents granted to the caller |
 | `GET` | `/api/v1/documents/{slug}` | Get document (`updated_by` names the user and key that wrote the current content; each revision has an `author`) |
 | `PATCH` | `/api/v1/documents/{slug}` | Update document. Every update moves `revision` on by one; send `expected_revision` (body) or `If-Match: "r<n>"` to get 409 `revision_conflict` instead of overwriting a newer edit |
 | `DELETE` | `/api/v1/documents/{slug}` | Delete document |
+| `GET` / `PUT` | `/api/v1/documents/{slug}/access` | Owner only (personal key with `share` scope; 404 for anyone else): list or grant `{"username", "role": "viewer\|commenter\|editor"}` to another account. A grantee reads (viewer), comments (commenter) or edits (editor) the page with a personal key or web session, bypassing its password; delete, privacy and grants stay with the owner |
+| `DELETE` | `/api/v1/documents/{slug}/access/{user_id}` | Revoke a grant |
 
 ### JWT Endpoints — API Key Management
 

@@ -124,7 +124,7 @@ async def add_comment(
         raise rate_limit_exceeded(rate)
 
     commenter = await resolve_commenter(request, user, scope="comment")
-    await load_comment_share(slug, request, commenter.viewer)
+    await load_comment_share(slug, request, commenter.viewer, posting=True)
     await check_parent(slug, body.parent_id)
 
     comment_data = {
