@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 
 from app.dependencies import User, get_current_user, get_optional_user
 from app.main import app
+from core.security import generate_api_key
 from core.supabase import get_admin_client
 
 SECRET_KEYS = {"password_hash", "delete_token"}
@@ -110,6 +111,21 @@ class Seed:
         self.db.table("share_groups").insert({"slug": slug, "user_id": owner.id}).execute()
         self.groups.append(slug)
         return slug
+
+    def api_key(self, owner: User, name: str = "agent", *, team_id: str | None = None) -> str:
+        """Create a real API key for `owner` and return the raw `shk_`/`sht_` value.
+
+        The row goes away with its user (ON DELETE CASCADE).
+        """
+        raw, key_hash = generate_api_key("sht_" if team_id else "shk_")
+        self.db.table("api_keys").insert({
+            "user_id": owner.id,
+            "name": name,
+            "key_hash": key_hash,
+            "key_prefix": raw[:12],
+            "team_id": team_id,
+        }).execute()
+        return raw
 
     def file_row(self, share: dict, filename: str) -> dict:
         return self.db.table("share_files").insert({
