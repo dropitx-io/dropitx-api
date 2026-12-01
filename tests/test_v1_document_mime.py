@@ -18,7 +18,7 @@ from tests.conftest import unique_ip
 @pytest.fixture
 def owner(client, seed):
     user = seed.user()
-    app.dependency_overrides[get_api_key] = lambda: ApiKeyAuth(user_id=user.id, key_id="k")
+    app.dependency_overrides[get_api_key] = lambda key=seed.key_auth(user): key
     return user
 
 

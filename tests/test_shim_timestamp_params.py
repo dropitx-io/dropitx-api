@@ -264,7 +264,10 @@ class TestEndpointsStoreExpiry:
         uid = f"ts-{uuid.uuid4().hex}"
         get_admin_client().table("auth.users").insert({"id": uid, "email": f"{uid}@example.com"}).execute()
         created["users"].append(uid)
-        app.dependency_overrides[get_api_key] = lambda: ApiKeyAuth(user_id=uid, key_id="k")
+        key = get_admin_client().table("api_keys").insert(
+            {"user_id": uid, "name": "ts", "key_hash": f"ts-{uuid.uuid4().hex}", "key_prefix": "shk_ts"}
+        ).execute().data[0]
+        app.dependency_overrides[get_api_key] = lambda: ApiKeyAuth(user_id=uid, key_id=key["id"], key_name="ts")
 
         resp = client.post(
             "/api/v1/documents",

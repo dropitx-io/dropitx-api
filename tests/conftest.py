@@ -7,9 +7,9 @@ import uuid
 import pytest
 from fastapi.testclient import TestClient
 
-from app.dependencies import User, get_current_user, get_optional_user
+from app.dependencies import ApiKeyAuth, User, get_current_user, get_optional_user
 from app.main import app
-from core.security import generate_api_key
+from core.security import generate_api_key, hash_api_key
 from core.supabase import get_admin_client
 
 SECRET_KEYS = {"password_hash", "delete_token"}
@@ -112,10 +112,13 @@ class Seed:
         self.groups.append(slug)
         return slug
 
-    def api_key(self, owner: User, name: str = "agent", *, team_id: str | None = None) -> str:
+    def api_key(
+        self, owner: User, name: str = "agent", *, team_id: str | None = None, scopes: list[str] | None = None,
+    ) -> str:
         """Create a real API key for `owner` and return the raw `shk_`/`sht_` value.
 
-        The row goes away with its user (ON DELETE CASCADE).
+        `scopes` None or empty means every scope. The row goes away with its user
+        (ON DELETE CASCADE).
         """
         raw, key_hash = generate_api_key("sht_" if team_id else "shk_")
         self.db.table("api_keys").insert({
@@ -124,8 +127,18 @@ class Seed:
             "key_hash": key_hash,
             "key_prefix": raw[:12],
             "team_id": team_id,
+            "scopes": scopes or [],
         }).execute()
         return raw
+
+    def key_auth(self, owner: User, name: str = "agent", *, team_id: str | None = None) -> ApiKeyAuth:
+        """The identity a real key resolves to, for tests that override `get_api_key`.
+
+        The key row exists, so code that records the key id (authorship) has a real row to point at.
+        """
+        raw = self.api_key(owner, name, team_id=team_id)
+        row = self.db.table("api_keys").select("id").eq("key_hash", hash_api_key(raw)).execute().data[0]
+        return ApiKeyAuth(user_id=owner.id, key_id=row["id"], team_id=team_id, key_name=name)
 
     def file_row(self, share: dict, filename: str) -> dict:
         return self.db.table("share_files").insert({

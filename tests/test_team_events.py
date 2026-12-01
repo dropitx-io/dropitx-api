@@ -193,12 +193,12 @@ class TestInviteEvents:
 
 
 class TestShareEvents:
-    def _team_key(self, team) -> None:
-        key = ApiKeyAuth(user_id=team["owner"].id, key_id="k", team_id=team["id"])
+    def _team_key(self, seed, team) -> None:
+        key = seed.key_auth(team["owner"], team_id=team["id"])
         app.dependency_overrides[get_api_key] = lambda: key
 
     def test_team_key_document_records_share_added_and_its_delete_share_removed(self, client, seed, team):
-        self._team_key(team)
+        self._team_key(seed, team)
 
         created = client.post("/api/v1/documents", json={"content": "# team doc", "filename": "t.md"})
         assert created.status_code in (200, 201), created.text

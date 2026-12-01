@@ -22,7 +22,7 @@ def _key_for_team(seed, member, *shares):
         seed.db.table("team_shares").insert(
             {"team_id": team_id, "share_id": share["id"], "shared_by": share["user_id"]}
         ).execute()
-    return ApiKeyAuth(user_id=member.id, key_id="k", team_id=team_id)
+    return seed.key_auth(member, team_id=team_id)
 
 
 def _use(key: ApiKeyAuth) -> None:
@@ -31,7 +31,7 @@ def _use(key: ApiKeyAuth) -> None:
 
 @pytest.fixture
 def missing_document_body(client, seed):
-    _use(ApiKeyAuth(user_id=seed.user().id, key_id="k"))
+    _use(seed.key_auth(seed.user()))
     resp = client.get("/api/v1/documents/does-not-exist")
     assert resp.status_code == 404
     return resp.json()
@@ -112,7 +112,7 @@ class TestTeamKeyContent:
     def test_personal_key_owner_still_reads_own_private_share(self, client, seed):
         owner = seed.user()
         share = seed.share(owner, is_private=True)
-        _use(ApiKeyAuth(user_id=owner.id, key_id="k"))
+        _use(seed.key_auth(owner))
 
         resp = client.get(f"/api/v1/documents/{share['slug']}")
 
@@ -124,7 +124,7 @@ class TestUploadSourceStorageBucket:
     def test_patched_content_is_what_the_next_read_returns(self, client, seed):
         owner = seed.user()
         share = seed.share(owner, is_private=False, source="upload")
-        _use(ApiKeyAuth(user_id=owner.id, key_id="k"))
+        _use(seed.key_auth(owner))
 
         patched = client.patch(f"/api/v1/documents/{share['slug']}", json={"content": "<p>new</p>"})
         read = client.get(f"/api/v1/documents/{share['slug']}")
@@ -135,7 +135,7 @@ class TestUploadSourceStorageBucket:
     def test_restored_revision_is_what_the_next_read_returns(self, client, seed):
         owner = seed.user()
         share = seed.share(owner, is_private=False, source="upload", body=PUBLIC_BODY)
-        _use(ApiKeyAuth(user_id=owner.id, key_id="k"))
+        _use(seed.key_auth(owner))
         client.patch(f"/api/v1/documents/{share['slug']}", json={"content": "<p>new</p>"})
 
         restored = client.post(f"/api/v1/documents/{share['slug']}/revisions/1/restore")
@@ -206,7 +206,7 @@ class TestTeamKeyWrites:
     def test_personal_key_owner_still_changes_privacy(self, client, seed):
         owner = seed.user()
         share = seed.share(owner, is_private=False)
-        _use(ApiKeyAuth(user_id=owner.id, key_id="k"))
+        _use(seed.key_auth(owner))
 
         resp = client.patch(f"/api/v1/documents/{share['slug']}", json={"is_private": True})
 
@@ -228,7 +228,7 @@ class TestTeamKeyWrites:
         assert resp.status_code == 404
         assert resp.json() == missing_document_body
         assert PRIVATE_BODY not in resp.text
-        _use(ApiKeyAuth(user_id=owner.id, key_id="k"))
+        _use(seed.key_auth(owner))
         assert client.get(f"/api/v1/documents/{share['slug']}").json()["content"] == PRIVATE_BODY
 
     def test_team_key_restore_on_a_password_team_share_is_404(self, client, seed, missing_document_body):
