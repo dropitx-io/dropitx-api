@@ -6,6 +6,8 @@ import asyncio
 import logging
 from datetime import datetime, timezone
 
+from typing import Literal
+
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response
 from pydantic import BaseModel, Field
 
@@ -233,14 +235,32 @@ async def create_document(
 async def list_documents(
     page: int = Query(default=1, ge=1),
     limit: int = Query(default=20, ge=1, le=100),
+    scope: Literal["owned", "shared"] = Query(default="owned"),
     auth: ApiKeyAuth = Depends(require_scope("read")),
 ) -> list[DocumentResponse]:
-    """List documents for the authenticated user or team."""
+    """List documents for the authenticated user or team.
+
+    `scope=shared` lists the documents other users granted to the caller instead of the
+    caller's own (a team key has none).
+    """
     client = get_admin_client()
     offset = (page - 1) * limit
 
     try:
-        if auth.team_id:
+        if scope == "shared":
+            if auth.team_id:
+                rows = []
+            else:
+                resp = await asyncio.to_thread(
+                    lambda: client.table("share_access")
+                    .select("shares(*)")
+                    .eq("user_id", auth.user_id)
+                    .order("created_at", desc=True)
+                    .range(offset, offset + limit - 1)
+                    .execute(),
+                )
+                rows = [item["shares"] for item in resp.data if item.get("shares")]
+        elif auth.team_id:
             resp = await asyncio.to_thread(
                 lambda: client.table("team_shares")
                 .select("shares(*)")
@@ -282,7 +302,7 @@ async def get_document(
 ) -> DocumentResponse:
     """Get a single document by slug."""
     client = get_admin_client()
-    row = await find_document(client, slug, auth, for_content=True)
+    row = await find_document(client, slug, auth, for_content=True, need="viewer")
 
     # Check expiration
     if row.get("expires_at"):
@@ -311,7 +331,8 @@ async def update_document(
 ) -> DocumentResponse:
     """Update an existing document. Saves a revision before updating.
 
-    A team key may edit an open team share but never reads or changes a private or
+    A user the owner granted the page to as `editor` may edit it too, but never change its
+    privacy. A team key may edit an open team share but never reads or changes a private or
     password-protected one, nor a share's privacy.
 
     Every successful update moves the document's `revision` on by one. When the caller
@@ -332,9 +353,11 @@ async def update_document(
     # tries again, so old clients keep last-writer-wins without corrupting the counter.
     attempts = 1 if expected is not None else 2
     for attempt in range(attempts):
-        row = await find_document(client, slug, auth, for_content=True)
+        row = await find_document(client, slug, auth, for_content=True, need="editor")
         if auth.team_id is not None and body.is_private is not None:
             raise HTTPException(status_code=403, detail="Team keys cannot change a document's privacy")
+        if body.is_private is not None and row.get("user_id") != auth.user_id:
+            raise HTTPException(status_code=403, detail="Only the owner can change a document's privacy")
         if expected is not None and expected != row["revision"]:
             raise revision_conflict(row["revision"])
 

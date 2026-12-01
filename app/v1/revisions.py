@@ -91,7 +91,7 @@ async def list_revisions(
 ) -> RevisionListResponse:
     """List all revisions for a document, newest first."""
     client = get_admin_client()
-    row = await find_document(client, slug, auth, for_content=True)
+    row = await find_document(client, slug, auth, for_content=True, need="viewer")
     share_id = row["id"]
     offset = (page - 1) * limit
 
@@ -131,7 +131,7 @@ async def get_revision(
 ) -> ShareRevision:
     """Get a specific revision by number."""
     client = get_admin_client()
-    row = await find_document(client, slug, auth, for_content=True)
+    row = await find_document(client, slug, auth, for_content=True, need="viewer")
     share_id = row["id"]
 
     try:
@@ -169,7 +169,7 @@ async def restore_revision(
     restore fail with 409 when the document moved on since the caller read it.
     """
     client = get_admin_client()
-    row = await find_document(client, slug, auth, for_content=True)
+    row = await find_document(client, slug, auth, for_content=True, need="editor")
     share_id = row["id"]
     expected = expected_revision_from(body.expected_revision if body else None, if_match)
     if expected is not None and expected != row["revision"]:
