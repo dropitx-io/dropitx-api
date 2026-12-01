@@ -103,13 +103,14 @@ def test_create_team_invite_defaults_expiry_to_seven_days(db, seed):
 
 
 def test_share_revisions_are_numbered_per_share(db, seed):
+    """A snapshot carries the number of the revision it replaced; saving a number twice keeps the first."""
     share = seed("shares", {"slug": f"rev-{_tag()}"})
 
-    first = asyncio.run(save_revision(share["id"], "v1 body", filename="a.md", title="A"))
-    second = asyncio.run(save_revision(share["id"], "v2 body"))
+    asyncio.run(save_revision(share["id"], "v1 body", revision=1, filename="a.md", title="A"))
+    asyncio.run(save_revision(share["id"], "v2 body", revision=2))
+    asyncio.run(save_revision(share["id"], "late duplicate", revision=2))
 
     rows = db.table("share_revisions").select("*").eq("share_id", share["id"]).order("revision").execute().data
-    assert (first, second) == (1, 2)
     assert [(r["revision"], r["content"], r["filename"], r["title"]) for r in rows] == [
         (1, "v1 body", "a.md", "A"),
         (2, "v2 body", None, None),

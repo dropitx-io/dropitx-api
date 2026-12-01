@@ -5,11 +5,23 @@ from __future__ import annotations
 import asyncio
 import logging
 
-from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel
+from fastapi import APIRouter, Body, Depends, Header, HTTPException, Query, Response
+from pydantic import BaseModel, Field
 
 from app.dependencies import ApiKeyAuth, get_api_key
-from app.v1.document_helpers import bucket_for, find_document, fetch_content, infer_mime, storage_content_type
+from app.v1.document_helpers import (
+    bucket_for,
+    current_revision,
+    etag_for,
+    expected_revision_from,
+    fetch_content,
+    find_document,
+    infer_mime,
+    revision_conflict,
+    storage_content_type,
+    swap_revision,
+    undo_swap,
+)
 from models.share import ShareRevision, RevisionListResponse
 from core.supabase import get_admin_client
 
@@ -20,55 +32,46 @@ router = APIRouter(prefix="/documents/{slug}/revisions", tags=["Documents"])
 class RestoreResponse(BaseModel):
     id: str
     slug: str
-    revision: int
+    revision: int  # the document's revision after the restore
     detail: str
 
 
-async def _get_next_revision(client, share_id: str) -> int:
-    """Get the next revision number for a share."""
-    try:
-        resp = await asyncio.to_thread(
-            lambda: client.table("share_revisions")
-            .select("revision")
-            .eq("share_id", share_id)
-            .order("revision", desc=True)
-            .limit(1)
-            .execute(),
-        )
-        rows = resp.data or []
-        return (rows[0]["revision"] + 1) if rows else 1
-    except Exception as exc:
-        logger.error("Failed to get next revision for share %s: %s", share_id, exc)
-        return 1
+class RestoreRequest(BaseModel):
+    expected_revision: int | None = Field(default=None, ge=1)
 
 
 async def save_revision(
     share_id: str,
     content: str,
+    *,
+    revision: int,
     filename: str | None = None,
     title: str | None = None,
-) -> int:
-    """Save a content revision for a share. Returns the revision number."""
-    client = get_admin_client()
-    revision = await _get_next_revision(client, share_id)
+) -> None:
+    """Snapshot the content of `revision`, the one about to be replaced.
 
+    Saving the same number twice keeps the first snapshot: two writers that both read
+    revision N hold the same content, so whichever gets here first has already stored it.
+    """
+    client = get_admin_client()
     try:
         await asyncio.to_thread(
-            lambda: client.table("share_revisions").insert({
-                "share_id": share_id,
-                "revision": revision,
-                "content": content,
-                "filename": filename,
-                "title": title,
-            }).execute(),
+            lambda: client.table("share_revisions").upsert(
+                {
+                    "share_id": share_id,
+                    "revision": revision,
+                    "content": content,
+                    "filename": filename,
+                    "title": title,
+                },
+                on_conflict="share_id,revision",
+                ignore_duplicates=True,
+            ).execute(),
         )
         logger.info("Saved revision %d for share %s", revision, share_id)
     except Exception as exc:
-        logger.error("Failed to save revision for share %s: %s", share_id, exc)
-        # Non-fatal: log and continue
-        return -1
-
-    return revision
+        # Non-fatal: the edit itself must not fail because history could not be written.
+        logger.error("Failed to save revision %d for share %s: %s", revision, share_id, exc)
 
 
 @router.get("", response_model=RevisionListResponse, summary="List revisions")
@@ -146,16 +149,23 @@ async def get_revision(
 async def restore_revision(
     slug: str,
     revision: int,
+    response: Response,
+    body: RestoreRequest | None = Body(default=None),
+    if_match: str | None = Header(default=None),
     auth: ApiKeyAuth = Depends(get_api_key),
 ) -> RestoreResponse:
     """Restore a document to a specific revision.
 
-    This creates a new revision with the restored content, and updates
-    the share's storage and content_text.
+    The current content is snapshotted first, then the restored content becomes the
+    document's next revision. `expected_revision` (body) or `If-Match: "r<n>"` makes the
+    restore fail with 409 when the document moved on since the caller read it.
     """
     client = get_admin_client()
     row = await find_document(client, slug, auth, for_content=True)
     share_id = row["id"]
+    expected = expected_revision_from(body.expected_revision if body else None, if_match)
+    if expected is not None and expected != row["revision"]:
+        raise revision_conflict(row["revision"])
 
     # Fetch the target revision
     try:
@@ -177,31 +187,16 @@ async def restore_revision(
     rev_row = rows[0]
     restored_content = rev_row["content"]
 
-    # Save current state as a new revision before overwriting
+    # Snapshot the content being replaced under its own revision number
     current_content = await fetch_content(client, row)
     await save_revision(
         share_id,
         current_content,
+        revision=row["revision"],
         filename=row.get("filename"),
         title=row.get("title"),
     )
 
-    # Upload restored content to storage
-    try:
-        await asyncio.to_thread(
-            lambda: client.storage.from_(bucket_for(row)).update(
-                path=row["storage_path"],
-                file=restored_content.encode("utf-8"),
-                file_options={"content-type": storage_content_type(
-                    rev_row.get("filename") or row.get("filename"),
-                )},
-            ),
-        )
-    except Exception as exc:
-        logger.error("Storage update failed during restore: %s", exc)
-        raise HTTPException(status_code=500, detail="Failed to restore content") from exc
-
-    # Update share metadata
     from core.extract_text import extract_text_from_html, extract_text_from_markdown
 
     filename = rev_row.get("filename") or row.get("filename")
@@ -219,20 +214,33 @@ async def restore_revision(
     }
     if filename != row.get("filename"):
         restored_meta["mime_type"] = infer_mime(filename)
+
+    # Claim the next revision on the row first, then write the object.
     try:
-        await asyncio.to_thread(
-            lambda: client.table("shares").update(restored_meta).eq("id", share_id).execute(),
-        )
+        updated = await swap_revision(client, row, restored_meta)
     except Exception as exc:
         logger.error("DB update failed during restore: %s", exc)
         raise HTTPException(status_code=500, detail="Failed to update share") from exc
+    if updated is None:
+        raise revision_conflict(await current_revision(client, share_id))
 
-    # Save the restored content as a new revision
-    new_rev = await save_revision(share_id, restored_content, filename=filename, title=new_title)
+    try:
+        await asyncio.to_thread(
+            lambda: client.storage.from_(bucket_for(row)).update(
+                path=row["storage_path"],
+                file=restored_content.encode("utf-8"),
+                file_options={"content-type": storage_content_type(filename)},
+            ),
+        )
+    except Exception as exc:
+        logger.error("Storage update failed during restore: %s", exc)
+        await undo_swap(client, row, updated, restored_meta)
+        raise HTTPException(status_code=500, detail="Failed to restore content") from exc
 
+    response.headers["ETag"] = etag_for(updated)
     return RestoreResponse(
         id=share_id,
         slug=slug,
-        revision=new_rev,
+        revision=updated["revision"],
         detail=f"Restored to revision {revision}",
     )
