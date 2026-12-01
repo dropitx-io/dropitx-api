@@ -8,7 +8,7 @@ import logging
 from fastapi import APIRouter, Body, Depends, Header, HTTPException, Query, Response
 from pydantic import BaseModel, Field
 
-from app.dependencies import ApiKeyAuth, get_api_key
+from app.dependencies import ApiKeyAuth, require_scope
 from app.v1.document_helpers import (
     bucket_for,
     current_revision,
@@ -18,9 +18,11 @@ from app.v1.document_helpers import (
     find_document,
     infer_mime,
     revision_conflict,
+    snapshot_author,
     storage_content_type,
     swap_revision,
     undo_swap,
+    writer_columns,
 )
 from models.share import ShareRevision, RevisionListResponse
 from core.supabase import get_admin_client
@@ -47,8 +49,11 @@ async def save_revision(
     revision: int,
     filename: str | None = None,
     title: str | None = None,
+    author_user_id: str | None = None,
+    author_key_id: str | None = None,
+    author_key_name: str | None = None,
 ) -> None:
-    """Snapshot the content of `revision`, the one about to be replaced.
+    """Snapshot the content of `revision`, the one about to be replaced, with its author.
 
     Saving the same number twice keeps the first snapshot: two writers that both read
     revision N hold the same content, so whichever gets here first has already stored it.
@@ -63,6 +68,9 @@ async def save_revision(
                     "content": content,
                     "filename": filename,
                     "title": title,
+                    "author_user_id": author_user_id,
+                    "author_key_id": author_key_id,
+                    "author_key_name": author_key_name,
                 },
                 on_conflict="share_id,revision",
                 ignore_duplicates=True,
@@ -79,7 +87,7 @@ async def list_revisions(
     slug: str,
     page: int = Query(default=1, ge=1),
     limit: int = Query(default=20, ge=1, le=100),
-    auth: ApiKeyAuth = Depends(get_api_key),
+    auth: ApiKeyAuth = Depends(require_scope("read")),
 ) -> RevisionListResponse:
     """List all revisions for a document, newest first."""
     client = get_admin_client()
@@ -119,7 +127,7 @@ async def list_revisions(
 async def get_revision(
     slug: str,
     revision: int,
-    auth: ApiKeyAuth = Depends(get_api_key),
+    auth: ApiKeyAuth = Depends(require_scope("read")),
 ) -> ShareRevision:
     """Get a specific revision by number."""
     client = get_admin_client()
@@ -152,7 +160,7 @@ async def restore_revision(
     response: Response,
     body: RestoreRequest | None = Body(default=None),
     if_match: str | None = Header(default=None),
-    auth: ApiKeyAuth = Depends(get_api_key),
+    auth: ApiKeyAuth = Depends(require_scope("write")),
 ) -> RestoreResponse:
     """Restore a document to a specific revision.
 
@@ -195,6 +203,7 @@ async def restore_revision(
         revision=row["revision"],
         filename=row.get("filename"),
         title=row.get("title"),
+        **snapshot_author(row),
     )
 
     from core.extract_text import extract_text_from_html, extract_text_from_markdown
@@ -211,6 +220,7 @@ async def restore_revision(
         "file_size": len(restored_content.encode("utf-8")),
         "title": new_title,
         "filename": filename,
+        **writer_columns(auth),
     }
     if filename != row.get("filename"):
         restored_meta["mime_type"] = infer_mime(filename)

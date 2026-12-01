@@ -10,7 +10,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response
 from pydantic import BaseModel, Field
 
 from app.dashboard.team_helpers import record_share_removed, record_team_event
-from app.dependencies import ApiKeyAuth, get_api_key
+from app.dependencies import ApiKeyAuth, ensure_scope, require_scope
 from app.v1.document_helpers import (
     bucket_for,
     content_is_gone,
@@ -25,9 +25,13 @@ from app.v1.document_helpers import (
     revision_conflict,
     storage_content_type,
     swap_revision,
+    snapshot_author,
     team_key_may_read,
     undo_swap,
+    writer_columns,
+    author_of,
 )
+from models.share import Author
 from core.nanoid import generate_delete_token, generate_slug
 from core.supabase import get_admin_client
 from core.thumbnail import remove_thumbnail
@@ -83,6 +87,8 @@ class DocumentResponse(BaseModel):
     updated_at: datetime
     # Number of the current content; moves on with every PATCH or restore
     revision: int = 1
+    # Who wrote the current content (nulls when unknown)
+    updated_by: Author = Field(default_factory=Author)
     # E2E encryption
     encrypted: bool = False
     encryption_iv: str | None = None
@@ -108,6 +114,7 @@ def _to_response(row: dict, content: str) -> DocumentResponse:
         created_at=row["created_at"],
         updated_at=row["updated_at"],
         revision=row.get("revision", 1),
+        updated_by=author_of(row),
         encrypted=row.get("encrypted", False),
         encryption_iv=row.get("encryption_iv"),
         encryption_salt=row.get("encryption_salt"),
@@ -139,7 +146,7 @@ def _compute_expires_at(expires_in: int | None) -> str | None:
 async def create_document(
     body: DocumentCreate,
     response: Response,
-    auth: ApiKeyAuth = Depends(get_api_key),
+    auth: ApiKeyAuth = Depends(require_scope("write")),
 ) -> DocumentResponse:
     """Create a new document owned by the API key holder."""
     slug = generate_slug()
@@ -178,6 +185,9 @@ async def create_document(
         "encryption_salt": body.encryption_salt,
         "burn_after_reading": body.burn_after_reading,
         "one_time_download": body.one_time_download,
+        "updated_by_user_id": auth.user_id,
+        "updated_by_key_id": auth.key_id,
+        "updated_by_key_name": auth.key_name,
     }
 
     expires_at = _compute_expires_at(body.expires_in)
@@ -223,7 +233,7 @@ async def create_document(
 async def list_documents(
     page: int = Query(default=1, ge=1),
     limit: int = Query(default=20, ge=1, le=100),
-    auth: ApiKeyAuth = Depends(get_api_key),
+    auth: ApiKeyAuth = Depends(require_scope("read")),
 ) -> list[DocumentResponse]:
     """List documents for the authenticated user or team."""
     client = get_admin_client()
@@ -268,7 +278,7 @@ async def list_documents(
 async def get_document(
     slug: str,
     response: Response,
-    auth: ApiKeyAuth = Depends(get_api_key),
+    auth: ApiKeyAuth = Depends(require_scope("read")),
 ) -> DocumentResponse:
     """Get a single document by slug."""
     client = get_admin_client()
@@ -297,7 +307,7 @@ async def update_document(
     body: DocumentUpdate,
     response: Response,
     if_match: str | None = Header(default=None),
-    auth: ApiKeyAuth = Depends(get_api_key),
+    auth: ApiKeyAuth = Depends(require_scope("write")),
 ) -> DocumentResponse:
     """Update an existing document. Saves a revision before updating.
 
@@ -313,6 +323,8 @@ async def update_document(
     if not body.content and body.filename is None and body.title is None and body.is_private is None:
         raise HTTPException(status_code=400, detail="No fields to update")
 
+    if body.is_private is not None:
+        ensure_scope(auth, "share")
     expected = expected_revision_from(body.expected_revision, if_match)
     client = get_admin_client()
 
@@ -336,9 +348,10 @@ async def update_document(
                 revision=row["revision"],
                 filename=row.get("filename"),
                 title=row.get("title"),
+                **snapshot_author(row),
             )
 
-        update_data: dict = {}
+        update_data: dict = writer_columns(auth)
         if body.content:
             update_data["content_text"] = extract_plain_text(
                 body.content, body.filename or row.get("filename"),
@@ -391,7 +404,7 @@ async def update_document(
 @router.delete("/{slug}", status_code=204, summary="Delete document")
 async def delete_document(
     slug: str,
-    auth: ApiKeyAuth = Depends(get_api_key),
+    auth: ApiKeyAuth = Depends(require_scope("delete")),
 ) -> None:
     """Delete a document and its storage object."""
     client = get_admin_client()

@@ -18,7 +18,7 @@ from fastapi import APIRouter, Depends, Header, Request, UploadFile, File, Form
 from fastapi.exceptions import HTTPException
 from fastapi.responses import JSONResponse
 
-from app.dependencies import ApiKeyAuth, User, get_client_ip, get_optional_user
+from app.dependencies import ApiKeyAuth, User, ensure_scope, get_client_ip, get_optional_user
 from core.config import settings
 from core.extract_text import extract_text_from_html, extract_text_from_markdown
 from core.nanoid import generate_delete_token, generate_slug
@@ -90,7 +90,7 @@ async def _get_api_key_user(request: Request) -> ApiKeyAuth | None:
         client = get_admin_client()
         resp = await asyncio.to_thread(
             lambda: client.table("api_keys")
-            .select("id, user_id, team_id, revoked_at")
+            .select("id, user_id, team_id, scopes, revoked_at")
             .eq("key_hash", key_hash)
             .execute(),
         )
@@ -121,6 +121,7 @@ async def _get_api_key_user(request: Request) -> ApiKeyAuth | None:
             user_id=row["user_id"],
             key_id=row["id"],
             team_id=team_id,
+            scopes=tuple(row.get("scopes") or ()),
         )
     except Exception as exc:
         logger.warning("CLI API key lookup failed: %s", exc)
@@ -195,7 +196,7 @@ async def cli_upload(
                 client = get_admin_client()
                 resp = await asyncio.to_thread(
                     lambda: client.table("api_keys")
-                    .select("id, user_id, team_id, revoked_at")
+                    .select("id, user_id, team_id, scopes, revoked_at")
                     .eq("key_hash", key_hash)
                     .execute(),
                 )
@@ -206,6 +207,7 @@ async def cli_upload(
                         user_id=row["user_id"],
                         key_id=row["id"],
                         team_id=row.get("team_id"),
+                        scopes=tuple(row.get("scopes") or ()),
                     )
             except Exception:
                 pass
@@ -213,6 +215,8 @@ async def cli_upload(
     # Also try Authorization header
     if not api_key_auth:
         api_key_auth = await _get_api_key_user(request)
+    if api_key_auth:
+        ensure_scope(api_key_auth, "write")
     
     # Read content
     if file is not None:
@@ -378,7 +382,7 @@ async def cli_upload_text(
             client = get_admin_client()
             resp = await asyncio.to_thread(
                 lambda: client.table("api_keys")
-                .select("id, user_id, team_id, revoked_at")
+                .select("id, user_id, team_id, scopes, revoked_at")
                 .eq("key_hash", key_hash)
                 .execute(),
             )
@@ -389,9 +393,12 @@ async def cli_upload_text(
                     user_id=row["user_id"],
                     key_id=row["id"],
                     team_id=row.get("team_id"),
+                    scopes=tuple(row.get("scopes") or ()),
                 )
         except Exception:
             pass
+    if api_key_auth:
+        ensure_scope(api_key_auth, "write")
     
     if not content:
         raise HTTPException(status_code=400, detail="Content is empty")

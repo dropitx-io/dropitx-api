@@ -182,3 +182,22 @@ class TestKeyCreation:
         resp = self._create(client, scopes=["read", "read"])
 
         assert resp.json()["scopes"] == ["read"]
+
+
+class TestCliUploadRoute:
+    """`/api/cli/upload/text` looks a key up on its own (`X-API-Key`); it must honour scopes too."""
+
+    def test_a_read_only_key_cannot_upload(self, client, seed, owner):
+        key = {"X-API-Key": seed.api_key(owner, "reader", scopes=["read"])}
+
+        resp = client.post("/api/cli/upload/text", data={"content": "sneaky"}, headers={**key, **unique_ip()})
+
+        _denied(resp, "write")
+
+    def test_a_write_key_can_upload(self, client, seed, owner):
+        key = {"X-API-Key": seed.api_key(owner, "writer", scopes=["write"])}
+
+        resp = client.post("/api/cli/upload/text", data={"content": "fine"}, headers={**key, **unique_ip()})
+
+        assert resp.status_code == 200, resp.text
+        seed.adopt(resp.json()["slug"])
