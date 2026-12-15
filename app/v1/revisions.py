@@ -101,6 +101,11 @@ async def list_revisions(
     """
     client = get_admin_client()
     row = await find_document(client, slug, auth, for_content=True, need="viewer")
+    if row.get("enc_version") is not None:
+        # A DXE1 row has no plain revisions; a plain revision row left behind
+        # by a racing write must not surface either. Refused before any
+        # lookup, like the restore below.
+        raise encrypted_conflict()
     share_id = row["id"]
     offset = (page - 1) * limit
 
@@ -141,6 +146,10 @@ async def get_revision(
     """Get a specific revision by number."""
     client = get_admin_client()
     row = await find_document(client, slug, auth, for_content=True, need="viewer")
+    if row.get("enc_version") is not None:
+        # Refused before the lookup: an existing plain revision row (left by a
+        # racing write) must not be served either.
+        raise encrypted_conflict()
     share_id = row["id"]
 
     try:

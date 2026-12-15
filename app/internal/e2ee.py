@@ -586,8 +586,13 @@ async def update_encrypted_share(
 
     if existing.get("enc_version") is not None:
         # Encrypted → encrypted: snapshot the previous container as a version.
-        from app.public.versions import save_version
-        await save_version(
+        from app.public.versions import (
+            _discard_saved_version,
+            _remove_upload_if_unreferenced,
+            _share_state_conflict,
+            save_version,
+        )
+        saved_version_row = await save_version(
             slug=slug,
             content_text=None,
             storage_path=existing.get("storage_path"),
@@ -604,9 +609,36 @@ async def update_encrypted_share(
         if expires_in is not None:
             update["expires_at"] = _resolve_expires_at(expires_in)
         await _upload_container(slug, container)
-        await asyncio.to_thread(
-            lambda: client.table("shares").update(update).eq("slug", slug).execute()
-        )
+        # The write matches only while enc_version and storage_path are what
+        # `existing` held when read, as in restore_version: a turn-off that
+        # lands between this read and this write must not be undone — it
+        # would leave an encrypted row with no live container behind it.
+        # Two encrypted writes on unchanged state stay last-writer-wins: the
+        # second upload overwrites the live container and the second write
+        # wins, so the page stays consistent. The wrap is deliberately not a
+        # guard token: with it, the second save would lose and answer 409
+        # while its container sits under the first save's wrap — a page
+        # nobody can decrypt until a restore.
+        expected_enc = existing.get("enc_version")
+        expected_path = existing.get("storage_path")
+        cond = client.table("shares").update(update).eq("slug", slug)
+        if expected_enc is None:
+            cond = cond.is_("enc_version", "null")
+        else:
+            cond = cond.eq("enc_version", expected_enc)
+        if expected_path is None:
+            cond = cond.is_("storage_path", "null")
+        else:
+            cond = cond.eq("storage_path", expected_path)
+        updated = await asyncio.to_thread(cond.execute)
+        if not (updated.data or []):
+            # Lost the race: take this request's snapshot row and its
+            # uploaded container back down, then ask the client to reload.
+            await _discard_saved_version(client, saved_version_row)
+            await _remove_upload_if_unreferenced(
+                client, slug, _container_storage_path(slug)
+            )
+            raise _share_state_conflict()
         logger.info("encrypted share updated slug=%s size=%d", slug, len(container))
         return _encrypted_update_response(slug, update)
 
@@ -664,14 +696,13 @@ async def _transition_plain_to_encrypted(
     3. the version rows go, then the revision rows, and only then the share
        row: the last write is what turns the share encrypted (and points its
        readers at html-files via `source`);
-    4. the plain keys are swept a second time: a plain publish racing the
-       transition can have re-created the object between steps 2 and 3. Best
-       effort — the row never points at those keys again.
-    5. the racing-writer sweep: an owner write can also race inside step 3,
-       after the sweeps — it leaves a plain version row with its snapshot
-       object, an orphan snapshot object (the sweep list was read before the
-       object existed) and a v1 revision row, none of which is legitimate on
-       an encrypted share. This step removes them, best effort like step 4.
+    4. the plain past is swept by `_purge_plain_history` in three independent
+       blocks: the share's revision rows, any plain version row a racing
+       writer left (deleted with its snapshot object), the plain keys a
+       racing publish may have re-created between steps 2 and 3, and every
+       orphan plain snapshot under versions/{slug}/. Best effort — the row
+       never points at those keys again, and a failure in one block never
+       skips the next.
 
     Between 2 and 3 the row still says plain (with its objects already gone) —
     a state only an interrupted run leaves behind, and a retry re-runs the
@@ -749,53 +780,47 @@ async def _transition_plain_to_encrypted(
             detail="Failed to switch the share to encrypted; retry the request",
         ) from exc
 
-    # Step 4: sweep again now that the row is encrypted — a plain publish that
-    # raced the transition may have re-created the object after step 2.
-    if plain_paths:
-        try:
-            for bucket in sweep_buckets:
-                await asyncio.to_thread(
-                    lambda b=bucket: client.storage.from_(b).remove(plain_paths)
-                )
-        except Exception:
-            logger.warning(
-                "Post-transition sweep of plain keys failed slug=%s", slug, exc_info=True
-            )
+    # Steps 4 and 5, in the one purge helper the restore of an encrypted
+    # version shares: a plain publish that raced the transition can have
+    # re-created an object after step 2, and a plain writer or a v1 PATCH
+    # that raced inside step 3 can have left a plain version row with its
+    # snapshot object, an orphan snapshot object and a v1 revision row —
+    # none of which is legitimate on an encrypted share. Best effort: a
+    # failure logs a warning and never fails the request.
+    await _purge_plain_history(
+        client, slug, share_id, plain_paths, plain_bucket,
+    )
+    return update
 
-    # Step 5: a plain writer can race the transition inside step 3, after both
-    # sweeps — it leaves a plain version row with its snapshot object, an
-    # orphan snapshot object (the sweep list was read before the object
-    # existed) and a v1 revision row. On an encrypted share none of those is
-    # legitimate; best effort like step 4 — a failure here logs a warning and
-    # never fails the request.
+
+async def _purge_plain_history(
+    client,
+    slug: str,
+    share_id: str,
+    plain_paths: list[str],
+    plain_bucket: str,
+) -> None:
+    """Remove the plain past of a share whose row is now encrypted.
+
+    The one helper for both writers that leave a row encrypted — the
+    plain-to-encrypted transition (after its row update) and the restore of
+    an encrypted version onto a plain row — so the two cannot drift. Best
+    effort like the transition's old step 5: every block has its own try, a
+    failure logs a warning and never fails the request.
+
+    A. the share's revision rows — the plaintext left at rest in the
+       database;
+    B. the plain version rows (`enc_version` NULL) deleted by id, then the
+       objects of those rows, the superseded live plain keys in
+       `plain_paths` and the thumbnail of every one of those paths, from
+       html-files and from the bucket the plain row's readers used
+       (`plain_bucket`); a missing key is a no-op;
+    C. the orphan sweep: every key under versions/{slug}/ that is not a .dxe
+       container snapshot. The listing runs after the deletes, so objects a
+       racing plain writer created in between are included.
+    """
+    # A. Revision rows first: they are the plaintext in the database.
     try:
-        plain_versions = await asyncio.to_thread(
-            lambda: client.table("share_versions")
-            .select("id, storage_path")
-            .eq("share_slug", slug)
-            .is_("enc_version", "null")
-            .execute()
-        )
-        for raced in plain_versions.data or []:
-            raced_path = raced.get("storage_path")
-            if raced_path:
-                await asyncio.to_thread(
-                    lambda p=raced_path: client.storage.from_("html-files").remove([p])
-                )
-            await asyncio.to_thread(
-                lambda rid=raced["id"]: client.table("share_versions")
-                .delete()
-                .eq("id", rid)
-                .execute()
-            )
-        snapshot_keys = await asyncio.to_thread(
-            lambda: client.storage.from_("html-files").list(prefix=f"versions/{slug}/")
-        )
-        plain_snapshots = [k for k in snapshot_keys if not k.endswith(".dxe")]
-        if plain_snapshots:
-            await asyncio.to_thread(
-                lambda: client.storage.from_("html-files").remove(plain_snapshots)
-            )
         await asyncio.to_thread(
             lambda: client.table("share_revisions")
             .delete()
@@ -804,6 +829,57 @@ async def _transition_plain_to_encrypted(
         )
     except Exception:
         logger.warning(
-            "Post-transition racing-writer sweep failed slug=%s", slug, exc_info=True
+            "Plain-history purge: revision rows of slug=%s failed", slug, exc_info=True
         )
-    return update
+
+    # B. Plain version rows, then their snapshot objects — the database
+    # deletes first, so a failed object removal never leaves the row beside
+    # its text.
+    try:
+        plain_versions = await asyncio.to_thread(
+            lambda: client.table("share_versions")
+            .select("id, storage_path")
+            .eq("share_slug", slug)
+            .is_("enc_version", "null")
+            .execute()
+        )
+        rows = plain_versions.data or []
+        if rows:
+            await asyncio.to_thread(
+                lambda ids=[r["id"] for r in rows]: client.table("share_versions")
+                .delete()
+                .in_("id", ids)
+                .execute()
+            )
+        from core.thumbnail import thumbnail_key
+        snapshot_paths = [r["storage_path"] for r in rows if r.get("storage_path")]
+        every_path = plain_paths + snapshot_paths
+        removal = list(dict.fromkeys(
+            every_path + [thumbnail_key(p) for p in every_path]
+        ))
+        if removal:
+            for bucket in dict.fromkeys(["html-files", plain_bucket]):
+                await asyncio.to_thread(
+                    lambda b=bucket: client.storage.from_(b).remove(removal)
+                )
+    except Exception:
+        logger.warning(
+            "Plain-history purge: plain version rows or objects of slug=%s failed",
+            slug, exc_info=True,
+        )
+
+    # C. Orphan plain snapshots under versions/{slug}/: everything that is
+    # not a .dxe container snapshot.
+    try:
+        snapshot_keys = await asyncio.to_thread(
+            lambda: client.storage.from_("html-files").list(prefix=f"versions/{slug}/")
+        )
+        plain_snapshots = [k for k in snapshot_keys if not k.endswith(".dxe")]
+        if plain_snapshots:
+            await asyncio.to_thread(
+                lambda: client.storage.from_("html-files").remove(plain_snapshots)
+            )
+    except Exception:
+        logger.warning(
+            "Plain-history purge: orphan sweep of slug=%s failed", slug, exc_info=True
+        )

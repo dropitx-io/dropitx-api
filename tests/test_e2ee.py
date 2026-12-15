@@ -1042,15 +1042,12 @@ def test_restoring_an_encrypted_version_after_a_turn_off_serves_the_container(cl
     assert base64.b64decode(content["content"]) == container
 
     # the plain key the row pointed at is in neither bucket; html-files holds
-    # the container and version snapshots only (v2 is the snapshot this
-    # restore itself saved of the plain state)
+    # the container and the encrypted snapshot only — the plain past is gone,
+    # including the snapshot this restore itself saved of the plain state
     html = seed.db.storage.from_("html-files")
     assert html.list(prefix=f"shares/{slug}") == [f"shares/{slug}.dxe"]
     assert seed.db.storage.from_("shares").list(prefix=f"shares/{slug}") == []
-    assert html.list(prefix=f"versions/{slug}/") == [
-        f"versions/{slug}/1.dxe",
-        f"versions/{slug}/2.html",
-    ]
+    assert html.list(prefix=f"versions/{slug}/") == [f"versions/{slug}/1.dxe"]
 
 
 def test_restoring_an_encrypted_version_on_an_encrypted_row_keeps_the_container_readable(client, seed):
