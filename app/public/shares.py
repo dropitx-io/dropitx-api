@@ -81,6 +81,9 @@ class ShareContentResponse(BaseModel):
     encrypted: bool = False
     encryption_iv: str | None = None
     encryption_salt: str | None = None
+    # DXE1 ciphertext-only rows: the container as base64 plus its wrapped DEK.
+    enc_version: int | None = None
+    dek_wrapped_owner: str | None = None
     burn_after_reading: bool = False
     burned: bool = False
     is_private: bool = False
@@ -272,6 +275,8 @@ async def get_share_content(
             encrypted=row.get("encrypted", False),
             encryption_iv=row.get("encryption_iv"),
             encryption_salt=row.get("encryption_salt"),
+            enc_version=row.get("enc_version"),
+            dek_wrapped_owner=row.get("dek_wrapped_owner"),
             burn_after_reading=row.get("burn_after_reading", False),
             burned=row.get("burned", False),
             is_private=row.get("is_private", False),
@@ -308,6 +313,8 @@ async def get_share_content(
         encrypted=row.get("encrypted", False),
         encryption_iv=row.get("encryption_iv"),
         encryption_salt=row.get("encryption_salt"),
+        enc_version=row.get("enc_version"),
+        dek_wrapped_owner=row.get("dek_wrapped_owner"),
         burn_after_reading=row.get("burn_after_reading", False),
         burned=row.get("burned", False),
         is_private=row.get("is_private", False),
@@ -324,7 +331,7 @@ async def get_share_content(
 _SHARE_META_COLUMNS = (
     "id, slug, user_id, filename, title, mime_type, language, file_size, view_count, "
     "created_at, expires_at, is_private, password_hash, burn_after_reading, burned, "
-    "one_time_download, encrypted, group_id"
+    "one_time_download, encrypted, enc_version, dek_wrapped_owner, group_id"
 )
 
 
@@ -596,6 +603,8 @@ async def unlock_share(
         "encrypted": row.get("encrypted", False),
         "encryption_iv": row.get("encryption_iv"),
         "encryption_salt": row.get("encryption_salt"),
+        "enc_version": row.get("enc_version"),
+        "dek_wrapped_owner": row.get("dek_wrapped_owner"),
         "burn_after_reading": row.get("burn_after_reading", False),
         "burned": row.get("burned", False),
     }

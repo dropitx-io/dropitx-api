@@ -15,10 +15,10 @@ from __future__ import annotations
 import asyncio
 import base64
 import logging
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from fastapi import APIRouter, Body, Depends, Request
+from fastapi import APIRouter, Body, Depends, File, Form, Request, UploadFile
 from fastapi.exceptions import HTTPException
 from fastapi.responses import JSONResponse
 
@@ -30,7 +30,10 @@ from app.dependencies import (
     get_client_ip,
     get_optional_user,
 )
+from core.nanoid import generate_delete_token, generate_slug
 from core.rate_limit import check_upload_rate_limit, rate_limit_exceeded
+from core.security import hash_password
+from core.share_urls import share_page_url
 from core.supabase import get_admin_client
 
 logger = logging.getLogger(__name__)
@@ -255,3 +258,338 @@ async def put_account_key(
     if row is None:  # unreachable: the swap above just updated this row
         raise HTTPException(status_code=500, detail="Account key replaced but not found")
     return _account_key_payload(row)
+
+
+# ---------------------------------------------------------------------------
+# Encrypted items (DXE1 containers). The object is the container exactly:
+# shares/<slug>.dxe in the html-files bucket, application/octet-stream. The
+# server checks the DXE1 magic and the size cap and nothing else — it never
+# decrypts, extracts text, detects a language or makes a thumbnail.
+# ---------------------------------------------------------------------------
+
+items_router = APIRouter()
+
+DXE1_MAGIC = b"DXE1"
+# 16-byte header + 52,428,800 plaintext + 32 x 51,200 chunks (1 KiB minimum).
+MAX_CONTAINER_BYTES = 54_067_216
+
+_EXPIRATION_OPTIONS = {"1h": 3600, "6h": 21600, "24h": 86400, "7d": 604800, "30d": 2592000}
+_DEFAULT_EXPIRATION_SECS = 2592000
+
+
+def encrypted_row_fields(
+    slug: str,
+    *,
+    dek_wrapped_owner: str,
+    file_size: int,
+) -> dict:
+    """The one row shape of an encrypted share — every writer of an encrypted
+    row goes through here, and the CHECK constraints back it up."""
+    return {
+        "encrypted": True,
+        "enc_version": 1,
+        "dek_wrapped_owner": dek_wrapped_owner,
+        "title": None,
+        "content": None,
+        "content_html": None,
+        "content_text": None,
+        "language": None,
+        "encryption_iv": None,
+        "encryption_salt": None,
+        "file_name": None,
+        "file_path": None,
+        "file_type": None,
+        "mime_type": "application/octet-stream",
+        "filename": f"{slug}.dxe",
+        "file_size": file_size,
+    }
+
+
+def _container_storage_path(slug: str) -> str:
+    return f"shares/{slug}.dxe"
+
+
+async def _read_container(file) -> bytes:
+    container = await file.read()
+    if len(container) > MAX_CONTAINER_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail={"code": "container_too_large", "max_bytes": MAX_CONTAINER_BYTES},
+        )
+    if len(container) < 4 or container[:4] != DXE1_MAGIC:
+        raise _bad("bad_container", "the file must be a DXE1 container")
+    return container
+
+
+def _validate_dek_wrapped_owner(value: Any) -> str:
+    decode_b64url(value, expected_len=WRAP_LEN, field="dek_wrapped_owner")
+    return value
+
+
+def _resolve_expires_at(expires_in: str | None) -> str:
+    secs = _DEFAULT_EXPIRATION_SECS
+    if expires_in is not None:
+        ei = expires_in.strip()
+        secs = _EXPIRATION_OPTIONS.get(ei)
+        if secs is None:
+            try:
+                secs = int(ei)
+            except ValueError:
+                secs = _DEFAULT_EXPIRATION_SECS
+    return (datetime.now(timezone.utc) + timedelta(seconds=secs)).isoformat()
+
+
+async def _upload_container(slug: str, container: bytes) -> None:
+    await asyncio.to_thread(
+        lambda: get_admin_client().storage.from_("html-files").upload(
+            _container_storage_path(slug),
+            container,
+            file_options={"content-type": "application/octet-stream", "upsert": "true"},
+        ),
+    )
+
+
+async def _fetch_share_row(slug: str) -> dict | None:
+    resp = await asyncio.to_thread(
+        lambda: get_admin_client().table("shares").select("*").eq("slug", slug).execute()
+    )
+    rows = resp.data or []
+    return rows[0] if rows else None
+
+
+async def _resolve_custom_slug(custom_slug: str) -> str:
+    from app.internal.publish import _resolve_custom_slug
+    return await _resolve_custom_slug(custom_slug)
+
+
+@items_router.post("/encrypted", tags=["Encrypted shares"])
+async def create_encrypted_share(
+    request: Request,
+    file: UploadFile = File(...),
+    dek_wrapped_owner: str = Form(...),
+    is_private: bool = Form(False),
+    expires_in: str | None = Form(None),
+    burn_after_reading: bool = Form(False),
+    one_time_download: bool = Form(False),
+    password: str | None = Form(None),
+    max_downloads: int | None = Form(None),
+    custom_slug: str | None = Form(None),
+    identity: AccountIdentity = Depends(identity_writer),
+):
+    """Store a DXE1 container as a new encrypted share (ciphertext only)."""
+    ip = get_client_ip(request)
+    rate = await asyncio.to_thread(check_upload_rate_limit, ip)
+    if not rate.success:
+        raise rate_limit_exceeded(rate)
+
+    container = await _read_container(file)
+    dek = _validate_dek_wrapped_owner(dek_wrapped_owner)
+    if custom_slug and len(custom_slug) > 100:
+        raise _bad("invalid_slug", "custom_slug must be at most 100 characters")
+
+    if custom_slug:
+        slug = await _resolve_custom_slug(custom_slug)
+    else:
+        slug = generate_slug()
+
+    storage_path = _container_storage_path(slug)
+    client = get_admin_client()
+    try:
+        await _upload_container(slug, container)
+    except Exception as exc:
+        logger.error("Storage upload failed for slug=%s: %s", slug, exc)
+        raise HTTPException(status_code=500, detail="Failed to upload content") from exc
+
+    row: dict = {
+        "slug": slug,
+        "user_id": identity.user_id,
+        "storage_path": storage_path,
+        "source": "editor",
+        "is_private": is_private,
+        "delete_token": generate_delete_token(),
+        "burn_after_reading": burn_after_reading,
+        "one_time_download": one_time_download,
+        "expires_at": _resolve_expires_at(expires_in),
+        **encrypted_row_fields(slug, dek_wrapped_owner=dek, file_size=len(container)),
+    }
+    if max_downloads is not None:
+        row["max_downloads"] = max_downloads
+    if password:
+        row["password_hash"] = hash_password(password)
+
+    try:
+        await asyncio.to_thread(
+            lambda: client.table("shares").insert(row).execute()
+        )
+    except Exception as exc:
+        logger.error("DB insert failed for slug=%s: %s", slug, exc)
+        # Compensating transaction: remove the uploaded container
+        try:
+            await asyncio.to_thread(
+                lambda: client.storage.from_("html-files").remove([storage_path])
+            )
+        except Exception:
+            logger.warning("Failed to cleanup container path=%s", storage_path, exc_info=True)
+        raise HTTPException(status_code=500, detail="Failed to save share") from exc
+
+    logger.info("encrypted share created slug=%s size=%d", slug, len(container))
+    return {
+        "slug": slug,
+        "url": share_page_url(slug),
+        "filename": row["filename"],
+        "title": None,
+        "custom_slug": custom_slug,
+        "encrypted": True,
+        "enc_version": 1,
+        "encryption_iv": None,
+        "encryption_salt": None,
+        "burn_after_reading": burn_after_reading,
+        "one_time_download": one_time_download,
+        "expires_at": row["expires_at"],
+        "password_protected": bool(password),
+        "language": None,
+    }
+
+
+@items_router.put("/encrypted/{slug}", tags=["Encrypted shares"])
+async def update_encrypted_share(
+    slug: str,
+    request: Request,
+    file: UploadFile = File(...),
+    dek_wrapped_owner: str = Form(...),
+    is_private: bool | None = Form(None),
+    expires_in: str | None = Form(None),
+    max_downloads: int | None = Form(None),
+    identity: AccountIdentity = Depends(identity_writer),
+):
+    """Replace a share's container with a new DXE1 one. Owner only.
+
+    Encrypted → encrypted: the previous container becomes a version with its
+    own wrapped data key. Plain → encrypted (S2): the same operation deletes
+    the earlier plain versions, revisions and preview/thumbnail objects —
+    bucket objects are removed before the row changes, and a failure there
+    answers 500 with nothing changed.
+    """
+    ip = get_client_ip(request)
+    rate = await asyncio.to_thread(check_upload_rate_limit, ip)
+    if not rate.success:
+        raise rate_limit_exceeded(rate)
+
+    existing = await _fetch_share_row(slug)
+    if existing is None:
+        raise HTTPException(status_code=404, detail="Share not found")
+    if existing.get("user_id") != identity.user_id:
+        raise HTTPException(status_code=403, detail="Not authorized to update this share")
+
+    container = await _read_container(file)
+    dek = _validate_dek_wrapped_owner(dek_wrapped_owner)
+    client = get_admin_client()
+
+    update: dict = encrypted_row_fields(slug, dek_wrapped_owner=dek, file_size=len(container))
+    if is_private is not None:
+        update["is_private"] = is_private
+    if max_downloads is not None:
+        update["max_downloads"] = max_downloads
+    if expires_in is not None:
+        update["expires_at"] = _resolve_expires_at(expires_in)
+
+    if existing.get("enc_version") is not None:
+        # Encrypted → encrypted: snapshot the previous container as a version.
+        from app.public.versions import save_version
+        await save_version(
+            slug=slug,
+            content_text=None,
+            storage_path=existing.get("storage_path"),
+            enc_version=existing.get("enc_version"),
+            dek_wrapped_owner=existing.get("dek_wrapped_owner"),
+            file_size=existing.get("file_size"),
+        )
+        await _upload_container(slug, container)
+        await asyncio.to_thread(
+            lambda: client.table("shares").update(update).eq("slug", slug).execute()
+        )
+        logger.info("encrypted share updated slug=%s size=%d", slug, len(container))
+        return _encrypted_update_response(slug, update)
+
+    # Plain → encrypted (S2, design §12): retire every plain copy first.
+    await _transition_plain_to_encrypted(client, existing, container, update)
+    logger.info("share encrypted (plain copy retired) slug=%s size=%d", slug, len(container))
+    return _encrypted_update_response(slug, update)
+
+
+def _encrypted_update_response(slug: str, update: dict) -> dict:
+    return {
+        "slug": slug,
+        "url": share_page_url(slug),
+        "filename": update["filename"],
+        "title": None,
+        "custom_slug": None,
+        "encrypted": True,
+        "enc_version": 1,
+        "encryption_iv": None,
+        "encryption_salt": None,
+        "burn_after_reading": None,
+        "one_time_download": None,
+        "expires_at": update.get("expires_at"),
+        "password_protected": None,
+        "language": None,
+    }
+
+
+async def _transition_plain_to_encrypted(
+    client,
+    existing: dict,
+    container: bytes,
+    update: dict,
+) -> None:
+    """S2: encrypting a plain share removes its plain past in the same operation.
+
+    Order: the new container lands first (its own key), then every plain object
+    is removed strictly — any failure answers 500 with nothing changed — and
+    only then do the rows go.
+    """
+    slug = existing["slug"]
+    await _upload_container(slug, container)
+
+    plain_paths: list[str] = []
+    if existing.get("storage_path"):
+        plain_paths.append(existing["storage_path"])
+    versions = await asyncio.to_thread(
+        lambda: client.table("share_versions")
+        .select("storage_path")
+        .eq("share_slug", slug)
+        .execute()
+    )
+    for v in versions.data or []:
+        if v.get("storage_path"):
+            plain_paths.append(v["storage_path"])
+    from core.thumbnail import thumbnail_key
+    removal = list(dict.fromkeys(plain_paths + [thumbnail_key(p) for p in plain_paths]))
+
+    try:
+        await asyncio.to_thread(
+            lambda: client.storage.from_("html-files").remove(removal)
+        )
+    except Exception as exc:
+        logger.error("Failed to retire plain objects of slug=%s: %s", slug, exc)
+        # Leave the share exactly as it was: drop the container we just uploaded.
+        try:
+            await asyncio.to_thread(
+                lambda: client.storage.from_("html-files").remove(
+                    [_container_storage_path(slug)]
+                )
+            )
+        except Exception:
+            logger.warning("Failed to cleanup new container of slug=%s", slug, exc_info=True)
+        raise HTTPException(status_code=500, detail="Failed to retire plain content") from exc
+
+    share_id = existing["id"]
+    await asyncio.to_thread(
+        lambda: client.table("share_versions").delete().eq("share_slug", slug).execute()
+    )
+    await asyncio.to_thread(
+        lambda: client.table("share_revisions").delete().eq("share_id", share_id).execute()
+    )
+    await asyncio.to_thread(
+        lambda: client.table("shares").update(update).eq("id", share_id).execute()
+    )

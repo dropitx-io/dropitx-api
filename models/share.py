@@ -35,6 +35,10 @@ class ShareBase(BaseModel):
     encrypted: bool = False
     encryption_iv: str | None = None
     encryption_salt: str | None = None
+    # DXE1 ciphertext-only rows (enc_version set): the data key wrapped for the
+    # owner travels next to the container; the server can never open it.
+    enc_version: int | None = None
+    dek_wrapped_owner: str | None = None
     # Burn after reading
     burn_after_reading: bool = False
     # Download limit (A3)
@@ -137,6 +141,8 @@ class ShareMeta(BaseModel):
     burned: bool = False
     one_time_download: bool = False
     encrypted: bool = False
+    enc_version: int | None = None
+    dek_wrapped_owner: str | None = None
     is_owner: bool = False
     has_owner: bool = False
     group_id: str | None = None
@@ -163,6 +169,8 @@ class ShareMeta(BaseModel):
             burned=bool(row.get("burned")),
             one_time_download=bool(row.get("one_time_download")),
             encrypted=bool(row.get("encrypted")),
+            enc_version=row.get("enc_version"),
+            dek_wrapped_owner=row.get("dek_wrapped_owner"),
             is_owner=is_owner,
             has_owner=bool(row.get("user_id")),
             group_id=row.get("group_id"),
