@@ -297,17 +297,21 @@ async def _fetchval(conn, sql: str, params: list | tuple = ()):
     return await conn.fetchval(sql, *await _coerce(conn, sql, params))
 
 
-# Tables whose row values are key material: their parameters are never written
-# to the log, at any level (the log rule, security review N1).
-_UNLOGGABLE_TABLES = frozenset({"account_keys"})
+# The DEBUG lines below print the SQL text and the NUMBER of parameters, never
+# a parameter value: asyncpg's error messages and the row values (delete token,
+# wrapped keys, password hashes, page text) must never reach the log at any
+# level (the log rule, security review N4). An exception raised by a row write
+# is summarised by db_error() for the same reason.
 
 
-def _loggable_params(table: str, params: list) -> list:
-    """Parameters safe to log. For an unloggable table the values are replaced
-    with a marker of the same length, so log lines keep their shape."""
-    if table in _UNLOGGABLE_TABLES:
-        return ["[redacted]"] * len(params)
-    return params
+def db_error(exc: BaseException) -> str:
+    """One safe line for the log about a failed statement: the exception's
+    class name and, when it carries one, its SQLSTATE — never its message or
+    detail, which for a failed row write contains the whole failing row."""
+    sqlstate = getattr(exc, "sqlstate", None)
+    if sqlstate:
+        return f"{type(exc).__name__} (SQLSTATE {sqlstate})"
+    return type(exc).__name__
 
 
 # ---------------------------------------------------------------------------
@@ -326,7 +330,8 @@ class QueryBuilder:
         # OR together; the group ANDs with the other filters and or-groups.
         self._or_groups: list[tuple[list[tuple[str, str, Any]], bool]] = []
         self._negate_next = False
-        self._order_by: tuple[str, str] | None = None
+        # Every .order() call appends one ORDER BY term (updated_at DESC, then id).
+        self._order_by: list[tuple[str, str]] = []
         self._limit_val: int | None = None
         self._offset_val: int | None = None
         self._payload: dict | list[dict] | None = None
@@ -471,7 +476,7 @@ class QueryBuilder:
 
     # --- Pagination / ordering ---
     def order(self, col: str, desc: bool = False, foreign_table: str | None = None) -> "QueryBuilder":
-        self._order_by = (col, "DESC" if desc else "ASC"); return self
+        self._order_by.append((col, "DESC" if desc else "ASC")); return self
 
     def limit(self, n: int) -> "QueryBuilder":
         self._limit_val = n; return self
@@ -594,17 +599,20 @@ class QueryBuilder:
         sql += where
 
         if self._order_by:
-            # Qualify column with table name to avoid ambiguity in JOINs
-            order_col = self._order_by[0]
-            if "." not in order_col:
-                order_col = f"{self._table}.{order_col}"
-            sql += f" ORDER BY {order_col} {self._order_by[1]}"
+            # Qualify each column with the table name to avoid ambiguity in
+            # JOINs, in the order the calls were made.
+            terms = []
+            for order_col, direction in self._order_by:
+                if "." not in order_col:
+                    order_col = f"{self._table}.{order_col}"
+                terms.append(f"{order_col} {direction}")
+            sql += f" ORDER BY {', '.join(terms)}"
         if self._limit_val is not None:
             sql += f" LIMIT {self._limit_val}"
         if self._offset_val is not None:
             sql += f" OFFSET {self._offset_val}"
 
-        logger.debug("SQL: %s PARAMS: %s", sql, _loggable_params(self._table, params))
+        logger.debug("SQL: %s PARAMS: %d", sql, len(params))
         rows = await _fetch(conn, sql, params)
 
         # Populate count if requested
@@ -640,6 +648,7 @@ class QueryBuilder:
                 updated = [c for c in cols if c not in target] or target
                 sets = ", ".join(f"{c} = EXCLUDED.{c}" for c in updated)
                 sql += f" ON CONFLICT ({', '.join(target)}) DO UPDATE SET {sets}"
+        logger.debug("SQL: %s PARAMS: %d", sql, len(params))
         rows = await _fetch(conn, sql + " RETURNING *", params)
         return PostgRESTResponse(data=[_serialize_row(r) for r in rows])
 
@@ -679,7 +688,7 @@ class QueryBuilder:
         where, where_params = self._build_where(param_offset)
         sql = f"UPDATE {self._table} SET {', '.join(set_parts)}{where} RETURNING *"
 
-        logger.debug("SQL: %s PARAMS: %s", sql, _loggable_params(self._table, set_params + where_params))
+        logger.debug("SQL: %s PARAMS: %d", sql, len(set_params + where_params))
         rows = await _fetch(conn, sql, [*set_params, *where_params])
         return PostgRESTResponse(data=[_serialize_row(r) for r in rows])
 
@@ -757,6 +766,22 @@ def public_object_url(bucket: str, key: str) -> str:
     return f"{settings.storage_public_url.rstrip('/')}/{bucket}/{key}"
 
 
+class StorageRemoveError(RuntimeError):
+    """A delete_objects answer listed errors: the named keys did not go.
+
+    Names the bucket and the failed keys so every caller's failure branch can
+    act on the exact survivors. A key that was already gone is not an error:
+    S3 answers a delete of a missing key without an Errors entry."""
+
+    def __init__(self, bucket: str, failed_keys: list[str]):
+        self.bucket = bucket
+        self.failed_keys = failed_keys
+        super().__init__(
+            f"delete_objects failed in bucket {bucket} for "
+            f"{len(failed_keys)} key(s)"
+        )
+
+
 class StorageBucket:
     def __init__(self, bucket: str):
         self._bucket = bucket
@@ -786,9 +811,15 @@ class StorageBucket:
 
     def remove(self, paths: list[str]):
         objs = [{"Key": p} for p in paths]
-        self._client().delete_objects(
+        resp = self._client().delete_objects(
             Bucket=self._bucket, Delete={"Objects": objs}
         )
+        # The answer is read: an Errors entry means the key is still stored,
+        # and every caller's failure branch must run (the object is still
+        # there, so it must stay counted — never swept away as if gone).
+        errors = resp.get("Errors") or []
+        if errors:
+            raise StorageRemoveError(self._bucket, [e.get("Key") for e in errors])
         return {"paths": paths}
 
     def update(self, path: str, file: bytes, file_options: dict | None = None):

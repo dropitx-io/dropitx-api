@@ -39,6 +39,7 @@ from app.v1.document_helpers import (
 )
 from models.share import Author
 from core.nanoid import generate_delete_token, generate_slug
+from core.db import db_error
 from core.supabase import get_admin_client
 from core.thumbnail import remove_thumbnail
 
@@ -249,7 +250,7 @@ async def create_document(
         )
         share_row = resp.data[0]
     except Exception as exc:
-        logger.error("Share insert failed: %s", exc)
+        logger.error("Share insert failed: %s", db_error(exc))
         try:
             await asyncio.to_thread(
                 lambda: client.storage.from_(_STORAGE_BUCKET).remove([storage_path]),
@@ -419,6 +420,25 @@ async def update_document(
         # stored uncounted.
         if content_is_gone(row):
             raise HTTPException(status_code=410, detail="This share's content is gone")
+        # A share with member rows in share_files is not a single page: this
+        # write would rewrite the first member while the account is counted by
+        # the members' sizes. Refused before anything is read, uploaded or
+        # written, with the same shape as PUT /api/publish/{slug}.
+        member_files = await asyncio.to_thread(
+            lambda: client.table("share_files")
+            .select("id")
+            .eq("share_id", row["id"])
+            .limit(1)
+            .execute()
+        )
+        if member_files.data:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "multipart_share_unsupported",
+                    "message": "A share with multiple files cannot be updated here in Stage 1",
+                },
+            )
         if row.get("enc_version") is not None and (_CONTENT_BEARING_FIELDS & body.model_fields_set):
             raise encrypted_conflict()
         if auth.team_id is not None and body.is_private is not None:
@@ -440,7 +460,7 @@ async def update_document(
                     .execute()
                 )
             except Exception as exc:
-                logger.error("Privacy update failed for %s: %s", slug, exc)
+                logger.error("Privacy update failed for %s: %s", slug, db_error(exc))
                 raise HTTPException(status_code=500, detail="Failed to update document") from exc
             new_row = (toggled.data or [None])[0]
             if new_row is None:
@@ -505,7 +525,7 @@ async def update_document(
         try:
             updated = await swap_revision(client, row, update_data)
         except Exception as exc:
-            logger.error("Document update failed for %s: %s", slug, exc)
+            logger.error("Document update failed for %s: %s", slug, db_error(exc))
             raise HTTPException(status_code=500, detail="Failed to update document") from exc
         if updated is not None:
             break
@@ -581,5 +601,5 @@ async def delete_document(
             lambda: client.table("shares").delete().eq("id", row["id"]).execute(),
         )
     except Exception as exc:
-        logger.error("Share delete failed for %s: %s", slug, exc)
+        logger.error("Share delete failed for %s: %s", slug, db_error(exc))
         raise HTTPException(status_code=500, detail="Failed to delete document") from exc

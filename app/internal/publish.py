@@ -18,6 +18,7 @@ from core.nanoid import generate_delete_token, generate_slug
 from core.rate_limit import check_upload_rate_limit, rate_limit_exceeded
 from core.security import hash_password
 from core.share_urls import share_page_url
+from core.db import db_error
 from core.supabase import get_admin_client
 
 logger = logging.getLogger(__name__)
@@ -193,7 +194,7 @@ async def publish(
             lambda: client.table("shares").insert(share_data).execute(),
         )
     except Exception as exc:
-        logger.error("DB insert failed for slug=%s: %s", slug, exc)
+        logger.error("DB insert failed for slug=%s: %s", slug, db_error(exc))
         # Compensating transaction: remove uploaded file
         await _cleanup_storage(storage_path)
         raise HTTPException(status_code=500, detail="Failed to save share") from exc
@@ -316,6 +317,19 @@ async def update_publish(
     # non-owner learns nothing about the row's state.
     if content_is_gone(existing):
         raise HTTPException(status_code=410, detail="This share's content is gone")
+
+    # A v1 document (source `api`) has its own writer: this editor write would
+    # overwrite the row's file_size and content_text under the object a v1
+    # reader uses and store a shares/<slug>.html nobody reads. Refused before
+    # anything is stored, with the same shape as the multipart refusal.
+    if existing.get("source") == "api":
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "api_document_unsupported",
+                "message": "Edit this document through the v1 API",
+            },
+        )
 
     # A share with member files is not a single page: today's write would
     # snapshot the first member as if it were the page, store a
@@ -452,7 +466,7 @@ async def update_publish(
     try:
         updated = await asyncio.to_thread(cond.execute)
     except Exception as exc:
-        logger.error("DB update failed for slug=%s: %s", slug, exc)
+        logger.error("DB update failed for slug=%s: %s", slug, db_error(exc))
         # A database error after the plain upload must not leave the plain
         # object at its fixed key beside a still-encrypted row (the row
         # names a container key, so the re-read finds a different key and

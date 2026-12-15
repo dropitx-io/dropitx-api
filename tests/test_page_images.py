@@ -429,6 +429,44 @@ def test_i9_the_transition_logs_carry_no_page_content_and_no_image_bytes(
 
 
 # ---------------------------------------------------------------------------
+# F1: a recorded row of another user with this owner's key shape is never retired
+# ---------------------------------------------------------------------------
+
+def test_f1_another_users_row_with_this_owners_key_shape_is_never_retired(
+    client, seed
+):
+    """Mutation: the user_id filter dropped from the image_uploads lookup →
+    fails (the other user's row is retired through this owner's page)."""
+    owner_x = seed.user()
+    owner_y = seed.user()
+    # Y owns a recorded image whose storage_path has the shape of X's key.
+    y_key = f"public/uploads/{owner_x.id}/{uuid.uuid4().hex}.png"
+    html_files(seed).upload(y_key, IMG_BYTES, file_options={"content-type": "image/png"})
+    seed.db.table("image_uploads").insert({
+        "user_id": owner_y.id,
+        "storage_path": y_key,
+        "file_size": len(IMG_BYTES),
+    }).execute()
+
+    # X's page names that key.
+    content = img_reference("/html-files/" + y_key)
+    slug = publish_page(client, seed, owner_x, content)
+    x_used_before = used_of(seed.db, owner_x.id)
+
+    container, dek = make_container(canary=f"{PAGE_CANARY}-f1")
+    assert _encrypt_slug(client, slug, container, dek).status_code == 200
+
+    # Y's row and the object are untouched; X's usage moved by the container only
+    assert object_bytes(html_files(seed), y_key) is not None
+    rows = seed.db.table("image_uploads").select("id").eq(
+        "user_id", owner_y.id
+    ).eq("storage_path", y_key).execute().data
+    assert len(rows) == 1
+    expected = x_used_before - len(content.encode("utf-8")) + len(container)
+    assert used_of(seed.db, owner_x.id) == expected, used_of(seed.db, owner_x.id)
+
+
+# ---------------------------------------------------------------------------
 # M1: PUT /api/publish/{slug} refuses a multi-file share
 # ---------------------------------------------------------------------------
 

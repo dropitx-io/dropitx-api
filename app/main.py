@@ -1,3 +1,9 @@
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+from contextlib import asynccontextmanager
 from typing import Awaitable, Callable
 
 from fastapi import FastAPI, Request, Response
@@ -10,6 +16,37 @@ from app.dashboard.router import router as dashboard_router, invite_actions
 from app.public.router import router as public_router
 from app.internal.router import router as internal_router
 from app.auth.router import router as auth_router
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Start the app's own logging and the expiry cleanup loop with the server.
+
+    Under pytest (``PYTEST_CURRENT_URL`` in the environment) neither runs: the
+    suite's log tests capture through pytest's own handler, and the cleanup
+    loop must never touch a test database. Uvicorn's access lines are left as
+    they were: the app's own lines are new, nothing written today is lost."""
+    under_pytest = "PYTEST_CURRENT_URL" in os.environ
+    task: asyncio.Task | None = None
+    if not under_pytest:
+        from core.logging_config import setup_logging
+
+        setup_logging(level=settings.log_level)
+        # The app's lines are new; uvicorn's access lines stay as they are.
+        logging.getLogger("uvicorn.access").setLevel(logging.INFO)
+        from app.services.cleanup import run_cleanup_loop
+
+        task = asyncio.create_task(run_cleanup_loop())
+    try:
+        yield
+    finally:
+        if task is not None:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+
 
 _tags_metadata = [
     {
@@ -97,6 +134,7 @@ app = FastAPI(
     openapi_tags=_tags_metadata,
     contact={"name": "DropItX", "url": "https://dropitx.com"},
     license_info={"name": "Private"},
+    lifespan=lifespan,
 )
 
 app.add_middleware(

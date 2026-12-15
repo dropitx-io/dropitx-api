@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from datetime import datetime, timezone
+from core.db import db_error
 from core.supabase import get_admin_client
 
 logger = logging.getLogger(__name__)
@@ -108,7 +109,7 @@ async def cleanup_expired_shares() -> int:
             deleted += 1
             logger.info("Deleted expired share %s (slug=%s)", row["id"], row.get("slug"))
         except Exception as exc:
-            logger.error("Failed to delete expired share %s: %s", row.get("id"), exc)
+            logger.error("Failed to delete expired share %s: %s", row.get("id"), db_error(exc))
 
     return deleted
 

@@ -191,8 +191,22 @@ async def _remove_share_storage(row: dict) -> None:
 
 
 async def delete_share_row(row: dict, actor_id: str | None = None) -> None:
-    """Delete a share and its storage (best-effort). ``actor_id`` is None when nobody asked (expiry)."""
+    """Delete a share and its storage (best-effort). ``actor_id`` is None when nobody asked (expiry).
+
+    The page's uploaded images are collected while the plain content can still
+    be read and retired after the row delete, best effort — a failure in the
+    retire is a warning, never a failure of the delete (a failed read is a
+    warning of the collect)."""
     client = get_admin_client()
+    from app.internal.page_images import collect_page_images, retire_page_images
+    plain_images: list[str] = []
+    try:
+        plain_images = await collect_page_images(client, row, strict=False)
+    except Exception:
+        logger.warning(
+            "Failed to collect the page images of %s before its delete",
+            row.get("slug"), exc_info=True,
+        )
     await record_share_removed(row, actor_id)
     await _remove_share_storage(row)
     try:
@@ -201,6 +215,12 @@ async def delete_share_row(row: dict, actor_id: str | None = None) -> None:
         )
     except Exception:
         logger.warning("Failed to delete share row %s", row["id"], exc_info=True)
+    try:
+        await retire_page_images(client, row, plain_images)
+    except Exception:
+        logger.warning(
+            "Failed to retire the page images of %s", row.get("slug"), exc_info=True,
+        )
 
 
 async def _retire_share_content(row: dict, *, burned: bool) -> None:
@@ -219,8 +239,21 @@ async def _retire_share_content(row: dict, *, burned: bool) -> None:
     ``versions/{slug}/`` down, so an object stored between the reads above and
     the deletes is not left behind either. Failures of the reads and the sweep
     stay warning-only; the tombstone is what the row already is after the mark.
-    """
+
+    The plain page's uploaded images are collected before the mark (not
+    strict: a failed read is a warning) and retired at the very end, after
+    the two sweeps, best effort — a failure in the retire never fails the
+    burn or the consume."""
     client = get_admin_client()
+    from app.internal.page_images import collect_page_images, retire_page_images
+    plain_images: list[str] = []
+    try:
+        plain_images = await collect_page_images(client, row, strict=False)
+    except Exception:
+        logger.warning(
+            "Failed to collect the page images of %s before its retire",
+            row.get("slug"), exc_info=True,
+        )
     update: dict = {"content_text": None}
     if burned:
         update["burned"] = True
@@ -277,6 +310,12 @@ async def _retire_share_content(row: dict, *, burned: bool) -> None:
     except Exception:
         logger.warning(
             "Failed to sweep the version snapshots of %s", row.get("slug"), exc_info=True
+        )
+    try:
+        await retire_page_images(client, row, plain_images)
+    except Exception:
+        logger.warning(
+            "Failed to retire the page images of %s", row.get("slug"), exc_info=True,
         )
 
 

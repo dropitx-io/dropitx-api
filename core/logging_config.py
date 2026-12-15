@@ -10,8 +10,30 @@ from contextvars import ContextVar
 request_id_var: ContextVar[str] = ContextVar("request_id", default="")
 
 
+def _database_error_line(exc: BaseException) -> str | None:
+    """A one-line summary for an exception that carries a `sqlstate` (asyncpg's
+    errors): its class name, its SQLSTATE and its constraint name when it has
+    one — never its message or detail, which for a failed row write contains
+    the whole failing row (delete token, wrapped keys, password hash). Any
+    other exception answers None and is formatted as today."""
+    sqlstate = getattr(exc, "sqlstate", None)
+    if not sqlstate:
+        return None
+    parts = [f"{type(exc).__name__} (SQLSTATE {sqlstate})"]
+    constraint = getattr(exc, "constraint", None)
+    if constraint:
+        parts.append(f"constraint {constraint}")
+    return " ".join(parts)
+
+
 class JSONFormatter(logging.Formatter):
     """Emit log records as one JSON line per entry."""
+
+    def formatException(self, ei) -> str:
+        line = _database_error_line(ei[1])
+        if line is not None:
+            return line + "\n"
+        return super().formatException(ei)
 
     def format(self, record: logging.LogRecord) -> str:
         log_entry: dict = {
@@ -42,6 +64,12 @@ class JSONFormatter(logging.Formatter):
 
 class ReadableFormatter(logging.Formatter):
     """Human-friendly formatter for local development."""
+
+    def formatException(self, ei) -> str:
+        line = _database_error_line(ei[1])
+        if line is not None:
+            return line + "\n"
+        return super().formatException(ei)
 
     def format(self, record: logging.LogRecord) -> str:
         req_id = request_id_var.get("")

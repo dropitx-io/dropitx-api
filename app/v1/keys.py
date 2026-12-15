@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 
 from app.dependencies import User, get_current_user
 from core.security import generate_api_key, hash_api_key
+from core.db import db_error
 from core.supabase import get_admin_client
 from models.api_key import ApiKeyCreate, ApiKeyCreateResponse, ApiKeyResponse
 
@@ -51,7 +52,7 @@ async def create_key(
         )
         row = resp.data[0]
     except Exception as exc:
-        logger.error("API key insert failed: %s", exc)
+        logger.error("API key insert failed: %s", db_error(exc))
         raise HTTPException(status_code=500, detail="Failed to create API key") from exc
 
     return ApiKeyCreateResponse(
@@ -143,7 +144,7 @@ async def revoke_key(
             .execute(),
         )
     except Exception as exc:
-        logger.error("API key revoke failed: %s", exc)
+        logger.error("API key revoke failed: %s", db_error(exc))
         raise HTTPException(status_code=500, detail="Failed to revoke API key") from exc
 
 

@@ -100,8 +100,11 @@ def test_create_team_invite_defaults_expiry_to_seven_days(db, seed):
         "p_invited_by": uid, "p_token": f"tok-{_tag()}",
     }).execute()
 
-    (row,) = db.table("team_invitations").select("expires_at").eq("team_id", team["id"]).execute().data
-    left = datetime.fromisoformat(row["expires_at"]) - datetime.now(timezone.utc)
+    (row,) = db.table("team_invitations").select("expires_at, created_at").eq("team_id", team["id"]).execute().data
+    # The comparison uses the database's clock, not the host's: the row's own
+    # created_at carries the `now()` default stamped in the same statement the
+    # expiry was computed in, so host-database clock skew cannot flake.
+    left = datetime.fromisoformat(row["expires_at"]) - datetime.fromisoformat(row["created_at"])
     assert timedelta(days=6, hours=23) < left <= timedelta(days=7)
 
 

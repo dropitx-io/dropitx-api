@@ -32,6 +32,7 @@ from app.v1.document_helpers import (
 )
 from app.since import parse_since
 from models.share import ShareRevision, RevisionListResponse
+from core.db import db_error
 from core.supabase import get_admin_client
 
 logger = logging.getLogger(__name__)
@@ -86,7 +87,7 @@ async def save_revision(
         logger.info("Saved revision %d for share %s", revision, share_id)
     except Exception as exc:
         # Non-fatal: the edit itself must not fail because history could not be written.
-        logger.error("Failed to save revision %d for share %s: %s", revision, share_id, exc)
+        logger.error("Failed to save revision %d for share %s: %s", revision, share_id, db_error(exc))
 
 
 async def delete_saved_revision(share_id: str, revision: int) -> None:
@@ -215,6 +216,25 @@ async def restore_revision(
     # uncounted.
     if content_is_gone(row):
         raise HTTPException(status_code=410, detail="This share's content is gone")
+    # A share with member rows in share_files is not a single page: this
+    # restore would rewrite the first member while the account is counted by
+    # the members' sizes. Refused before anything is read, uploaded or
+    # written, with the same shape as PUT /api/publish/{slug}.
+    member_files = await asyncio.to_thread(
+        lambda: client.table("share_files")
+        .select("id")
+        .eq("share_id", row["id"])
+        .limit(1)
+        .execute()
+    )
+    if member_files.data:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "multipart_share_unsupported",
+                "message": "A share with multiple files cannot be restored here in Stage 1",
+            },
+        )
     if row.get("enc_version") is not None:
         # Refused before any write: no snapshot of the ciphertext is taken either.
         raise encrypted_conflict()
@@ -299,7 +319,7 @@ async def restore_revision(
     try:
         updated = await swap_revision(client, row, restored_meta)
     except Exception as exc:
-        logger.error("DB update failed during restore: %s", exc)
+        logger.error("DB update failed during restore: %s", db_error(exc))
         raise HTTPException(status_code=500, detail="Failed to update share") from exc
     if updated is None:
         # The claim matched nothing: another writer got there first, or the

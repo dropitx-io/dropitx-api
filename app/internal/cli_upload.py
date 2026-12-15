@@ -24,6 +24,7 @@ from core.extract_text import extract_text_from_html, extract_text_from_markdown
 from core.nanoid import generate_delete_token, generate_slug
 from core.rate_limit import check_upload_rate_limit, rate_limit_exceeded
 from core.security import hash_api_key
+from core.db import db_error
 from core.supabase import get_admin_client
 
 logger = logging.getLogger(__name__)
@@ -331,7 +332,7 @@ async def cli_upload(
         )
         share_row = resp.data[0]
     except Exception as exc:
-        logger.error("CLI DB insert failed for slug=%s: %s", slug, exc)
+        logger.error("CLI DB insert failed for slug=%s: %s", slug, db_error(exc))
         await _cleanup_storage(storage_path)
         raise HTTPException(status_code=500, detail="Failed to save share") from exc
     
@@ -498,7 +499,7 @@ async def cli_upload_text(
         )
         share_row = resp.data[0]
     except Exception as exc:
-        logger.error("CLI text DB insert failed for slug=%s: %s", slug, exc)
+        logger.error("CLI text DB insert failed for slug=%s: %s", slug, db_error(exc))
         await _cleanup_storage(storage_path)
         raise HTTPException(status_code=500, detail="Failed to save share") from exc
     

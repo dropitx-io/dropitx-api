@@ -18,6 +18,8 @@ class Settings(BaseSettings):
     # --- App ---
     allowed_origins: str = "http://localhost:3000"
     frontend_url: str = "http://localhost:3000"
+    # Root log level of the app's own logging (uvicorn.access stays INFO).
+    log_level: str = "INFO"
 
     model_config = {"env_file": ".env", "env_file_encoding": "utf-8", "extra": "ignore"}
 
