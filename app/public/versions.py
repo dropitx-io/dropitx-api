@@ -259,20 +259,19 @@ async def restore_version(
 
     # Restoring an encrypted version keeps the share encrypted (the row shape
     # comes from the one encrypted write path); a plain version restores plain.
+    update_data: dict = {"file_size": restored_size}
     if restored_enc is not None:
-        from app.internal.e2ee import encrypted_row_fields
-        update_data = encrypted_row_fields(
+        from app.internal.e2ee import apply_encrypted_row_fields
+        apply_encrypted_row_fields(
+            update_data,
             slug,
             dek_wrapped_owner=version_row.get("dek_wrapped_owner"),
             file_size=restored_size,
         )
     else:
-        update_data: dict = {
-            "file_size": restored_size,
-            "encrypted": False,
-            "enc_version": None,
-            "dek_wrapped_owner": None,
-        }
+        update_data["encrypted"] = False
+        update_data["enc_version"] = None
+        update_data["dek_wrapped_owner"] = None
         if restored_content_text is not None:
             update_data["content_text"] = restored_content_text
 

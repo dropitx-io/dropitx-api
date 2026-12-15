@@ -218,7 +218,7 @@ async def put_account_key(
     client = get_admin_client()
     existing = await _fetch_account_key(client, identity.user_id)
 
-    row_values = {
+    update_values = {
         "kdf_id": KDF_ID,
         "kdf_iterations": fields["kdf_iterations"],
         "salt": body.get("salt"),
@@ -229,11 +229,11 @@ async def put_account_key(
     if existing is None:
         # Create (S5: setup runs only on a 404). A concurrent create loses the
         # race and answers 409.
+        insert_row: dict = {"user_id": identity.user_id}
+        insert_row.update(update_values)
         try:
             created = await asyncio.to_thread(
-                lambda: client.table("account_keys").insert(
-                    {"user_id": identity.user_id, **row_values}
-                ).execute()
+                lambda: client.table("account_keys").insert(insert_row).execute()
             )
         except Exception:
             if await _fetch_account_key(client, identity.user_id) is not None:
@@ -252,7 +252,7 @@ async def put_account_key(
     # saw, so a concurrent replace answers 409 instead of overwriting blindly.
     swapped = await asyncio.to_thread(
         lambda: client.table("account_keys")
-        .update(row_values)
+        .update(update_values)
         .eq("user_id", identity.user_id)
         .eq("updated_at", existing["updated_at"])
         .execute()
@@ -284,7 +284,8 @@ _EXPIRATION_OPTIONS = {"1h": 3600, "6h": 21600, "24h": 86400, "7d": 604800, "30d
 _DEFAULT_EXPIRATION_SECS = 2592000
 
 
-def encrypted_row_fields(
+def apply_encrypted_row_fields(
+    row: dict,
     slug: str,
     *,
     dek_wrapped_owner: str,
@@ -292,7 +293,7 @@ def encrypted_row_fields(
 ) -> dict:
     """The one row shape of an encrypted share — every writer of an encrypted
     row goes through here, and the CHECK constraints back it up."""
-    return {
+    row.update({
         "encrypted": True,
         "enc_version": 1,
         "dek_wrapped_owner": dek_wrapped_owner,
@@ -310,7 +311,8 @@ def encrypted_row_fields(
         "filename": f"{slug}.dxe",
         "storage_path": _container_storage_path(slug),
         "file_size": file_size,
-    }
+    })
+    return row
 
 
 def _container_storage_path(slug: str) -> str:
@@ -417,8 +419,8 @@ async def create_encrypted_share(
         "burn_after_reading": burn_after_reading,
         "one_time_download": one_time_download,
         "expires_at": _resolve_expires_at(expires_in),
-        **encrypted_row_fields(slug, dek_wrapped_owner=dek, file_size=len(container)),
     }
+    apply_encrypted_row_fields(row, slug, dek_wrapped_owner=dek, file_size=len(container))
     if max_downloads is not None:
         row["max_downloads"] = max_downloads
     if password:
@@ -492,14 +494,6 @@ async def update_encrypted_share(
     dek = _validate_dek_wrapped_owner(dek_wrapped_owner)
     client = get_admin_client()
 
-    update: dict = encrypted_row_fields(slug, dek_wrapped_owner=dek, file_size=len(container))
-    if is_private is not None:
-        update["is_private"] = is_private
-    if max_downloads is not None:
-        update["max_downloads"] = max_downloads
-    if expires_in is not None:
-        update["expires_at"] = _resolve_expires_at(expires_in)
-
     if existing.get("enc_version") is not None:
         # Encrypted → encrypted: snapshot the previous container as a version.
         from app.public.versions import save_version
@@ -511,6 +505,14 @@ async def update_encrypted_share(
             dek_wrapped_owner=existing.get("dek_wrapped_owner"),
             file_size=existing.get("file_size"),
         )
+        update: dict = {}
+        apply_encrypted_row_fields(update, slug, dek_wrapped_owner=dek, file_size=len(container))
+        if is_private is not None:
+            update["is_private"] = is_private
+        if max_downloads is not None:
+            update["max_downloads"] = max_downloads
+        if expires_in is not None:
+            update["expires_at"] = _resolve_expires_at(expires_in)
         await _upload_container(slug, container)
         await asyncio.to_thread(
             lambda: client.table("shares").update(update).eq("slug", slug).execute()
@@ -519,9 +521,13 @@ async def update_encrypted_share(
         return _encrypted_update_response(slug, update)
 
     # Plain → encrypted (S2, design §12): retire every plain copy first.
-    await _transition_plain_to_encrypted(client, existing, container, update)
+    applied = await _transition_plain_to_encrypted(
+        client, existing, container, dek,
+        is_private, max_downloads,
+        _resolve_expires_at(expires_in) if expires_in is not None else None,
+    )
     logger.info("share encrypted (plain copy retired) slug=%s size=%d", slug, len(container))
-    return _encrypted_update_response(slug, update)
+    return _encrypted_update_response(slug, applied)
 
 
 def _encrypted_update_response(slug: str, update: dict) -> dict:
@@ -547,8 +553,11 @@ async def _transition_plain_to_encrypted(
     client,
     existing: dict,
     container: bytes,
-    update: dict,
-) -> None:
+    dek_wrapped_owner: str,
+    is_private: bool | None,
+    max_downloads: int | None,
+    expires_at: str | None,
+) -> dict:
     """S2: encrypting a plain share removes its plain past in the same operation.
 
     Order: the new container lands first (its own key), then every plain object
@@ -556,8 +565,17 @@ async def _transition_plain_to_encrypted(
     only then do the rows go.
     """
     slug = existing["slug"]
-    await _upload_container(slug, container)
+    update: dict = {}
+    apply_encrypted_row_fields(update, slug, dek_wrapped_owner=dek_wrapped_owner,
+                               file_size=len(container))
+    if is_private is not None:
+        update["is_private"] = is_private
+    if max_downloads is not None:
+        update["max_downloads"] = max_downloads
+    if expires_at is not None:
+        update["expires_at"] = expires_at
 
+    await _upload_container(slug, container)
     plain_paths: list[str] = []
     if existing.get("storage_path"):
         plain_paths.append(existing["storage_path"])
@@ -600,3 +618,4 @@ async def _transition_plain_to_encrypted(
     await asyncio.to_thread(
         lambda: client.table("shares").update(update).eq("id", share_id).execute()
     )
+    return update
