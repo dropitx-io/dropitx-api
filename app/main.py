@@ -1,4 +1,6 @@
-from fastapi import FastAPI
+from typing import Awaitable, Callable
+
+from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 
 from core.config import settings
@@ -105,6 +107,27 @@ app.add_middleware(
     # A 429's wait time must be readable by the browser app.
     expose_headers=["Retry-After"],
 )
+
+# Stage 1 rule: no cache may ever hold an answer of the account-key and
+# account endpoints — success or error. The success handlers already set the
+# header; the middleware is the one place that also covers the answers raised
+# before (401 without credentials, 403 for a team key) or beside (422 for a
+# body that is not JSON) the handler, which FastAPI renders without it.
+_ACCOUNT_NO_STORE_PATHS = frozenset({"/api/account", "/api/account/key"})
+
+
+@app.middleware("http")
+async def no_store_on_account_answers(
+    request: Request, call_next: Callable[[Request], Awaitable[Response]]
+) -> Response:
+    response = await call_next(request)
+    if (
+        request.url.path.rstrip("/") in _ACCOUNT_NO_STORE_PATHS
+        and "cache-control" not in response.headers
+    ):
+        response.headers["cache-control"] = "no-store"
+    return response
+
 
 app.include_router(v1_router, prefix="/api/v1")
 app.include_router(dashboard_router, prefix="/api/dashboard")
