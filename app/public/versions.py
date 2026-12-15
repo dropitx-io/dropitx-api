@@ -10,6 +10,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
 
 from app.dependencies import User, get_current_user
+from app.v1.document_helpers import content_is_gone
 from core.supabase import get_admin_client
 
 logger = logging.getLogger(__name__)
@@ -280,6 +281,12 @@ async def restore_version(
     share_row = share_resp.data[0]
     if share_row.get("user_id") != user.id:
         raise HTTPException(status_code=403, detail="Not authorized")
+    # A retired row (burned, or a consumed one-time download) holds no content
+    # and counts nothing (PR 3, security round): a restore would write
+    # uncounted bytes. After the owner check, so a non-owner learns nothing
+    # about the row's state.
+    if content_is_gone(share_row):
+        raise HTTPException(status_code=410, detail="This share's content is gone")
 
     # Fetch the target version
     try:
@@ -323,6 +330,25 @@ async def restore_version(
     if not restored_storage_path or restored_storage_path == share_storage_path:
         raise HTTPException(status_code=409, detail="This version has no saved content to restore")
 
+    # Copy the version's own snapshot over the share's live object
+    if restored_enc is not None:
+        content_type = "application/octet-stream"
+    else:
+        content_type = f"{share_row.get('mime_type') or 'text/html'}; charset=utf-8"
+    try:
+        content_bytes = await asyncio.to_thread(
+            lambda: client.storage.from_(_BUCKET).download(restored_storage_path)
+        )
+    except Exception as exc:
+        logger.error("Storage update failed during restore: %s", exc)
+        raise HTTPException(status_code=500, detail="Failed to restore content") from exc
+    restored_size = len(content_bytes)
+    # Storage capacity (PR 3), before anything is stored — before the snapshot
+    # below as well: the current content stays counted (it becomes the
+    # snapshot), so only the restored bytes are new.
+    from app.internal.storage import ensure_storage_capacity
+    await ensure_storage_capacity(client, share_row.get("user_id"), restored_size)
+
     # Save current state as a new version before restoring (an encrypted current
     # state keeps its own wrapped data key). The inserted row comes back so a
     # lost race can delete exactly this snapshot.
@@ -335,16 +361,7 @@ async def restore_version(
         file_size=share_row.get("file_size"),
     )
 
-    # Copy the version's own snapshot over the share's live object
-    if restored_enc is not None:
-        content_type = "application/octet-stream"
-    else:
-        content_type = f"{share_row.get('mime_type') or 'text/html'}; charset=utf-8"
     try:
-        content_bytes = await asyncio.to_thread(
-            lambda: client.storage.from_(_BUCKET).download(restored_storage_path)
-        )
-        restored_size = len(content_bytes)
         await asyncio.to_thread(
             lambda: client.storage.from_(_BUCKET).upload(
                 share_storage_path,
@@ -492,6 +509,7 @@ async def save_version(
         next_version = 1
 
     snapshot_path = None
+    snapshot_size = None
     if storage_path:
         candidate = _version_storage_path(slug, next_version, encrypted=is_encrypted)
         try:
@@ -510,12 +528,22 @@ async def save_version(
                     },
                 ),
             )
+            # The snapshot's own byte length (PR 3), recorded only after the
+            # snapshot upload succeeded: no object, no row, no size (security
+            # review note on the over-count edge).
+            snapshot_size = len(content_bytes)
             snapshot_path = candidate
         except Exception:
             logger.warning("Failed to snapshot %s for version %d of slug=%s",
                            storage_path, next_version, slug, exc_info=True)
 
     # Insert version record
+    if is_encrypted and storage_path and snapshot_path is None:
+        # No object means nothing to restore for an encrypted version, and the
+        # CHECK requires the container key: no row (security review).
+        logger.warning("Snapshot of %s failed; no version row recorded for slug=%s",
+                       storage_path, slug)
+        return None
     record: dict = {
         "share_slug": slug,
         "content_text": None if is_encrypted else content_text,
@@ -526,6 +554,9 @@ async def save_version(
         record["enc_version"] = enc_version
         record["dek_wrapped_owner"] = dek_wrapped_owner
         record["file_size"] = file_size
+    elif snapshot_size is not None:
+        # A plain snapshot carries the size of the object it stored (PR 3).
+        record["file_size"] = snapshot_size
     try:
         resp = await asyncio.to_thread(
             lambda: client.table("share_versions").insert(record).execute()

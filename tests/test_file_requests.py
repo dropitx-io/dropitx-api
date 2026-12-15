@@ -53,6 +53,36 @@ def override_auth(user):
     app.dependency_overrides[get_current_user] = lambda: user
 
 
+def _mocked_upload_client(request_row=None, upload_row=None):
+    """A mock admin client wired for the upload flow — the storage-capacity
+    reads of PR 3 (the owner's usage and plan) included."""
+    mock_client = MagicMock()
+
+    def _table(name):
+        builder = MagicMock()
+        if name == "file_requests":
+            builder.select.return_value.eq.return_value.execute.return_value = MagicMock(
+                data=[request_row] if request_row is not None else []
+            )
+            builder.update.return_value.eq.return_value.execute.return_value = MagicMock()
+        elif name == "account_plans":
+            builder.select.return_value.eq.return_value.execute.return_value = MagicMock(data=[])
+        elif name == "plans":
+            builder.select.return_value.eq.return_value.execute.return_value = MagicMock(
+                data=[{"id": "free", "name": "Free", "storage_limit_bytes": 1_000_000_000}]
+            )
+        elif name == "file_request_uploads":
+            builder.insert.return_value.execute.return_value = MagicMock(
+                data=[upload_row or {}]
+            )
+        return builder
+
+    mock_client.table.side_effect = _table
+    mock_client.rpc.return_value.execute.return_value = MagicMock(data=0)
+    mock_client.storage.from_.return_value.upload.return_value = MagicMock()
+    return mock_client
+
+
 def _make_file_request_row(**overrides):
     """Create a mock file_requests row."""
     now = datetime.now(timezone.utc)
@@ -260,17 +290,15 @@ class TestUploadToRequest:
 
     @patch("app.public.file_requests.get_admin_client")
     def test_upload_success(self, mock_get_client, client):
-        mock_client = MagicMock()
+        mock_client = _mocked_upload_client(
+            request_row=_make_file_request_row(),
+            upload_row={
+                "id": "up-1", "filename": "test.pdf", "file_size": 100,
+                "mime_type": "application/pdf",
+                "created_at": datetime.now(timezone.utc).isoformat(),
+            },
+        )
         mock_get_client.return_value = mock_client
-
-        mock_client.table.return_value.select.return_value.eq.return_value.execute.return_value = MagicMock(
-            data=[_make_file_request_row()]
-        )
-        mock_client.storage.from_.return_value.upload.return_value = MagicMock()
-        mock_client.table.return_value.insert.return_value.execute.return_value = MagicMock(
-            data=[{"id": "up-1", "filename": "test.pdf", "file_size": 100, "mime_type": "application/pdf", "created_at": datetime.now(timezone.utc).isoformat()}]
-        )
-        mock_client.table.return_value.update.return_value.eq.return_value.execute.return_value = MagicMock()
 
         resp = client.post(
             "/api/requests/testslug/upload",
@@ -370,16 +398,15 @@ class TestUploadToRequest:
 
     @patch("app.public.file_requests.get_admin_client")
     def test_upload_with_uploader_info(self, mock_get_client, client):
-        mock_client = MagicMock()
+        mock_client = _mocked_upload_client(
+            request_row=_make_file_request_row(require_name=True, require_email=True),
+            upload_row={
+                "id": "up-info", "filename": "resume.pdf", "file_size": 200,
+                "mime_type": "application/pdf",
+                "created_at": datetime.now(timezone.utc).isoformat(),
+            },
+        )
         mock_get_client.return_value = mock_client
-        mock_client.table.return_value.select.return_value.eq.return_value.execute.return_value = MagicMock(
-            data=[_make_file_request_row(require_name=True, require_email=True)]
-        )
-        mock_client.storage.from_.return_value.upload.return_value = MagicMock()
-        mock_client.table.return_value.insert.return_value.execute.return_value = MagicMock(
-            data=[{"id": "up-info", "filename": "resume.pdf", "file_size": 200, "mime_type": "application/pdf", "created_at": datetime.now(timezone.utc).isoformat()}]
-        )
-        mock_client.table.return_value.update.return_value.eq.return_value.execute.return_value = MagicMock()
 
         resp = client.post(
             "/api/requests/testslug/upload",

@@ -62,6 +62,37 @@ Every 429 a rate limit produces (`core.rate_limit.rate_limit_exceeded`) carries 
 
 `request_id` is propagated by `RequestTrackingMiddleware` and the `request_id_var` context variable from `core/logging_config.py`.
 
+## Plans and storage limits
+
+Every byte an account stores is counted once by the SQL function `account_storage_used` (`infra/init/09_plans_storage.sql`) at **17 call sites** (the 15 rows below; two name two paths): owned shares (multi-file shares count their member files only, which the share row's `file_size` already sums; a burned share or a consumed one-time download — a row whose content `_retire_share_content` retired — counts **0**, and writers refuse it with **410**), version snapshots (a legacy row without `file_size` counts its `content_text` bytes), revision snapshots, editor images (`image_uploads`) and files uploaded to the account's file requests. The account's plan gives the limit — `plans`: Free 1,000,000,000 bytes, Pro 5,000,000,000 (decimal, as the FAQ's "1 GB"); `account_plans` holds the assignment and **no row means Free**. No endpoint changes a plan: until checkout exists, a plan is set by SQL:
+
+```sql
+INSERT INTO account_plans (user_id, plan_id) VALUES ('<uid>', 'pro')
+ON CONFLICT (user_id) DO UPDATE SET plan_id = EXCLUDED.plan_id;
+```
+
+Every path below answers **413 `storage_limit`** with `used_bytes` and `limit_bytes` when the write would take the account over its limit (`used − replaced + incoming > limit`); at the limit exactly the write succeeds. Anonymous uploads (no session, no API key) are not checked.
+
+| Path | Counted against | Incoming bytes |
+|---|---|---|
+| `POST /api/publish` | session user | the content's UTF-8 length |
+| `PUT /api/publish/{slug}` | session user | the new content (the old stays counted, as a version snapshot) |
+| `POST /api/upload` | session user (optional JWT) | the file's size |
+| `POST /api/upload/batch` | session user (optional JWT) | the sum of all files, checked once before the first upload |
+| `POST /api/cli/upload`, `POST /api/cli/upload/text` | the API key's `user_id` | the file's / content's size |
+| `POST /api/upload/multi` | session user (optional JWT) | the sum of the members, checked once before the first upload |
+| `POST /api/encrypted` | session/key owner | the container's length |
+| `PUT /api/encrypted/{slug}` | session/key owner | the container's length (encrypted update: the previous container stays counted, as a version; plain → encrypted: `replaced` = the plain row's `file_size`) |
+| `POST /api/v1/documents` | the API key's `user_id` | the content's length |
+| `PATCH /api/v1/documents/{slug}` | the API key's `user_id` | the new content (the old content moves into the revision snapshot, staying counted) |
+| `POST /api/v1/documents/{slug}/revisions/{r}/restore` | the API key's `user_id` | the restored content (the current content moves into the revision snapshot, staying counted) |
+| `POST /api/shares/{slug}/versions/{v}/restore` | the share's owner | the restored content (the current stays counted, as the snapshot saved first) |
+| `POST /api/shares/{slug}/encrypt`, `POST /api/shares/{slug}/reencrypt` | the share's owner | the ciphertext (`replaced` = the plaintext / the previous ciphertext) |
+| `POST /api/images/upload` | session user | the image's size |
+| `POST /api/requests/{slug}/upload` | the request owner | the file's size — **the answer carries no numbers** (`"This request cannot accept more files right now"`): a stranger must not learn the owner's usage |
+
+Thumbnails are derived assets of an already-accepted share, stored under `public/thumbnails/`, and are not counted.
+
 ## Rate limits
 
 Rate limiting is delegated to the Postgres RPC `check_rate_limit` via the helpers in `core/rate_limit.py`. Buckets are per-IP (and per-slug for password unlock). `get_client_ip` (`app/dependencies.py`) trusts only the `CF-Connecting-IP` header, and falls back to the socket peer (`request.client.host`) when it is absent. `X-Forwarded-For` and `X-Real-IP` are ignored because any client can set them.
@@ -320,6 +351,14 @@ Source: `app/internal/e2ee.py` (mounted under `/api`). The server stores only th
 |---|---|---|
 | GET | `/api/account/key` | `404 {"code": "account_key_missing"}` or `{v: 1, kdf: {id: "PBKDF2-SHA256", iterations}, salt, mk_wrapped_pass, mk_wrapped_recovery, updated_at}` (base64url strings). |
 | PUT | `/api/account/key` | Body: the same shape plus, for a replace, `prev_updated_at`. **201** on create, **200** on replace. Validation is strict, every violation **400**: canonical base64url (no padding, no wrong alphabet, no non-canonical trailing bits), salt 16 bytes, wraps 60 bytes, `kdf.iterations` an integer 600,000–10,000,000, `kdf.id` exactly `PBKDF2-SHA256`, `v` = 1. Replace is a compare-and-swap on `updated_at` (S5): without `prev_updated_at`, with a stale or unparseable value, or lost to a concurrent replace → **409 `account_key_conflict`**. |
+
+## Internal — Account (JWT session or personal API key with read)
+
+Source: `app/internal/account.py` (mounted under `/api`). The caller's plan, storage limit and usage, plus the per-request size caps the API enforces today (imported from the enforcing modules, never copied). **Team keys (`sht_`) are refused with 403 `team_key_not_allowed`**, as on `/api/account/key`; no credentials → 401; a key without `read` → 403 `insufficient_scope`. Every response carries `Cache-Control: no-store`.
+
+| Method | Path | Description |
+|---|---|---|
+| GET | `/api/account` | `{plan: "free"\|"pro", plan_name: "Free"\|"Pro", storage_limit_bytes, storage_used_bytes, caps: {publish_bytes_max, upload_text_bytes_max, upload_binary_bytes_max, multi_file_member_bytes_max, encrypted_container_bytes_max, image_bytes_max}}`. `storage_used_bytes` is `account_storage_used(user_id)`; a plan set on `account_plans` with no row means Free. |
 
 ## Internal — Encrypted shares (DXE1, JWT session or API key with write)
 

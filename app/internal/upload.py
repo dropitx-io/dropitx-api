@@ -245,8 +245,14 @@ async def upload(
         explicit_language=language,
     )
 
-    # Upload to Supabase Storage
+    # Storage capacity (PR 3), before anything is stored. Anonymous uploads
+    # have no account to charge and are not checked.
     client = get_admin_client()
+    if user is not None:
+        from app.internal.storage import ensure_storage_capacity
+        await ensure_storage_capacity(client, user.id, len(content_bytes))
+
+    # Upload to Supabase Storage
     try:
         await asyncio.to_thread(
             lambda: client.storage.from_("html-files").upload(
@@ -365,6 +371,41 @@ async def upload_batch(
     client = get_admin_client()
     group_slug = generate_slug()
 
+    # Pass 1 (PR 3, review round): validate every file and total its size,
+    # holding one file's bytes at a time — never the whole request. The
+    # capacity check runs once, before the first upload; pass 2 then re-reads
+    # and uploads one file before reading the next.
+    prepared: list[tuple[UploadFile, str]] = []
+    total_bytes = 0
+    for file in files:
+        content_type = _resolve_content_type(file)
+        if not content_type:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Unsupported file type: {file.filename}",
+            )
+
+        content_bytes = await file.read()
+        is_binary = content_type not in _TEXT_TYPES
+        max_size = _MAX_SIZE_BINARY if is_binary else _MAX_SIZE_TEXT
+        if len(content_bytes) > max_size:
+            raise HTTPException(
+                status_code=400,
+                detail=f"File {file.filename} too large. Max {max_size // (1024*1024)} MB.",
+            )
+        if len(content_bytes) == 0:
+            raise HTTPException(status_code=400, detail=f"File {file.filename} is empty.")
+
+        prepared.append((file, content_type))
+        total_bytes += len(content_bytes)
+        await file.seek(0)  # the bytes are dropped here; pass 2 re-reads
+
+    # Storage capacity (PR 3) for the whole group. Anonymous uploads have no
+    # account to charge and are not checked.
+    if user is not None:
+        from app.internal.storage import ensure_storage_capacity
+        await ensure_storage_capacity(client, user.id, total_bytes)
+
     # Create share_groups record (A1)
     from datetime import datetime, timezone, timedelta
     expires_at = (datetime.now(timezone.utc) + timedelta(seconds=expires_seconds)).isoformat()
@@ -386,28 +427,9 @@ async def upload_batch(
     uploaded_files: list[dict] = []
     uploaded_paths: list[str] = []
 
-    for file in files:
-        content_type = _resolve_content_type(file)
-        if not content_type:
-            await _cleanup_batch(uploaded_paths, group_slug, client)
-            raise HTTPException(
-                status_code=400,
-                detail=f"Unsupported file type: {file.filename}",
-            )
-
+    # Pass 2: read and upload one file at a time.
+    for file, content_type in prepared:
         content_bytes = await file.read()
-        is_binary = content_type not in _TEXT_TYPES
-        max_size = _MAX_SIZE_BINARY if is_binary else _MAX_SIZE_TEXT
-        if len(content_bytes) > max_size:
-            await _cleanup_batch(uploaded_paths, group_slug, client)
-            raise HTTPException(
-                status_code=400,
-                detail=f"File {file.filename} too large. Max {max_size // (1024*1024)} MB.",
-            )
-        if len(content_bytes) == 0:
-            await _cleanup_batch(uploaded_paths, group_slug, client)
-            raise HTTPException(status_code=400, detail=f"File {file.filename} is empty.")
-
         slug = generate_slug()
         ext = _ALLOWED_TYPES[content_type]
         storage_path = f"shares/{slug}.{ext}"

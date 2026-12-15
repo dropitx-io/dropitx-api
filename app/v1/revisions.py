@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field
 from app.dependencies import ApiKeyAuth, require_scope
 from app.v1.document_helpers import (
     bucket_for,
+    content_is_gone,
     current_revision,
     encrypted_conflict,
     etag_for,
@@ -188,6 +189,11 @@ async def restore_revision(
     """
     client = get_admin_client()
     row = await find_document(client, slug, auth, for_content=True, need="editor")
+    # A retired row (burned, or a consumed one-time download) holds no content
+    # and counts nothing (PR 3, security round): a write would be stored
+    # uncounted.
+    if content_is_gone(row):
+        raise HTTPException(status_code=410, detail="This share's content is gone")
     if row.get("enc_version") is not None:
         # Refused before any write: no snapshot of the ciphertext is taken either.
         raise encrypted_conflict()
@@ -218,6 +224,28 @@ async def restore_revision(
 
     # Snapshot the content being replaced under its own revision number
     current_content = await fetch_content(client, row)
+    # Storage capacity (PR 3): the bytes count under the share owner's account
+    # (rules a and d), not the caller's — the owner's numbers are hidden from
+    # a caller who is not the owner.
+    from app.internal.storage import (
+        StorageLimitExceeded,
+        ensure_storage_capacity,
+        sanitized_storage_limit,
+    )
+    try:
+        await ensure_storage_capacity(
+            get_admin_client(), row["user_id"],
+            len(restored_content.encode("utf-8")),
+        )
+    except StorageLimitExceeded as exc:
+        if row["user_id"] != auth.user_id:
+            raise HTTPException(
+                status_code=413,
+                detail=sanitized_storage_limit(
+                    "The owner of this document has no storage left for this change"
+                ),
+            ) from exc
+        raise
     await save_revision(
         share_id,
         current_content,

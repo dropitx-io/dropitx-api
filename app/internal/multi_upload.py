@@ -83,30 +83,47 @@ async def multi_upload(
     slug = generate_slug()
     delete_token = generate_delete_token()
 
+    # Pass 1 (PR 3, review round): validate every file and total its size,
+    # holding one file's bytes at a time — never the whole request. The
+    # capacity check runs once, before the first upload; pass 2 then re-reads
+    # and uploads one file before reading the next.
+    prepared: list[tuple[int, UploadFile, str]] = []
+    total_bytes = 0
+    for idx, file in enumerate(files):
+        content_type = _resolve_content_type(file)
+        if not content_type:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid file type for '{file.filename}'. Only .html, .htm, and .md files are allowed.",
+            )
+
+        content_bytes = await file.read()
+        if len(content_bytes) > _MAX_SIZE_PER_FILE:
+            raise HTTPException(
+                status_code=400,
+                detail=f"File '{file.filename}' too large. Maximum size is 50 MB.",
+            )
+        if len(content_bytes) == 0:
+            raise HTTPException(status_code=400, detail=f"File '{file.filename}' is empty.")
+
+        prepared.append((idx, file, content_type))
+        total_bytes += len(content_bytes)
+        await file.seek(0)  # the bytes are dropped here; pass 2 re-reads
+
+    # Storage capacity (PR 3) for all members at once. Anonymous uploads have
+    # no account to charge and are not checked.
+    if user is not None:
+        from app.internal.storage import ensure_storage_capacity
+        await ensure_storage_capacity(client, user.id, total_bytes)
+
     uploaded_paths: list[str] = []
     file_records: list[dict] = []
     combined_text = ""
 
     try:
-        for idx, file in enumerate(files):
-            # Validate file type
-            content_type = _resolve_content_type(file)
-            if not content_type:
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"Invalid file type for '{file.filename}'. Only .html, .htm, and .md files are allowed.",
-                )
-
-            # Read and validate size
+        # Pass 2: read and upload one member at a time.
+        for idx, file, content_type in prepared:
             content_bytes = await file.read()
-            if len(content_bytes) > _MAX_SIZE_PER_FILE:
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"File '{file.filename}' too large. Maximum size is 50 MB.",
-                )
-            if len(content_bytes) == 0:
-                raise HTTPException(status_code=400, detail=f"File '{file.filename}' is empty.")
-
             ext = _ALLOWED_TYPES[content_type]
             storage_path = f"shares/{slug}/{idx:03d}-{file.filename or f'file.{ext}'}"
             filename = file.filename or f"upload.{ext}"

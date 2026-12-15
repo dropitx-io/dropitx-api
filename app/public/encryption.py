@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field
 
 from app.dependencies import User, get_client_ip, get_current_user, get_optional_user
 from app.public._share_auth import authorize_owner, require_share_visible
+from app.v1.document_helpers import content_is_gone
 from core.encryption import (
     _b64decode,
     _b64encode,
@@ -200,6 +201,13 @@ async def encrypt_share(
 
     authorize_owner(row, user, body.delete_token)
 
+    # A retired row (burned, or a consumed one-time download) holds no content
+    # and counts nothing (PR 3, security round): encrypting it would write
+    # uncounted bytes. Checked after authorization: a wrong delete token keeps
+    # its 401/403/404.
+    if content_is_gone(row):
+        raise HTTPException(status_code=410, detail="This share's content is gone")
+
     if row.get("encrypted"):
         raise HTTPException(
             status_code=400,
@@ -225,6 +233,14 @@ async def encrypt_share(
     # Encrypt with password
     result = encrypt_with_password(plaintext, body.password)
 
+    # Storage capacity (PR 3), before anything is stored: the ciphertext
+    # replaces the plaintext object, so its bytes are replaced.
+    from app.internal.storage import ensure_storage_capacity
+    await ensure_storage_capacity(
+        get_admin_client(), row.get("user_id"),
+        len(result.ciphertext), replaced_bytes=len(plaintext),
+    )
+
     # Upload encrypted blob back to storage
     try:
         await asyncio.to_thread(
@@ -247,6 +263,7 @@ async def encrypt_share(
         "encryption_salt": result.salt,
         "password_hash": hash_password(body.password),
         "content_text": None,  # Clear searchable plaintext
+        "file_size": len(result.ciphertext),  # the row matches its object (PR 3)
     }
     await asyncio.to_thread(
         lambda: client.table("shares")
@@ -303,6 +320,13 @@ async def reencrypt_share(
 
     authorize_owner(row, user, body.delete_token)
 
+    # A retired row (burned, or a consumed one-time download) holds no content
+    # and counts nothing (PR 3, security round): re-encrypting it would write
+    # uncounted bytes. Checked after authorization: a wrong delete token keeps
+    # its 401/403/404.
+    if content_is_gone(row):
+        raise HTTPException(status_code=410, detail="This share's content is gone")
+
     if not row.get("encrypted"):
         raise HTTPException(
             status_code=400,
@@ -339,6 +363,14 @@ async def reencrypt_share(
     # Re-encrypt with new password
     result = encrypt_with_password(plaintext, body.new_password)
 
+    # Storage capacity (PR 3), before anything is stored: the new ciphertext
+    # replaces the old one on the same key.
+    from app.internal.storage import ensure_storage_capacity
+    await ensure_storage_capacity(
+        get_admin_client(), row.get("user_id"),
+        len(result.ciphertext), replaced_bytes=len(ciphertext),
+    )
+
     # Upload re-encrypted blob
     try:
         await asyncio.to_thread(
@@ -359,6 +391,7 @@ async def reencrypt_share(
         "encryption_iv": result.iv,
         "encryption_salt": result.salt,
         "password_hash": hash_password(body.new_password),
+        "file_size": len(result.ciphertext),  # the row matches its object (PR 3)
     }
     await asyncio.to_thread(
         lambda: client.table("shares")

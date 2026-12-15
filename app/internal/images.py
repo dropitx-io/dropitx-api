@@ -66,8 +66,12 @@ async def upload_image(
         f"{PUBLIC_PREFIX}uploads/{user.id}/{secrets.token_urlsafe(16)}{_EXT_MAP[content_type]}"
     )
 
-    # Upload to Supabase Storage
+    # Storage capacity (PR 3), before anything is stored.
     client = get_admin_client()
+    from app.internal.storage import ensure_storage_capacity
+    await ensure_storage_capacity(client, user.id, len(content_bytes))
+
+    # Upload to Supabase Storage
     try:
         await asyncio.to_thread(
             lambda: client.storage.from_("html-files").upload(
@@ -78,6 +82,28 @@ async def upload_image(
         )
     except Exception as exc:
         logger.error("Image upload failed for user=%s: %s", user.id, exc)
+        raise HTTPException(status_code=500, detail="Failed to upload image") from exc
+
+    # Record the stored bytes (PR 3): the row is what makes the image count.
+    # On failure the object comes back down — a stored byte is always counted.
+    try:
+        await asyncio.to_thread(
+            lambda: client.table("image_uploads").insert({
+                "user_id": user.id,
+                "storage_path": storage_path,
+                "file_size": len(content_bytes),
+            }).execute(),
+        )
+    except Exception as exc:
+        logger.error("Failed to record image upload for user=%s: %s", user.id, exc)
+        try:
+            await asyncio.to_thread(
+                lambda: client.storage.from_("html-files").remove([storage_path]),
+            )
+        except Exception:
+            logger.warning(
+                "Failed to remove the unrecorded image %s", storage_path, exc_info=True,
+            )
         raise HTTPException(status_code=500, detail="Failed to upload image") from exc
 
     return {"url": public_object_url("html-files", storage_path), "filename": filename}
