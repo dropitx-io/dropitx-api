@@ -33,7 +33,7 @@ from app.dependencies import (
     get_optional_user,
 )
 from app.internal.storage import ensure_storage_capacity
-from app.v1.document_helpers import content_is_gone
+from app.v1.document_helpers import content_gone_410, content_is_gone, guard_content_not_gone, share_gone_now
 from core.nanoid import generate_delete_token, generate_slug
 from core.rate_limit import check_upload_rate_limit, rate_limit_exceeded
 from core.security import hash_password
@@ -672,7 +672,9 @@ async def update_encrypted_share(
         # uploaded to its own fresh key, and the row's storage_path has moved
         # to the other request's, so the update matches nothing. Nobody ever
         # overwrites a live container, and the wrap never sits over a
-        # container it does not open.
+        # container it does not open. The write also requires the row not
+        # gone: a retire that ran while this request was saving must win
+        # (security review finding 2).
         expected_enc = existing.get("enc_version")
         expected_path = existing.get("storage_path")
         cond = client.table("shares").update(update).eq("slug", slug)
@@ -684,6 +686,7 @@ async def update_encrypted_share(
             cond = cond.is_("storage_path", "null")
         else:
             cond = cond.eq("storage_path", expected_path)
+        cond = guard_content_not_gone(cond)
         try:
             updated = await asyncio.to_thread(cond.execute)
         except Exception as exc:
@@ -697,11 +700,15 @@ async def update_encrypted_share(
             raise HTTPException(status_code=500, detail="Failed to update share") from exc
         if not (updated.data or []):
             # Lost the race: take this request's snapshot row and its
-            # uploaded container back down, then ask the client to reload.
+            # uploaded container back down. A gone row must hold nothing and
+            # answers 410; anything else asks the client to reload.
+            gone = await share_gone_now(client, slug)
             await _discard_saved_version(client, saved_version_row)
             await _remove_upload_if_unreferenced(
                 client, slug, container_path
             )
+            if gone:
+                raise content_gone_410()
             raise _share_state_conflict()
         # Won: the superseded key the row pointed at goes, in its own try —
         # its content survives in the version snapshot saved above.
@@ -851,7 +858,9 @@ async def _transition_plain_to_encrypted(
         # say) has already made the row encrypted and moved storage_path to
         # its own fresh key, so this update matches nothing and this
         # request's just-uploaded container comes back down instead of
-        # orphaning beside the winner's page.
+        # orphaning beside the winner's page. It also requires the row not
+        # gone: a retire that ran while this request was saving must win
+        # (security review finding 2).
         cond = client.table("shares").update(update).eq("id", share_id)
         if existing.get("enc_version") is None:
             cond = cond.is_("enc_version", "null")
@@ -861,6 +870,7 @@ async def _transition_plain_to_encrypted(
             cond = cond.is_("storage_path", "null")
         else:
             cond = cond.eq("storage_path", existing.get("storage_path"))
+        cond = guard_content_not_gone(cond)
         switched = await asyncio.to_thread(cond.execute)
     except Exception as exc:
         logger.error("Failed to switch share slug=%s to encrypted: %s", slug, exc)
@@ -873,8 +883,10 @@ async def _transition_plain_to_encrypted(
         # Lost the race: the share is already encrypted under another write's
         # fresh key, and the plain past this request removed is gone either
         # way. The container uploaded in step 1 names no row now, so it goes,
-        # and the client reloads.
+        # and the client reloads — unless the row is a tombstone now, which
+        # answers 410 instead (security review finding 2).
         from app.public.versions import _share_state_conflict
+        gone = await share_gone_now(client, slug)
         try:
             await asyncio.to_thread(
                 lambda: client.storage.from_("html-files").remove([container_path])
@@ -883,6 +895,8 @@ async def _transition_plain_to_encrypted(
             logger.warning(
                 "Failed to remove the raced container of slug=%s", slug, exc_info=True
             )
+        if gone:
+            raise content_gone_410()
         raise _share_state_conflict()
 
     # Steps 4 and 5, in the one purge helper the restore of an encrypted

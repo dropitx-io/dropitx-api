@@ -11,7 +11,7 @@ from fastapi.exceptions import HTTPException
 from pydantic import BaseModel, Field
 
 from app.dependencies import User, get_client_ip, get_current_user
-from app.v1.document_helpers import content_is_gone
+from app.v1.document_helpers import content_gone_410, content_is_gone, guard_content_not_gone, share_gone_now
 from core.extract_text import extract_text_from_html, extract_text_from_markdown
 from core.language_detect import detect_language
 from core.nanoid import generate_delete_token, generate_slug
@@ -413,7 +413,11 @@ async def update_publish(
 
     # The row update is conditional on the state this request read: if the
     # encryption transition (or any other owner write) changed the row in
-    # between, the update matches nothing and this request answers 409.
+    # between, the update matches nothing and this request answers 409. It
+    # also requires the row not gone: a burn or a one-time consume that ran
+    # while this request was saving must win over the write (security review
+    # finding 2 — a gone row counts nothing, so content on it would be
+    # uncounted and invisible to the accounting).
     cond = client.table("shares").update(update_data).eq("slug", slug)
     if expected_enc is None:
         cond = cond.is_("enc_version", "null")
@@ -423,6 +427,7 @@ async def update_publish(
         cond = cond.is_("storage_path", "null")
     else:
         cond = cond.eq("storage_path", expected_path)
+    cond = guard_content_not_gone(cond)
     try:
         updated = await asyncio.to_thread(cond.execute)
     except Exception as exc:
@@ -430,15 +435,28 @@ async def update_publish(
         raise HTTPException(status_code=500, detail="Failed to update share") from exc
 
     if not (updated.data or []):
-        # Lost the race: the share changed while this request was saving. The
-        # snapshot row and the plain object this request put in storage must
-        # not outlive it.
         from app.public.versions import (
             _discard_saved_version,
             _remove_upload_if_unreferenced,
             _share_state_conflict,
         )
+        gone = await share_gone_now(client, slug)
+        # Lost the race: the snapshot row and the plain object this request
+        # put in storage must not outlive it.
         await _discard_saved_version(client, saved_version_row)
+        if gone:
+            # The row is a tombstone now and must hold nothing. The retire may
+            # have removed the live key before this request overwrote it, so
+            # the object comes down whatever the row points at.
+            try:
+                await asyncio.to_thread(
+                    lambda: client.storage.from_("html-files").remove([storage_path])
+                )
+            except Exception:
+                logger.warning(
+                    "Failed to remove the raced upload of slug=%s", slug, exc_info=True
+                )
+            raise content_gone_410()
         await _remove_upload_if_unreferenced(client, slug, storage_path)
         raise _share_state_conflict()
 

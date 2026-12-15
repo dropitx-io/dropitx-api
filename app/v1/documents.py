@@ -16,6 +16,7 @@ from app.dependencies import ApiKeyAuth, ensure_scope, require_scope
 from app.internal.storage import ensure_storage_capacity
 from app.v1.document_helpers import (
     bucket_for,
+    content_gone_410,
     content_is_gone,
     current_revision,
     etag_for,
@@ -27,6 +28,7 @@ from app.v1.document_helpers import (
     encrypted_conflict,
     infer_mime,
     revision_conflict,
+    share_gone_now,
     storage_content_type,
     swap_revision,
     snapshot_author,
@@ -507,6 +509,16 @@ async def update_document(
             raise HTTPException(status_code=500, detail="Failed to update document") from exc
         if updated is not None:
             break
+        # The claim matched nothing: another writer got there first, or the
+        # row was retired while this request was saving (security review
+        # finding 2). A gone row must hold nothing: the revision snapshot
+        # this request saved goes (no object of this request exists yet —
+        # the storage write follows the claim), and the answer is the same
+        # 410 the check above gives.
+        if await share_gone_now(client, slug):
+            from app.v1.revisions import delete_saved_revision
+            await delete_saved_revision(row["id"], row["revision"])
+            raise content_gone_410()
         if attempt == attempts - 1:
             raise revision_conflict(await current_revision(client, row["id"]))
 
@@ -525,6 +537,20 @@ async def update_document(
             logger.error("Document storage update failed for %s: %s", slug, exc)
             await undo_swap(client, row, updated, update_data)
             raise HTTPException(status_code=500, detail="Failed to update document") from exc
+
+        # The object landed after the claim; a retire that ran in between
+        # removed it and marked the row. One more read: gone means this
+        # object sits on a tombstone, so it comes back down (best effort).
+        # The response stays the success the claim already was.
+        if await share_gone_now(client, slug):
+            try:
+                await asyncio.to_thread(
+                    lambda: client.storage.from_(bucket_for(row)).remove([row["storage_path"]])
+                )
+            except Exception:
+                logger.warning(
+                    "Failed to remove the raced object of slug=%s", slug, exc_info=True
+                )
 
     final_content = body.content if body.content else await fetch_content(client, row)
     response.headers["ETag"] = etag_for(updated)

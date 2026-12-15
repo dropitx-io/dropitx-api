@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import uuid
 
+import pytest
+
 from core.supabase import get_admin_client
 from tests.conftest import act_as
 
@@ -34,6 +36,45 @@ def test_negated_in_with_empty_list_matches_every_row(seed):
     )
 
     assert [row["id"] for row in rows] == [share["id"]]
+
+
+def test_or_group_ores_inside_and_ands_with_the_other_filters(seed):
+    """`.or_("col.op.val,…")`: the group's conditions OR together, while the
+    group ANDs with every other filter — the shape the writers' not-gone guard
+    uses (not burned, and not a consumed one-time download)."""
+    db = get_admin_client()
+    owner = seed.user()
+    live = seed.share(owner, one_time_download=True, download_count=0)
+    seed.share(owner, one_time_download=True, download_count=1)  # consumed
+
+    rows = (
+        db.table("shares").select("id")
+        .eq("user_id", owner.id)
+        .eq("burned", False)
+        .or_("one_time_download.is.null,one_time_download.is.false,download_count.is.null,download_count.lt.1")
+        .execute()
+        .data
+    )
+
+    assert [r["id"] for r in rows] == [live["id"]]
+
+    # A burned row matches nothing even with the or-group satisfied.
+    db.table("shares").update({"burned": True}).eq("id", live["id"]).execute()
+    rows = (
+        db.table("shares").select("id")
+        .eq("id", live["id"])
+        .eq("burned", False)
+        .or_("download_count.lt.1")
+        .execute()
+        .data
+    )
+    assert rows == []
+
+    # Bad conditions are refused, not silently ignored.
+    with pytest.raises(ValueError):
+        db.table("shares").select("id").or_("slug.eq").execute()
+    with pytest.raises(ValueError):
+        db.table("shares").select("id").or_("slug.in.abc").execute()
 
 
 def test_team_shares_listing_tolerates_a_row_without_a_share(client, seed):

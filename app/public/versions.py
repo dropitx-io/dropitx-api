@@ -10,7 +10,12 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
 
 from app.dependencies import User, get_current_user
-from app.v1.document_helpers import content_is_gone
+from app.v1.document_helpers import (
+    content_gone_410,
+    content_is_gone,
+    guard_content_not_gone,
+    share_gone_now,
+)
 from core.supabase import get_admin_client
 
 logger = logging.getLogger(__name__)
@@ -400,7 +405,9 @@ async def restore_version(
             update_data["filename"] = f"{slug}.html"
 
     # The update is conditional on the state read above; a mismatch means an
-    # owner write raced this restore and must not be clobbered.
+    # owner write raced this restore and must not be clobbered. It also
+    # requires the row not gone: a retire that ran while this request was
+    # saving must win over the write (security review finding 2).
     cond = client.table("shares").update(update_data).eq("slug", slug)
     if expected_enc is None:
         cond = cond.is_("enc_version", "null")
@@ -410,6 +417,7 @@ async def restore_version(
         cond = cond.is_("storage_path", "null")
     else:
         cond = cond.eq("storage_path", expected_path)
+    cond = guard_content_not_gone(cond)
     try:
         updated = await asyncio.to_thread(cond.execute)
     except Exception as exc:
@@ -417,10 +425,23 @@ async def restore_version(
         raise HTTPException(status_code=500, detail="Failed to update share") from exc
 
     if not (updated.data or []):
-        # Lost the race: the share changed while this request was saving. Take
-        # this request's snapshot and its uploaded object back down, then ask
-        # the client to reload.
+        gone = await share_gone_now(client, slug)
+        # Lost the race: take this request's snapshot and its uploaded object
+        # back down, then ask the client to reload — a gone row answers 410
+        # and must hold nothing, so its object comes down whatever the row
+        # points at (the plain restore overwrites the live key the row still
+        # names).
         await _discard_saved_version(client, saved_version_row)
+        if gone:
+            try:
+                await asyncio.to_thread(
+                    lambda: client.storage.from_(_BUCKET).remove([share_storage_path])
+                )
+            except Exception:
+                logger.warning(
+                    "Failed to remove the raced upload of slug=%s", slug, exc_info=True
+                )
+            raise content_gone_410()
         await _remove_upload_if_unreferenced(client, slug, share_storage_path)
         raise _share_state_conflict()
 

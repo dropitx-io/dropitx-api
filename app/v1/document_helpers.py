@@ -115,6 +115,46 @@ def content_is_gone(row: dict) -> bool:
     )
 
 
+def guard_content_not_gone(cond):
+    """Require on a shares update what `content_is_gone` refuses: the row must
+    not be burned, and not a consumed one-time download (NULL columns count as
+    unset, as they do in `content_is_gone`). The last row write of every
+    content writer carries this, so a write that passed its 410 check but was
+    outrun by a retire matches nothing instead of landing content on a
+    tombstone that counts nothing (security review, finding 2)."""
+    return cond.eq("burned", False).or_(
+        "one_time_download.is.null,one_time_download.is.false,"
+        "download_count.is.null,download_count.lt.1"
+    )
+
+
+async def share_gone_now(client, slug: str) -> bool:
+    """Re-read the row by slug and answer whether its content is gone now:
+    burned, a consumed one-time download, or the row itself deleted (an
+    expired share is deleted outright, which is gone too). A failed re-read
+    answers False, so the caller gives today's conflict answer rather than
+    inventing a 410 for a database hiccup."""
+    try:
+        resp = await asyncio.to_thread(
+            lambda: client.table("shares")
+            .select("burned,one_time_download,download_count")
+            .eq("slug", slug)
+            .execute()
+        )
+    except Exception:
+        logger.warning("Failed to re-read the row of slug=%s", slug, exc_info=True)
+        return False
+    rows = resp.data or []
+    if not rows:
+        return True
+    return content_is_gone(rows[0])
+
+
+def content_gone_410() -> HTTPException:
+    """410: the share's content was retired while this request was in flight."""
+    return HTTPException(status_code=410, detail="This share's content is gone")
+
+
 async def fetch_content(client, row: dict, *, binary_as_empty: bool = False) -> str:
     """Download and decode a share's content from storage.
 
@@ -257,17 +297,15 @@ _SWAPPABLE = (
 
 async def swap_revision(client, row: dict, values: dict) -> dict | None:
     """Compare-and-swap: write `values` and move the revision on, only if the row is still
-    at `row["revision"]`. Returns the updated row, or None when another writer got there first."""
+    at `row["revision"]` and its content is not gone (a retire that raced this
+    claim matches nothing). Returns the updated row, or None when another writer
+    got there first or the row was retired."""
     revision = row["revision"]
     payload = {k: v for k, v in values.items() if k in _SWAPPABLE}
     payload["revision"] = revision + 1
-    resp = await asyncio.to_thread(
-        lambda: client.table("shares")
-        .update(payload)
-        .eq("id", row["id"])
-        .eq("revision", revision)
-        .execute(),
-    )
+    cond = client.table("shares").update(payload).eq("id", row["id"]).eq("revision", revision)
+    cond = guard_content_not_gone(cond)
+    resp = await asyncio.to_thread(cond.execute)
     rows = resp.data or []
     return rows[0] if rows else None
 
