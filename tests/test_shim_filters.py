@@ -77,6 +77,39 @@ def test_or_group_ores_inside_and_ands_with_the_other_filters(seed):
         db.table("shares").select("id").or_("slug.in.abc").execute()
 
 
+def test_or_group_alone_is_a_real_where_clause(seed):
+    """A query whose only filter is an or-group must still carry its WHERE
+    clause: with the early `if not self._filters` return it would select,
+    update or delete every row of the table. The slugs are unique, so rows
+    from other tests in the table cannot satisfy the group."""
+    db = get_admin_client()
+    owner = seed.user()
+    matched_row = seed.share(owner, one_time_download=True, download_count=0)
+    other_row = seed.share(owner, one_time_download=True, download_count=1)
+
+    rows = (
+        db.table("shares").select("id")
+        .or_(f"slug.eq.{matched_row['slug']},slug.eq.{other_row['slug']}")
+        .execute()
+        .data
+    )
+    assert {r["id"] for r in rows} == {matched_row["id"], other_row["id"]}, rows
+
+    # The same shape on a write: only the matching rows change.
+    updated = (
+        db.table("shares").update({"title": "hit"})
+        .or_(f"slug.eq.{other_row['slug']}")
+        .execute()
+    )
+    assert [r["id"] for r in updated.data or []] == [other_row["id"]]
+    titles = {
+        r["id"]: r["title"]
+        for r in db.table("shares").select("id,title").eq("user_id", owner.id).execute().data
+    }
+    assert titles[matched_row["id"]] != "hit"
+    assert titles[other_row["id"]] == "hit"
+
+
 def test_team_shares_listing_tolerates_a_row_without_a_share(client, seed):
     member = seed.user()
     db = get_admin_client()

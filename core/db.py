@@ -486,7 +486,7 @@ class QueryBuilder:
 
     # --- Build WHERE clause ---
     def _build_where(self, param_offset: int = 0) -> tuple[str, list]:
-        if not self._filters:
+        if not self._filters and not self._or_groups:
             return "", []
 
         parts: list[str] = []
