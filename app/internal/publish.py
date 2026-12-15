@@ -297,6 +297,9 @@ async def update_publish(
     # A DXE1-encrypted row is refused here unless the owner is turning
     # encryption off on purpose (design §4): the body must say encrypted=false.
     was_encrypted = existing.get("enc_version") is not None
+    # The state this request read: the row update below is conditional on it,
+    # so an owner write cannot clobber a share that raced this update.
+    expected_enc = existing.get("enc_version")
     if was_encrypted and ("encrypted" not in body.model_fields_set or body.encrypted):
         raise HTTPException(
             status_code=409,
@@ -307,8 +310,9 @@ async def update_publish(
         )
 
     # Save old version (A8); an encrypted current state keeps its own wrapped DEK.
+    # The inserted row comes back so a lost race can delete exactly this snapshot.
     from app.public.versions import save_version
-    await save_version(
+    saved_version_row = await save_version(
         slug=slug,
         content_text=existing.get("content_text"),
         storage_path=existing.get("storage_path"),
@@ -377,16 +381,32 @@ async def update_publish(
                 secs = 2592000
         update_data["expires_at"] = (datetime.now(timezone.utc) + timedelta(seconds=secs)).isoformat()
 
+    # The row update is conditional on the state this request read: if the
+    # encryption transition (or any other owner write) changed the row in
+    # between, the update matches nothing and this request answers 409.
+    cond = client.table("shares").update(update_data).eq("slug", slug)
+    if expected_enc is None:
+        cond = cond.is_("enc_version", "null")
+    else:
+        cond = cond.eq("enc_version", expected_enc)
     try:
-        await asyncio.to_thread(
-            lambda: client.table("shares")
-            .update(update_data)
-            .eq("slug", slug)
-            .execute()
-        )
+        updated = await asyncio.to_thread(cond.execute)
     except Exception as exc:
         logger.error("DB update failed for slug=%s: %s", slug, exc)
         raise HTTPException(status_code=500, detail="Failed to update share") from exc
+
+    if not (updated.data or []):
+        # Lost the race: the share changed while this request was saving. The
+        # snapshot row and the plain object this request put in storage must
+        # not outlive it.
+        from app.public.versions import (
+            _discard_saved_version,
+            _remove_upload_if_unreferenced,
+            _share_state_conflict,
+        )
+        await _discard_saved_version(client, saved_version_row)
+        await _remove_upload_if_unreferenced(client, slug, storage_path)
+        raise _share_state_conflict()
 
     if was_encrypted:
         # The old container survives only in the version snapshot saved above;

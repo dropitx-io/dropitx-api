@@ -767,7 +767,7 @@ def test_v1_access_grant_works_on_an_encrypted_private_share(client, seed):
 
 
 # ---------------------------------------------------------------------------
-# Security review of 526260f (Shugo): B1, S1, S2, S3 and the notes
+# Security review of 526260f: B1, S1, S2, S3 and the notes
 # ---------------------------------------------------------------------------
 
 def _post_encrypted(client, data=None):
@@ -990,6 +990,341 @@ def test_team_keys_are_refused_on_the_account_key_and_encrypted_endpoints(client
     seed.db.table("api_keys").delete().eq("team_id", team["id"]).execute()
     seed.db.table("team_members").delete().eq("team_id", team["id"]).execute()
     seed.db.table("teams").delete().eq("id", team["id"]).execute()
+
+
+# ---------------------------------------------------------------------------
+# Fix round 2: restore targets the container key in every row state, removes
+# the superseded object after the row update, and owner writes lose races
+# against the encryption transition instead of clobbering it
+# ---------------------------------------------------------------------------
+
+def _encrypt_slug(client, slug, container, dek):
+    return client.put(
+        f"/api/encrypted/{slug}",
+        files={"file": ("item.dxe", container, "application/octet-stream")},
+        data={"dek_wrapped_owner": dek},
+        headers=unique_ip(),
+    )
+
+
+def test_restoring_an_encrypted_version_after_a_turn_off_serves_the_container(client, seed):
+    """T1: the container goes back to shares/{slug}.dxe even though the row
+    points at the plain .html key after the turn-off, and the superseded
+    object is removed after the row update."""
+    owner = seed.user()
+    act_as(owner)
+    published = client.post("/api/publish", json={"content": "<p>plain v1</p>"}, headers=unique_ip())
+    slug = published.json()["slug"]
+    seed.adopt(slug)
+    container, dek = make_container()
+    assert _encrypt_slug(client, slug, container, dek).status_code == 200
+    assert client.put(
+        f"/api/publish/{slug}",
+        json={"content": "<p>plain again</p>", "encrypted": False},
+        headers=unique_ip(),
+    ).status_code == 200
+    row = row_of(seed, slug)
+    assert row["enc_version"] is None
+    assert row["storage_path"] == f"shares/{slug}.html"
+    # the turn-off saved the encrypted state as version 1
+    versions = seed.db.table("share_versions").select("*").eq("share_slug", slug).execute().data
+    assert [v["version_num"] for v in versions] == [1]
+    assert versions[0]["enc_version"] == 1
+
+    restored = client.post(f"/api/shares/{slug}/versions/1/restore", headers=unique_ip())
+    assert restored.status_code == 200, restored.text
+
+    row = row_of(seed, slug)
+    assert row["enc_version"] == 1
+    assert row["dek_wrapped_owner"] == dek
+    assert row["storage_path"] == f"shares/{slug}.dxe"
+    content = client.get(f"/api/shares/{slug}/content", headers=unique_ip()).json()
+    assert base64.b64decode(content["content"]) == container
+
+    # the plain key the row pointed at is in neither bucket; html-files holds
+    # the container and version snapshots only (v2 is the snapshot this
+    # restore itself saved of the plain state)
+    html = seed.db.storage.from_("html-files")
+    assert html.list(prefix=f"shares/{slug}") == [f"shares/{slug}.dxe"]
+    assert seed.db.storage.from_("shares").list(prefix=f"shares/{slug}") == []
+    assert html.list(prefix=f"versions/{slug}/") == [
+        f"versions/{slug}/1.dxe",
+        f"versions/{slug}/2.html",
+    ]
+
+
+def test_restoring_an_encrypted_version_on_an_encrypted_row_keeps_the_container_readable(client, seed):
+    """T2: same key, nothing removed, the earlier container comes back."""
+    owner = seed.user()
+    act_as(owner)
+    published = client.post("/api/publish", json={"content": "<p>v</p>"}, headers=unique_ip())
+    slug = published.json()["slug"]
+    seed.adopt(slug)
+    first, dek1 = make_container()
+    assert _encrypt_slug(client, slug, first, dek1).status_code == 200
+    second, dek2 = make_container()
+    assert _encrypt_slug(client, slug, second, dek2).status_code == 200
+
+    versions = seed.db.table("share_versions").select("*").eq("share_slug", slug).execute().data
+    assert [v["version_num"] for v in versions] == [1]
+
+    restored = client.post(f"/api/shares/{slug}/versions/1/restore", headers=unique_ip())
+    assert restored.status_code == 200, restored.text
+
+    row = row_of(seed, slug)
+    assert row["enc_version"] == 1 and row["dek_wrapped_owner"] == dek1
+    assert row["storage_path"] == f"shares/{slug}.dxe"
+    content = client.get(f"/api/shares/{slug}/content", headers=unique_ip()).json()
+    assert base64.b64decode(content["content"]) == first
+
+    html = seed.db.storage.from_("html-files")
+    assert html.list(prefix=f"shares/{slug}") == [f"shares/{slug}.dxe"]
+    assert html.list(prefix=f"versions/{slug}/") == [
+        f"versions/{slug}/1.dxe",
+        f"versions/{slug}/2.dxe",
+    ]
+
+
+def test_restoring_a_plain_version_onto_an_encrypted_row_removes_the_container(client, seed):
+    """T3: the superseded .dxe object goes away with the row update."""
+    owner = seed.user()
+    act_as(owner)
+    published = client.post("/api/publish", json={"content": "<p>v</p>"}, headers=unique_ip())
+    slug = published.json()["slug"]
+    seed.adopt(slug)
+    container, dek = make_container()
+    assert _encrypt_slug(client, slug, container, dek).status_code == 200
+
+    # a plain version snapshot on the encrypted row (the API cannot create one)
+    version_path = f"versions/{slug}/1.html"
+    html = seed.db.storage.from_("html-files")
+    html.upload(version_path, b"<p>restored plain</p>", file_options={"content-type": "text/html"})
+    seed.objects.append(version_path)
+    seed.db.table("share_versions").insert({
+        "share_slug": slug,
+        "content_text": "restored plain",
+        "storage_path": version_path,
+        "version_num": 1,
+    }).execute()
+
+    restored = client.post(f"/api/shares/{slug}/versions/1/restore", headers=unique_ip())
+    assert restored.status_code == 200, restored.text
+
+    row = row_of(seed, slug)
+    assert row["enc_version"] is None
+    assert row["storage_path"] == f"shares/{slug}.html"
+    assert row["mime_type"] == "text/html"
+    assert row["filename"] == f"{slug}.html"
+    read = client.get(f"/api/shares/{slug}/content", headers=unique_ip())
+    assert read.status_code == 200, read.text
+    # the container is gone from every bucket
+    assert html.list(prefix=f"shares/{slug}") == [f"shares/{slug}.html"]
+    assert seed.db.storage.from_("shares").list(prefix=f"shares/{slug}") == []
+
+
+def test_an_update_losing_the_encryption_race_answers_409_and_leaves_nothing(client, seed, monkeypatch):
+    """T4: a plain update whose upload lands after the transition's last sweep
+    loses the conditional row update and cleans up after itself."""
+    owner = seed.user()
+    act_as(owner)
+    published = client.post("/api/publish", json={"content": "<p>v1</p>"}, headers=unique_ip())
+    slug = published.json()["slug"]
+    seed.adopt(slug)
+    container, dek = make_container()
+
+    from core.db import StorageBucket
+    original_upload = StorageBucket.upload
+    raced = {"done": False}
+
+    def upload_with_race(self, path, file, file_options=None):
+        result = original_upload(self, path, file, file_options)
+        if path == f"shares/{slug}.html" and not raced["done"]:
+            raced["done"] = True
+            # The encryption transition runs to completion right now; only
+            # after its last sweep does this request's plain upload land.
+            r = _encrypt_slug(client, slug, container, dek)
+            assert r.status_code == 200, r.text
+        return result
+
+    monkeypatch.setattr(StorageBucket, "upload", upload_with_race)
+    lost = client.put(
+        f"/api/publish/{slug}",
+        json={"content": "<p>plain again</p>"},
+        headers=unique_ip(),
+    )
+    monkeypatch.undo()
+    assert lost.status_code == 409
+    assert lost.json()["detail"]["code"] == "share_state_conflict"
+
+    row = row_of(seed, slug)
+    assert row["enc_version"] == 1
+    assert row["content_text"] is None
+    assert row["title"] is None
+    assert row["filename"] == f"{slug}.dxe"
+    content = client.get(f"/api/shares/{slug}/content", headers=unique_ip()).json()
+    assert base64.b64decode(content["content"]) == container
+    # no plain object of the slug in either bucket
+    assert seed.db.storage.from_("html-files").list(prefix=f"shares/{slug}") == [f"shares/{slug}.dxe"]
+    assert seed.db.storage.from_("shares").list(prefix=f"shares/{slug}") == []
+    # no plain version row left
+    versions = seed.db.table("share_versions").select("*").eq("share_slug", slug).execute().data
+    assert all(v["enc_version"] is not None for v in versions)
+
+
+def test_a_restore_losing_the_encryption_race_answers_409_and_leaves_nothing(client, seed, monkeypatch):
+    """T5: a plain restore whose upload lands after the transition's last sweep
+    loses the conditional row update and cleans up after itself."""
+    owner = seed.user()
+    act_as(owner)
+    published = client.post("/api/publish", json={"content": "<p>v1</p>"}, headers=unique_ip())
+    slug = published.json()["slug"]
+    seed.adopt(slug)
+    assert client.put(
+        f"/api/publish/{slug}", json={"content": "<p>v2</p>"}, headers=unique_ip()
+    ).status_code == 200  # saves version 1 (plain)
+    container, dek = make_container()
+
+    from core.db import StorageBucket
+    original_upload = StorageBucket.upload
+    raced = {"done": False}
+
+    def upload_with_race(self, path, file, file_options=None):
+        result = original_upload(self, path, file, file_options)
+        if path == f"shares/{slug}.html" and not raced["done"]:
+            raced["done"] = True
+            r = _encrypt_slug(client, slug, container, dek)
+            assert r.status_code == 200, r.text
+        return result
+
+    monkeypatch.setattr(StorageBucket, "upload", upload_with_race)
+    lost = client.post(f"/api/shares/{slug}/versions/1/restore", headers=unique_ip())
+    monkeypatch.undo()
+    assert lost.status_code == 409
+    assert lost.json()["detail"]["code"] == "share_state_conflict"
+
+    row = row_of(seed, slug)
+    assert row["enc_version"] == 1
+    assert row["content_text"] is None
+    content = client.get(f"/api/shares/{slug}/content", headers=unique_ip()).json()
+    assert base64.b64decode(content["content"]) == container
+    assert seed.db.storage.from_("html-files").list(prefix=f"shares/{slug}") == [f"shares/{slug}.dxe"]
+    versions = seed.db.table("share_versions").select("*").eq("share_slug", slug).execute().data
+    assert versions == []
+
+
+def test_a_turn_off_losing_a_turn_off_race_answers_409_and_keeps_the_first_snapshot(client, seed, monkeypatch):
+    """T6: the second turn-off loses, the first one's encrypted snapshot
+    survives with its row and object and still restores."""
+    owner = seed.user()
+    act_as(owner)
+    published = client.post("/api/publish", json={"content": "<p>v1</p>"}, headers=unique_ip())
+    slug = published.json()["slug"]
+    seed.adopt(slug)
+    container, dek = make_container()
+    assert _encrypt_slug(client, slug, container, dek).status_code == 200
+
+    from core.db import StorageBucket
+    original_upload = StorageBucket.upload
+    raced = {"done": False}
+
+    def upload_with_race(self, path, file, file_options=None):
+        result = original_upload(self, path, file, file_options)
+        if path == f"shares/{slug}.html" and not raced["done"]:
+            raced["done"] = True
+            # The first turn-off completes while the second request sits
+            # between its own snapshot and its upload.
+            r = client.put(
+                f"/api/publish/{slug}",
+                json={"content": "<p>off once</p>", "encrypted": False},
+                headers=unique_ip(),
+            )
+            assert r.status_code == 200, r.text
+        return result
+
+    monkeypatch.setattr(StorageBucket, "upload", upload_with_race)
+    second = client.put(
+        f"/api/publish/{slug}",
+        json={"content": "<p>off twice</p>", "encrypted": False},
+        headers=unique_ip(),
+    )
+    monkeypatch.undo()
+    assert second.status_code == 409
+    assert second.json()["detail"]["code"] == "share_state_conflict"
+
+    read = client.get(f"/api/shares/{slug}/content", headers=unique_ip())
+    assert read.status_code == 200, read.text
+
+    # the first turn-off's encrypted snapshot: its row and its object survive
+    versions = seed.db.table("share_versions").select("*").eq("share_slug", slug).execute().data
+    assert len(versions) == 1
+    assert versions[0]["enc_version"] == 1
+    snap_path = versions[0]["storage_path"]
+    assert snap_path == f"versions/{slug}/{versions[0]['version_num']}.dxe"
+    assert seed.db.storage.from_("html-files").download(snap_path).startswith(b"DXE1")
+
+    restored = client.post(
+        f"/api/shares/{slug}/versions/{versions[0]['version_num']}/restore",
+        headers=unique_ip(),
+    )
+    assert restored.status_code == 200, restored.text
+    row = row_of(seed, slug)
+    assert row["enc_version"] == 1
+    assert row["dek_wrapped_owner"] == dek
+    content = client.get(f"/api/shares/{slug}/content", headers=unique_ip()).json()
+    assert base64.b64decode(content["content"]) == container
+
+
+def test_a_custom_slug_needs_at_least_one_letter_or_digit(client, seed):
+    """T7: '-' and '---' are refused; hyphenated names with a letter or digit
+    stay accepted."""
+    owner = seed.user()
+    act_as(owner)
+    for bad in ("-", "---"):
+        resp = _post_encrypted(client, {"custom_slug": bad})
+        assert resp.status_code == 400, (bad, resp.text)
+        assert resp.json()["detail"]["code"] == "invalid_slug"
+        assert seed.db.table("shares").select("id").eq("slug", bad).execute().data == []
+
+    for good in ("a-", "-a", "a-b"):
+        resp = _post_encrypted(client, {"custom_slug": good})
+        assert resp.status_code == 200, (good, resp.text)
+        seed.adopt(resp.json()["slug"])
+
+
+def test_a_failed_row_phase_answers_json_and_the_row_stays_plain(client, seed, monkeypatch):
+    """T8: a failure in the row phase answers the retryable JSON detail, keeps
+    the row plain, and a retry completes the work."""
+    owner = seed.user()
+    act_as(owner)
+    published = client.post(
+        "/api/publish",
+        json={"content": f"<p>plain {CANARY}</p>"},
+        headers=unique_ip(),
+    )
+    slug = published.json()["slug"]
+    seed.adopt(slug)
+    container, dek = make_container()
+
+    from core.db import QueryBuilder
+
+    def delete_boom(self):
+        raise RuntimeError("version-row delete failed")
+
+    monkeypatch.setattr(QueryBuilder, "delete", delete_boom)
+    resp = _encrypt_slug(client, slug, container, dek)
+    monkeypatch.undo()
+    assert resp.status_code == 500
+    assert resp.json()["detail"] == "Failed to switch the share to encrypted; retry the request"
+    row = row_of(seed, slug)
+    assert row["enc_version"] is None
+    assert row["content_text"] is not None
+    assert CANARY in row["content_text"]
+
+    retry = _encrypt_slug(client, slug, container, dek)
+    assert retry.status_code == 200, retry.text
+    content = client.get(f"/api/shares/{slug}/content", headers=unique_ip()).json()
+    assert base64.b64decode(content["content"]) == container
+    assert CANARY not in row_json(seed, slug)
 
 
 def test_a_stranger_gets_404_on_the_files_route_of_a_private_encrypted_share(client, seed):

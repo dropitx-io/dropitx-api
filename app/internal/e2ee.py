@@ -352,13 +352,19 @@ _CUSTOM_SLUG_RE = re.compile(r"^[a-z0-9-]+$")
 
 
 def _validate_custom_slug(custom_slug: str | None) -> str | None:
-    """A slug is a URL path segment: lowercase letters, digits and hyphens only."""
+    """A slug is a URL path segment: lowercase letters, digits and hyphens only,
+    with at least one letter or digit (a lone '-' is not a name)."""
     if custom_slug is None:
         return None
-    if not custom_slug or len(custom_slug) > 100 or not _CUSTOM_SLUG_RE.fullmatch(custom_slug):
+    if (
+        not custom_slug
+        or len(custom_slug) > 100
+        or not _CUSTOM_SLUG_RE.fullmatch(custom_slug)
+        or not re.search(r"[a-z0-9]", custom_slug)
+    ):
         raise _bad(
             "invalid_slug",
-            "custom_slug must be 1-100 characters of a-z, 0-9 and '-'",
+            "custom_slug must be 1-100 characters of a-z, 0-9 and '-', with at least one letter or digit",
         )
     return custom_slug
 
@@ -664,7 +670,10 @@ async def _transition_plain_to_encrypted(
 
     Between 2 and 3 the row still says plain (with its objects already gone) —
     a state only an interrupted run leaves behind, and a retry re-runs the
-    whole sequence and completes it.
+    whole sequence and completes it. A failed sweep leaves the row exactly as
+    it was too, but when the sweep removed a share's plain keys from one
+    bucket and failed on the other, that first bucket's copies are already
+    gone until the retry's sweep runs there as well.
     """
     slug = existing["slug"]
     update: dict = {}
@@ -717,15 +726,23 @@ async def _transition_plain_to_encrypted(
         raise HTTPException(status_code=500, detail="Failed to retire plain content") from exc
 
     share_id = existing["id"]
-    await asyncio.to_thread(
-        lambda: client.table("share_versions").delete().eq("share_slug", slug).execute()
-    )
-    await asyncio.to_thread(
-        lambda: client.table("share_revisions").delete().eq("share_id", share_id).execute()
-    )
-    await asyncio.to_thread(
-        lambda: client.table("shares").update(update).eq("id", share_id).execute()
-    )
+    try:
+        await asyncio.to_thread(
+            lambda: client.table("share_versions").delete().eq("share_slug", slug).execute()
+        )
+        await asyncio.to_thread(
+            lambda: client.table("share_revisions").delete().eq("share_id", share_id).execute()
+        )
+        await asyncio.to_thread(
+            lambda: client.table("shares").update(update).eq("id", share_id).execute()
+        )
+    except Exception as exc:
+        logger.error("Failed to switch share slug=%s to encrypted: %s", slug, exc)
+        # The row stays plain; a retry re-runs the whole sequence and completes it.
+        raise HTTPException(
+            status_code=500,
+            detail="Failed to switch the share to encrypted; retry the request",
+        ) from exc
 
     # Step 4: sweep again now that the row is encrypted — a plain publish that
     # raced the transition may have re-created the object after step 2.

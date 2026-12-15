@@ -1,4 +1,4 @@
-"""The log rule (design §12, Tameshi's finding): no handler on the E2EE paths
+"""The log rule (design §12, a QA finding): no handler on the E2EE paths
 logs a body, a header value, a query string or any request field other than
 slug, sizes, ids and status.
 
