@@ -47,6 +47,15 @@ class StorageLimitExceeded(HTTPException):
         )
 
 
+def sanitized_storage_limit() -> dict:
+    """The detail body for a limit refusal whose numbers belong to another
+    account: the caller must not learn the account that stores the bytes."""
+    return {
+        "code": "storage_limit",
+        "message": "This request cannot accept more files right now",
+    }
+
+
 async def read_account_usage(client, user_id: str) -> dict:
     """The account's plan, limit and usage — the body of GET /api/account and
     the numbers `ensure_storage_capacity` enforces against. A failing read is

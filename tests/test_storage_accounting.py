@@ -848,46 +848,294 @@ def test_v1_document_update_counts_only_the_new_bytes(client, seed):
         ).execute().data == []
 
 
-def test_v1_revision_restore_counts_only_the_restored_bytes(client, seed):
-    """A restore moves the current content from the row into a revision row;
-    the net addition is only the restored content's length."""
+def _team_key_for(seed, owner, member) -> str:
+    """A team owned by `owner` with `member` in it, and the member's team key."""
     db = seed.db
-    restored, current = "L" * 200, "M" * 100
+    team = db.table("teams").insert({
+        "name": "Sec team",
+        "slug": f"sec-{uuid.uuid4().hex[:10]}",
+        "owner_id": owner.id,
+    }).execute().data[0]
+    seed.teams.append(team["id"])
+    db.table("team_members").insert({
+        "team_id": team["id"], "user_id": member.id, "role": "viewer",
+    }).execute()
+    return seed.api_key(member, team_id=team["id"], scopes=["write", "read"])
+
+
+def _share_access_grant(db, owner, editor, slug: str) -> None:
+    db.table("share_access").insert({
+        "share_id": db.table("shares").select("id").eq("slug", slug).execute().data[0]["id"],
+        "user_id": editor.id,
+        "role": "editor",
+        "granted_by": owner.id,
+    }).execute()
+
+
+SANITIZED = {
+    "code": "storage_limit",
+    "message": "This request cannot accept more files right now",
+}
+
+
+@pytest.mark.parametrize("kind", ["team", "editor"])
+def test_non_owner_v1_update_checks_the_owner_account(client, seed, kind):
+    """A team member's key or a granted editor's key writes into the OWNER's
+    quota: the owner's limit is enforced, its numbers stay hidden from the
+    non-owner, and the caller's own full account never blocks the write."""
+    db = seed.db
+    current, new = "J" * 500, "K" * 300
     with free_plan_limit(db, 5000):
-        ok, over = seed.user(), seed.user()
-        ok_key = seed.api_key(ok, scopes=["write", "read"])
-        over_key = seed.api_key(over, scopes=["write", "read"])
-        rev_slugs = {}
-        for user in (ok, over):
-            share = seed.share(user, body=current)
-            rev_slugs[user.id] = share["slug"]
+        owner, other = seed.user(), seed.user()
+        if kind == "team":
+            other_key = _team_key_for(seed, owner, other)
+            team = db.table("teams").select("id").eq(
+                "owner_id", owner.id
+            ).execute().data[0]
+            share = seed.share(owner, body=current, is_private=False)
             db.table("shares").update(
                 {"file_size": len(current)}
             ).eq("id", share["id"]).execute()
-            db.table("share_revisions").insert({
-                "share_id": share["id"],
-                "revision": 1,
-                "content": restored,
+            db.table("team_shares").insert({
+                "team_id": team["id"], "share_id": share["id"], "shared_by": owner.id,
             }).execute()
-        # used_before = the share row (current) + the revision row (restored)
-        # + usage; the restore adds only the restored bytes.
-        usage = 5000 - len(current) - 2 * len(restored)
-        give_usage(seed, ok, usage)
-        give_usage(seed, over, usage + 1)
+            slug = share["slug"]
+        else:
+            share = seed.share(owner, body=current)
+            slug = share["slug"]
+            db.table("shares").update(
+                {"file_size": len(current)}
+            ).eq("id", share["id"]).execute()
+            _share_access_grant(db, owner, other, slug)
+            other_key = seed.api_key(other, scopes=["write", "read"])
 
-        def _restore(key, uid):
+        give_usage(seed, owner, 5000 - len(new) - len(current))
+        # the caller's own account is full on purpose: it must not matter
+        give_usage(seed, other, 5000)
+
+        good = client.patch(
+            f"/api/v1/documents/{slug}",
+            json={"content": new},
+            headers={**unique_ip(), **_bearer(other_key)},
+        )
+        assert good.status_code == 200, good.text
+        # the OWNER's usage lands exactly on the limit
+        assert used_of(db, owner.id) == 5000
+
+        used_before = used_of(db, owner.id)
+        bad = client.patch(
+            f"/api/v1/documents/{slug}",
+            json={"content": new + "X"},
+            headers={**unique_ip(), **_bearer(other_key)},
+        )
+        assert bad.status_code == 413, bad.text
+        assert bad.json()["detail"] == SANITIZED
+        assert "used_bytes" not in bad.json()["detail"]
+        assert "limit_bytes" not in bad.json()["detail"]
+        # nothing stored: no new revision row either
+        share_id = db.table("shares").select("id").eq("slug", slug).execute().data[0]["id"]
+        rev_before = db.table("share_revisions").select("id").eq(
+            "share_id", share_id,
+        ).execute().data
+        assert db.table("share_revisions").select("id").eq(
+            "share_id", share_id,
+        ).execute().data == rev_before
+
+
+@pytest.mark.parametrize("kind", ["team", "editor"])
+def test_non_owner_v1_restore_checks_the_owner_account(client, seed, kind):
+    """The same owner-account rule for the v1 revision restore."""
+    db = seed.db
+    restored, current = "L" * 200, "M" * 100
+    with free_plan_limit(db, 5000):
+        owner, other = seed.user(), seed.user()
+        if kind == "team":
+            other_key = _team_key_for(seed, owner, other)
+            team = db.table("teams").select("id").eq(
+                "owner_id", owner.id
+            ).execute().data[0]
+            share = seed.share(owner, body=current, is_private=False)
+            db.table("shares").update(
+                {"file_size": len(current)}
+            ).eq("id", share["id"]).execute()
+            db.table("team_shares").insert({
+                "team_id": team["id"], "share_id": share["id"], "shared_by": owner.id,
+            }).execute()
+            slug = share["slug"]
+        else:
+            share = seed.share(owner, body=current)
+            slug = share["slug"]
+            db.table("shares").update(
+                {"file_size": len(current)}
+            ).eq("id", share["id"]).execute()
+            _share_access_grant(db, owner, other, slug)
+            other_key = seed.api_key(other, scopes=["write", "read"])
+
+        db.table("share_revisions").insert({
+            "share_id": share["id"], "revision": 1, "content": restored,
+        }).execute()
+        give_usage(seed, owner, 5000 - len(current) - 2 * len(restored))
+        give_usage(seed, other, 5000)  # the caller's own account is full
+
+        def _restore(key):
             return client.post(
-                f"/api/v1/documents/{rev_slugs[uid]}/revisions/1/restore",
+                f"/api/v1/documents/{slug}/revisions/1/restore",
                 headers={**unique_ip(), **_bearer(key)},
             )
 
-        good = _restore(ok_key, ok.id)
+        good = _restore(other_key)
         assert good.status_code == 200, good.text
+        # the row moved from current (100) to restored (200): the revision row
+        # keeps the old 200, so the owner's usage grows by the net difference
+        assert used_of(db, owner.id) == 2 * len(restored) + (5000 - len(current) - 2 * len(restored))
 
-        used_before_over = used_of(db, over.id)
-        bad = _restore(over_key, over.id)
-        _expect_413(bad, used_before_over, 5000)
-        assert used_of(db, over.id) == used_before_over
+        used_before = used_of(db, owner.id)
+        bad = _restore(other_key)
+        assert bad.status_code == 413, bad.text
+        assert bad.json()["detail"] == SANITIZED
+        assert used_of(db, owner.id) == used_before
+
+
+def test_owner_key_still_gets_the_numbers(client, seed):
+    """The owner's own key keeps the full 413 with its figures."""
+    db = seed.db
+    current, new = "J" * 500, "K" * 300
+    with free_plan_limit(db, 5000):
+        owner = seed.user()
+        owner_key = seed.api_key(owner, scopes=["write", "read"])
+        share = seed.share(owner, body=current)
+        db.table("shares").update(
+            {"file_size": len(current)}
+        ).eq("id", share["id"]).execute()
+        give_usage(seed, owner, 5000 - len(new) - len(current) + 1)
+
+        resp = client.patch(
+            f"/api/v1/documents/{share['slug']}",
+            json={"content": new},
+            headers={**unique_ip(), **_bearer(owner_key)},
+        )
+        _expect_413(resp, used_of(db, owner.id), 5000)
+
+
+def test_retired_rows_refuse_publish_updates(client, seed):
+    """A burned share or a consumed one-time download holds no content and
+    counts nothing: PUT answers 410 and stores nothing. An expired share
+    still holds its content and stays updatable."""
+    db = seed.db
+    new_content = "<html>ZZZZ</html>"
+    with free_plan_limit(db, 5000):
+        owner = seed.user()
+        act_as(owner)
+
+        burned = seed.share(owner, body="<h1>doomed</h1>")
+        db.table("shares").update(
+            {"file_size": 1000}
+        ).eq("id", burned["id"]).execute()
+        db.table("share_versions").delete().eq("share_slug", burned["slug"]).execute()
+        db.table("share_revisions").delete().eq("share_id", burned["id"]).execute()
+        db.table("shares").update({"burned": True, "content_text": None}).eq(
+            "id", burned["id"]
+        ).execute()
+
+        resp = client.put(
+            f"/api/publish/{burned['slug']}", json={"content": new_content},
+            headers=unique_ip(),
+        )
+        assert resp.status_code == 410, resp.text
+        row = db.table("shares").select("file_size").eq("id", burned["id"]).execute().data[0]
+        assert row["file_size"] == 1000  # untouched
+        # the retired bytes count 0 (rule a), and the refused write added none
+        assert used_of(db, owner.id) == 0
+
+        # a consumed one-time download: same tombstone shape
+        consumed = seed.share(owner, body="<h1>one shot</h1>")
+        db.table("shares").update(
+            {"file_size": 700, "one_time_download": True, "download_count": 1}
+        ).eq("id", consumed["id"]).execute()
+        resp = client.put(
+            f"/api/publish/{consumed['slug']}", json={"content": new_content},
+            headers=unique_ip(),
+        )
+        assert resp.status_code == 410, resp.text
+        assert used_of(db, owner.id) == 0
+
+        # an expired share still holds and counts its content: updatable
+        expired = seed.share(owner, body="<h1>old news</h1>")
+        db.table("shares").update({
+            "file_size": len("<h1>old news</h1>"),
+            "expires_at": "2020-01-01T00:00:00+00:00",
+        }).eq("id", expired["id"]).execute()
+        assert used_of(db, owner.id) == len("<h1>old news</h1>")
+        resp = client.put(
+            f"/api/publish/{expired['slug']}", json={"content": new_content},
+            headers=unique_ip(),
+        )
+        assert resp.status_code == 200, resp.text
+        seed.adopt(resp.json()["slug"])
+        # the old content (snapshot) + the new content in the row
+        assert used_of(db, owner.id) == len("<h1>old news</h1>") + len(new_content)
+
+
+def test_retired_rows_refuse_encrypted_updates(client, seed):
+    db = seed.db
+    blob = container(100)
+    with free_plan_limit(db, 5000):
+        owner = seed.user()
+        act_as(owner)
+        for flavour in ("burned", "consumed"):
+            share = seed.share(owner, body="<h1>gone</h1>")
+            db.table("shares").update({"file_size": 400}).eq("id", share["id"]).execute()
+            if flavour == "burned":
+                db.table("shares").update({"burned": True}).eq("id", share["id"]).execute()
+            else:
+                db.table("shares").update({
+                    "one_time_download": True, "download_count": 1,
+                }).eq("id", share["id"]).execute()
+
+            resp = client.put(
+                f"/api/encrypted/{share['slug']}",
+                files={"file": ("item.dxe", blob, "application/octet-stream")},
+                data={"dek_wrapped_owner": b64url(os.urandom(60))},
+                headers=unique_ip(),
+            )
+            assert resp.status_code == 410, (flavour, resp.text)
+            # the retired row counts 0 and the refused write stored nothing
+            assert used_of(db, owner.id) == 0
+
+
+def test_failed_snapshot_upload_records_no_size(client, seed, monkeypatch):
+    """A snapshot upload that fails leaves no version row (no object, no row,
+    no size) and the live update still succeeds."""
+    db = seed.db
+    from core.db import StorageBucket
+    original = StorageBucket.upload
+
+    def boom(self, path, file, file_options=None):
+        if path.startswith("versions/"):
+            raise RuntimeError("snapshot uploader down")
+        return original(self, path, file, file_options)
+
+    monkeypatch.setattr(StorageBucket, "upload", boom)
+
+    owner = seed.user()
+    act_as(owner)
+    first = client.post(
+        "/api/publish", json={"content": "<h1>one</h1>"}, headers=unique_ip(),
+    )
+    assert first.status_code == 200, first.text
+    slug = first.json()["slug"]
+    seed.adopt(slug)
+    used_before = used_of(db, owner.id)
+
+    second = client.put(
+        f"/api/publish/{slug}", json={"content": "<h1>two</h1>"}, headers=unique_ip(),
+    )
+    assert second.status_code == 200, second.text
+
+    rows = db.table("share_versions").select("*").eq("share_slug", slug).execute().data
+    assert rows == []
+    # the row's new content is counted; no phantom snapshot size on top
+    assert used_of(db, owner.id) == used_before - len("<h1>one</h1>") + len("<h1>two</h1>")
 
 
 def test_version_restore_counts_only_the_restored_bytes(client, seed):

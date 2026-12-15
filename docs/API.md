@@ -64,7 +64,7 @@ Every 429 a rate limit produces (`core.rate_limit.rate_limit_exceeded`) carries 
 
 ## Plans and storage limits
 
-Every byte an account stores is counted once by the SQL function `account_storage_used` (`infra/init/09_plans_storage.sql`): owned shares (multi-file shares count their member files only, which the share row's `file_size` already sums), version snapshots (a legacy row without `file_size` counts its `content_text` bytes), revision snapshots, editor images (`image_uploads`) and files uploaded to the account's file requests. The account's plan gives the limit — `plans`: Free 1,000,000,000 bytes, Pro 5,000,000,000 (decimal, as the FAQ's "1 GB"); `account_plans` holds the assignment and **no row means Free**. No endpoint changes a plan: until checkout exists, a plan is set by SQL:
+Every byte an account stores is counted once by the SQL function `account_storage_used` (`infra/init/09_plans_storage.sql`) at **17 call sites** (the 15 rows below; two name two paths): owned shares (multi-file shares count their member files only, which the share row's `file_size` already sums; a burned share or a consumed one-time download — a row whose content `_retire_share_content` retired — counts **0**, and writers refuse it with **410**), version snapshots (a legacy row without `file_size` counts its `content_text` bytes), revision snapshots, editor images (`image_uploads`) and files uploaded to the account's file requests. The account's plan gives the limit — `plans`: Free 1,000,000,000 bytes, Pro 5,000,000,000 (decimal, as the FAQ's "1 GB"); `account_plans` holds the assignment and **no row means Free**. No endpoint changes a plan: until checkout exists, a plan is set by SQL:
 
 ```sql
 INSERT INTO account_plans (user_id, plan_id) VALUES ('<uid>', 'pro')
