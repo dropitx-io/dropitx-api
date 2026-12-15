@@ -409,25 +409,25 @@ def test_an_encrypted_update_losing_a_turn_off_race_answers_409_and_leaves_nothi
     seed.adopt(slug)
     container, dek = make_container(canary=CANARY)
 
-    from core.db import StorageBucket
-    original_upload = StorageBucket.upload
+    from app.internal import e2ee as e2ee_module
+    original_upload_container = e2ee_module._upload_container
     raced = {"done": False}
 
-    def upload_with_race(self, path, file, file_options=None):
-        result = original_upload(self, path, file, file_options)
-        if path == f"shares/{slug}.dxe" and not raced["done"]:
+    async def upload_container_after_turnoff(slug_, container_):
+        if not raced["done"]:
             raced["done"] = True
-            # The turn-off runs to completion while this request sits between
-            # its read and its row write.
+            # The turn-off runs to completion BEFORE this request's container
+            # upload lands, so the loser's own cleanup is the only thing that
+            # can take its container back down.
             r = client.put(
                 f"/api/publish/{slug}",
                 json={"content": "<p>turned off</p>", "encrypted": False},
                 headers=unique_ip(),
             )
             assert r.status_code == 200, r.text
-        return result
+        await original_upload_container(slug_, container_)
 
-    monkeypatch.setattr(StorageBucket, "upload", upload_with_race)
+    monkeypatch.setattr(e2ee_module, "_upload_container", upload_container_after_turnoff)
     lost = client.put(
         f"/api/encrypted/{slug}",
         files={"file": ("item.dxe", container, "application/octet-stream")},
