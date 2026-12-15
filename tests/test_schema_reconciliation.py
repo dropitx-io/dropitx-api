@@ -6,9 +6,12 @@ Runs against the real Postgres from CI. Only authentication is overridden.
 from __future__ import annotations
 
 import asyncio
+import os
 import uuid
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
+import asyncpg
 import pytest
 
 from app.dependencies import User, get_current_user, get_optional_user
@@ -161,3 +164,71 @@ def test_accept_team_invite_adds_the_member_and_names_the_team(db, seed):
     assert resp.data == [{"team_id": team["id"], "team_name": "Team Accept"}]
     (member,) = db.table("team_members").select("role").eq("team_id", team["id"]).eq("user_id", invitee).execute().data
     assert member["role"] == "editor"
+
+
+# ---------------------------------------------------------------------------
+# E2EE (08_e2ee.sql): applied twice it errors nowhere and changes nothing —
+# what the k8s migrate initContainer relies on (it runs every file per rollout).
+# ---------------------------------------------------------------------------
+
+_E2EE_FILE = Path(__file__).resolve().parent.parent / "infra" / "init" / "08_e2ee.sql"
+
+
+def _e2ee_schema_state() -> list[tuple]:
+    async def read():
+        conn = await asyncpg.connect(os.environ["DATABASE_URL"])
+        try:
+            constraints = await conn.fetch(
+                "SELECT conrelid::regclass::text AS tbl, conname FROM pg_constraint "
+                "WHERE conname IN ('shares_e2ee_ciphertext_only', 'share_versions_e2ee_ciphertext_only') "
+                "ORDER BY 1, 2"
+            )
+            columns = await conn.fetch(
+                "SELECT table_name, column_name, data_type FROM information_schema.columns "
+                "WHERE table_name IN ('account_keys', 'shares', 'share_versions') "
+                "AND column_name IN ('enc_version', 'dek_wrapped_owner', 'file_size', 'user_id') "
+                "ORDER BY 1, 2"
+            )
+            guards = await conn.fetch(
+                "SELECT c.relname, pg_get_viewdef(c.oid) AS def FROM pg_class c "
+                "WHERE c.relname IN ('public_shares', 'trending_shares') ORDER BY 1"
+            )
+            search = await conn.fetch(
+                "SELECT pg_get_functiondef('search_shares(text,integer,integer)'::regprocedure) AS def"
+            )
+            return (
+                [tuple(r.values()) for r in constraints],
+                [tuple(r.values()) for r in columns],
+                [tuple(r.values()) for r in guards],
+                [tuple(r.values()) for r in search],
+            )
+        finally:
+            await conn.close()
+
+    return asyncio.run(read())
+
+
+def test_08_e2ee_sql_applied_twice_changes_nothing():
+    _run_sql_file = _E2EE_FILE.read_text()
+
+    async def apply():
+        conn = await asyncpg.connect(os.environ["DATABASE_URL"])
+        try:
+            await conn.execute(_run_sql_file)
+        finally:
+            await conn.close()
+
+    asyncio.run(apply())
+    first = _e2ee_schema_state()
+    asyncio.run(apply())
+    second = _e2ee_schema_state()
+
+    assert first == second
+    # And the state is the intended one: exactly one of each guard, the new
+    # columns present, and the public surface filtered to plain rows.
+    assert (tbl := [c for c in second[0] if c[1] == "shares_e2ee_ciphertext_only"]) and len(tbl) == 1
+    assert (ver := [c for c in second[0] if c[1] == "share_versions_e2ee_ciphertext_only"]) and len(ver) == 1
+    assert ("account_keys", "user_id") in {(c[0], c[1]) for c in second[1]}
+    for viewdef in second[2]:
+        assert "enc_version" in viewdef[1]
+    assert "enc_version" in second[3][0][0]
