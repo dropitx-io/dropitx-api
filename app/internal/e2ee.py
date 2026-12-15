@@ -566,13 +566,13 @@ async def update_encrypted_share(
     existing = await _fetch_share_row(slug)
     if existing is None:
         raise HTTPException(status_code=404, detail="Share not found")
-    # A retired row (burned, or a consumed one-time download) holds no content
-    # and counts nothing (PR 3, security round): a write would be stored
-    # uncounted. Refused before the body is read.
-    if content_is_gone(existing):
-        raise HTTPException(status_code=410, detail="This share's content is gone")
     if existing.get("user_id") != identity.user_id:
         raise HTTPException(status_code=403, detail="Not authorized to update this share")
+    # A retired row (burned, or a consumed one-time download) holds no content
+    # and counts nothing (PR 3, security round): a write would be stored
+    # uncounted. Refused before the body is read, after the owner check.
+    if content_is_gone(existing):
+        raise HTTPException(status_code=410, detail="This share's content is gone")
 
     member_files = await asyncio.to_thread(
         lambda: get_admin_client()

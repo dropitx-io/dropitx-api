@@ -47,12 +47,12 @@ class StorageLimitExceeded(HTTPException):
         )
 
 
-def sanitized_storage_limit() -> dict:
+def sanitized_storage_limit(message: str | None = None) -> dict:
     """The detail body for a limit refusal whose numbers belong to another
     account: the caller must not learn the account that stores the bytes."""
     return {
         "code": "storage_limit",
-        "message": "This request cannot accept more files right now",
+        "message": message or "This request cannot accept more files right now",
     }
 
 

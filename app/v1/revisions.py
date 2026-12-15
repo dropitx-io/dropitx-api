@@ -240,7 +240,10 @@ async def restore_revision(
     except StorageLimitExceeded as exc:
         if row["user_id"] != auth.user_id:
             raise HTTPException(
-                status_code=413, detail=sanitized_storage_limit(),
+                status_code=413,
+                detail=sanitized_storage_limit(
+                    "The owner of this document has no storage left for this change"
+                ),
             ) from exc
         raise
     await save_revision(

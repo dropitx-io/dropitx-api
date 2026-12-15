@@ -279,13 +279,14 @@ async def restore_version(
         raise HTTPException(status_code=404, detail="Share not found")
 
     share_row = share_resp.data[0]
-    # A retired row (burned, or a consumed one-time download) holds no content
-    # and counts nothing (PR 3, security round): a restore would write
-    # uncounted bytes.
-    if content_is_gone(share_row):
-        raise HTTPException(status_code=410, detail="This share's content is gone")
     if share_row.get("user_id") != user.id:
         raise HTTPException(status_code=403, detail="Not authorized")
+    # A retired row (burned, or a consumed one-time download) holds no content
+    # and counts nothing (PR 3, security round): a restore would write
+    # uncounted bytes. After the owner check, so a non-owner learns nothing
+    # about the row's state.
+    if content_is_gone(share_row):
+        raise HTTPException(status_code=410, detail="This share's content is gone")
 
     # Fetch the target version
     try:
@@ -537,9 +538,9 @@ async def save_version(
                            storage_path, next_version, slug, exc_info=True)
 
     # Insert version record
-    if storage_path and snapshot_path is None:
-        # No object, no row (security review): a snapshot that failed to
-        # upload must not leave a version row counting bytes with no object.
+    if is_encrypted and storage_path and snapshot_path is None:
+        # No object means nothing to restore for an encrypted version, and the
+        # CHECK requires the container key: no row (security review).
         logger.warning("Snapshot of %s failed; no version row recorded for slug=%s",
                        storage_path, slug)
         return None

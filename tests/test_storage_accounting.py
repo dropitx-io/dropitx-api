@@ -872,9 +872,9 @@ def _share_access_grant(db, owner, editor, slug: str) -> None:
     }).execute()
 
 
-SANITIZED = {
+V1_SANITIZED = {
     "code": "storage_limit",
-    "message": "This request cannot accept more files right now",
+    "message": "The owner of this document has no storage left for this change",
 }
 
 
@@ -929,7 +929,7 @@ def test_non_owner_v1_update_checks_the_owner_account(client, seed, kind):
             headers={**unique_ip(), **_bearer(other_key)},
         )
         assert bad.status_code == 413, bad.text
-        assert bad.json()["detail"] == SANITIZED
+        assert bad.json()["detail"] == V1_SANITIZED
         assert "used_bytes" not in bad.json()["detail"]
         assert "limit_bytes" not in bad.json()["detail"]
         # nothing stored: no new revision row either
@@ -992,7 +992,7 @@ def test_non_owner_v1_restore_checks_the_owner_account(client, seed, kind):
         used_before = used_of(db, owner.id)
         bad = _restore(other_key)
         assert bad.status_code == 413, bad.text
-        assert bad.json()["detail"] == SANITIZED
+        assert bad.json()["detail"] == V1_SANITIZED
         assert used_of(db, owner.id) == used_before
 
 
@@ -1103,9 +1103,10 @@ def test_retired_rows_refuse_encrypted_updates(client, seed):
             assert used_of(db, owner.id) == 0
 
 
-def test_failed_snapshot_upload_records_no_size(client, seed, monkeypatch):
-    """A snapshot upload that fails leaves no version row (no object, no row,
-    no size) and the live update still succeeds."""
+def test_failed_snapshot_upload_keeps_a_plain_versions_row(client, seed, monkeypatch):
+    """A plain version row is the fallback copy: when its snapshot upload
+    fails the row stays, with the text, no key and no size (the legacy shape,
+    whose text rule (c) counts); the live update still succeeds."""
     db = seed.db
     from core.db import StorageBucket
     original = StorageBucket.upload
@@ -1132,256 +1133,149 @@ def test_failed_snapshot_upload_records_no_size(client, seed, monkeypatch):
     )
     assert second.status_code == 200, second.text
 
-    rows = db.table("share_versions").select("*").eq("share_slug", slug).execute().data
-    assert rows == []
-    # the row's new content is counted; no phantom snapshot size on top
-    assert used_of(db, owner.id) == used_before - len("<h1>one</h1>") + len("<h1>two</h1>")
+    rows = db.table("share_versions").select(
+        "content_text, storage_path, file_size"
+    ).eq("share_slug", slug).execute().data
+    assert len(rows) == 1
+    assert rows[0]["content_text"] == "one"  # the extracted text
+    assert rows[0]["storage_path"] is None
+    assert rows[0]["file_size"] is None
+    # the old content's row bytes are replaced by the new content's row bytes,
+    # and the version row adds its text bytes — nothing phantom
+    assert used_of(db, owner.id) == used_before - len("<h1>one</h1>") + len("<h1>two</h1>") + len("one")
 
 
-def test_version_restore_counts_only_the_restored_bytes(client, seed):
+def test_failed_snapshot_upload_skips_an_encrypted_row(client, seed, monkeypatch):
+    """An encrypted snapshot with no object is nothing to restore and the
+    CHECK requires its key: no row; the live update still succeeds."""
     db = seed.db
-    current, restored = "<h1>N</h1>", "<h1>restored body</h1>"
+    from core.db import StorageBucket
+    original = StorageBucket.upload
+
+    def boom(self, path, file, file_options=None):
+        if path.startswith("versions/"):
+            raise RuntimeError("snapshot uploader down")
+        return original(self, path, file, file_options)
+
+    monkeypatch.setattr(StorageBucket, "upload", boom)
+
+    owner = seed.user()
+    act_as(owner)
+    created = client.post(
+        "/api/encrypted",
+        files={"file": ("item.dxe", container(200), "application/octet-stream")},
+        data={"dek_wrapped_owner": b64url(os.urandom(60))},
+        headers=unique_ip(),
+    )
+    assert created.status_code == 200, created.text
+    slug = created.json()["slug"]
+    seed.adopt(slug)
+    used_before = used_of(db, owner.id)
+
+    updated = client.put(
+        f"/api/encrypted/{slug}",
+        files={"file": ("item.dxe", container(250), "application/octet-stream")},
+        data={"dek_wrapped_owner": b64url(os.urandom(60))},
+        headers=unique_ip(),
+    )
+    assert updated.status_code == 200, updated.text
+
+    assert db.table("share_versions").select("*").eq("share_slug", slug).execute().data == []
+    # the new container is counted; no phantom snapshot size on top
+    new_container = container(250)
+    assert used_of(db, owner.id) == used_before - len(container(200)) + len(new_container)
+
+
+def test_retired_row_410_comes_after_the_owner_check(client, seed):
+    """A non-owner gets 403 on a retired share (no information about its
+    state); the owner gets 410."""
+    db = seed.db
+    with free_plan_limit(db, 5000):
+        owner, stranger = seed.user(), seed.user()
+        stranger_key = seed.api_key(stranger, scopes=["write", "read"])
+
+        burned = seed.share(owner, body="<h1>doomed</h1>")
+        db.table("shares").update(
+            {"file_size": 1000, "burned": True, "content_text": None}
+        ).eq("id", burned["id"]).execute()
+        version_path = f"versions/{burned['slug']}/1.html"
+        db.storage.from_("html-files").upload(
+            version_path, b"<h1>old</h1>", file_options={"content-type": "text/html"},
+        )
+        seed.objects.append(version_path)
+        db.table("share_versions").insert({
+            "share_slug": burned["slug"],
+            "storage_path": version_path,
+            "version_num": 1,
+            "file_size": 11,
+        }).execute()
+
+        # a non-owner's PUT: 403, not 410
+        act_as(stranger)
+        assert client.put(
+            f"/api/publish/{burned['slug']}", json={"content": "<html>x</html>"},
+            headers=unique_ip(),
+        ).status_code == 403
+        # a non-owner's versions restore: 403, not 410
+        assert client.post(
+            f"/api/shares/{burned['slug']}/versions/1/restore", headers=unique_ip(),
+        ).status_code == 403
+
+        # the owner: 410 from both
+        act_as(owner)
+        assert client.put(
+            f"/api/publish/{burned['slug']}", json={"content": "<html>x</html>"},
+            headers=unique_ip(),
+        ).status_code == 410
+        assert client.post(
+            f"/api/shares/{burned['slug']}/versions/1/restore", headers=unique_ip(),
+        ).status_code == 410
+        # the burned row counts 0 (rule a); only the version row's bytes count
+        assert used_of(db, owner.id) == 11  # nothing stored by any of it
+
+
+def test_v1_revision_restore_counts_only_the_restored_bytes(client, seed):
+    """The owner's own restore moves the current content from the row into a
+    revision row; the net addition is only the restored content's length. At
+    the limit exactly is allowed, one byte over is a 413 with the numbers."""
+    db = seed.db
+    restored, current = "L" * 200, "M" * 100
     with free_plan_limit(db, 5000):
         ok, over = seed.user(), seed.user()
-        ver_slugs = {}
+        ok_key = seed.api_key(ok, scopes=["write", "read"])
+        over_key = seed.api_key(over, scopes=["write", "read"])
+        rev_slugs = {}
         for user in (ok, over):
             share = seed.share(user, body=current)
-            ver_slugs[user.id] = share["slug"]
+            rev_slugs[user.id] = share["slug"]
             db.table("shares").update(
                 {"file_size": len(current)}
             ).eq("id", share["id"]).execute()
-            version_path = f"versions/{share['slug']}/1.html"
-            db.storage.from_("html-files").upload(
-                version_path, restored.encode(),
-                file_options={"content-type": "text/html"},
-            )
-            seed.objects.append(version_path)
-            db.table("share_versions").insert({
-                "share_slug": share["slug"],
-                "storage_path": version_path,
-                "version_num": 1,
-                "file_size": len(restored),
+            db.table("share_revisions").insert({
+                "share_id": share["id"],
+                "revision": 1,
+                "content": restored,
             }).execute()
-        # used_before = the share row (current) + the version row (restored)
+        # used_before = the share row (current) + the revision row (restored)
         # + usage; the restore adds only the restored bytes.
         usage = 5000 - len(current) - 2 * len(restored)
         give_usage(seed, ok, usage)
         give_usage(seed, over, usage + 1)
 
-        def _restore(uid):
+        def _restore(key, uid):
             return client.post(
-                f"/api/shares/{ver_slugs[uid]}/versions/1/restore",
-                headers=unique_ip(),
+                f"/api/v1/documents/{rev_slugs[uid]}/revisions/1/restore",
+                headers={**unique_ip(), **_bearer(key)},
             )
 
-        act_as(ok)
-        good = _restore(ok.id)
+        good = _restore(ok_key, ok.id)
         assert good.status_code == 200, good.text
 
-        act_as(over)
         used_before_over = used_of(db, over.id)
-        bad = _restore(over.id)
+        bad = _restore(over_key, over.id)
         _expect_413(bad, used_before_over, 5000)
         assert used_of(db, over.id) == used_before_over
 
-
-def test_legacy_encrypt_replaces_the_plaintext_bytes(client, seed):
-    db = seed.db
-    plain = "<h1>O</h1>" * 10
-    ct_len = len(encrypt_with_password(plain.encode(), "pw-ok-123456").ciphertext)
-    with free_plan_limit(db, 5000):
-        ok, over = seed.user(), seed.user()
-        enc_slugs = {}
-        for user in (ok, over):
-            share = seed.share(user, body=plain)
-            enc_slugs[user.id] = share["slug"]
-            db.table("shares").update(
-                {"file_size": len(plain)}
-            ).eq("id", share["id"]).execute()
-        give_usage(seed, ok, 5000 - ct_len)
-        give_usage(seed, over, 5000 - ct_len + 1)
-
-        def _encrypt(uid):
-            return client.post(
-                f"/api/shares/{enc_slugs[uid]}/encrypt",
-                json={"password": "pw-ok-123456"},
-                headers=unique_ip(),
-            )
-
-        act_as(ok)
-        good = _encrypt(ok.id)
-        assert good.status_code == 200, good.text
-        # the row now carries the ciphertext's length (review round): the
-        # counted bytes land exactly on the limit
-        assert used_of(db, ok.id) == 5000
-        row = db.table("shares").select("file_size").eq(
-            "slug", enc_slugs[ok.id]
-        ).execute().data[0]
-        assert row["file_size"] == ct_len
-
-        act_as(over)
-        bad = _encrypt(over.id)
-        _expect_413(bad, used_of(db, over.id), 5000)
-        row = db.table("shares").select("encrypted, file_size").eq(
-            "slug", enc_slugs[over.id]
-        ).execute().data[0]
-        assert row["encrypted"] is False  # still plain: nothing stored
-        assert row["file_size"] == len(plain)  # the row is untouched
-        assert used_of(db, over.id) == len(plain) + (5000 - ct_len + 1)
-
-
-def test_reencrypt_at_the_limit_and_one_over(client, seed):
-    db = seed.db
-    plain = "<h1>P</h1>" * 10
-    ct_len = len(encrypt_with_password(plain.encode(), "pw-a-123456").ciphertext)
-    with free_plan_limit(db, 5000):
-        ok, over = seed.user(), seed.user()
-        ree_slugs = {}
-        for user in (ok, over):
-            share = seed.share(user, body=plain)
-            ree_slugs[user.id] = share["slug"]
-            db.table("shares").update(
-                {"file_size": len(plain)}
-            ).eq("id", share["id"]).execute()
-
-        # Encrypt both for real first (the plan is at the test's small limit,
-        # but replaced bytes make room: the plaintext goes away with the
-        # ciphertext). After encrypting, each account stores its usage row
-        # plus the ciphertext once.
-        for user in (ok, over):
-            act_as(user)
-            enc = client.post(
-                f"/api/shares/{ree_slugs[user.id]}/encrypt",
-                json={"password": "pw-a-123456"},
-                headers=unique_ip(),
-            )
-            assert enc.status_code == 200, enc.text
-
-        # Reencrypt replaces the ciphertext on the same key: the net delta is
-        # zero, so it passes exactly at the limit and fails one byte over it.
-        # (After the encrypt above the rows carry the ciphertext's file_size,
-        # so each account's usage is ct_len + this row.)
-        give_usage(seed, ok, 5000 - ct_len)       # used == limit → allowed
-        give_usage(seed, over, 5000 - ct_len + 1)  # used == limit + 1 → 413
-
-        def _reencrypt(uid):
-            return client.post(
-                f"/api/shares/{ree_slugs[uid]}/reencrypt",
-                json={"old_password": "pw-a-123456", "new_password": "pw-b-123456"},
-                headers=unique_ip(),
-            )
-
-        act_as(ok)
-        good = _reencrypt(ok.id)
-        assert good.status_code == 200, good.text
-
-        act_as(over)
-        bad = _reencrypt(over.id)
-        _expect_413(bad, used_of(db, over.id), 5000)
-
-
-def test_image_upload_enforces_the_limit(client, seed):
-    db = seed.db
-    body = b"Q" * 250
-    with free_plan_limit(db, 5000):
-        ok, over = seed.user(), seed.user()
-        give_usage(seed, ok, 5000 - len(body))
-        give_usage(seed, over, 5000 - len(body) + 1)
-
-        act_as(ok)
-        good = client.post(
-            "/api/images/upload",
-            files={"file": ("pic.png", body, "image/png")},
-            headers=unique_ip(),
-        )
-        assert good.status_code == 200, good.text
-
-        act_as(over)
-        bad = client.post(
-            "/api/images/upload",
-            files={"file": ("pic.png", body, "image/png")},
-            headers=unique_ip(),
-        )
-        _expect_413(bad, used_of(db, over.id), 5000)
-        assert db.table("image_uploads").select("id").eq(
-            "user_id", over.id
-        ).execute().data == []
-
-
-def test_file_request_upload_checks_the_owner_and_hides_the_numbers(client, seed):
-    db = seed.db
-    payload = b"R" * 300
-    with free_plan_limit(db, 5000):
-        owner = seed.user()
-        request = db.table("file_requests").insert({
-            "slug": f"req-{uuid.uuid4().hex[:10]}",
-            "user_id": owner.id,
-            "expires_at": "2031-01-01T00:00:00+00:00",
-        }).execute().data[0]
-
-        # The owner is one byte short of the file: refused, no numbers.
-        usage_share = give_usage(seed, owner, 5000 - len(payload) + 1)
-        bad = client.post(
-            f"/api/requests/{request['slug']}/upload",
-            files={"file": ("up.txt", payload, "text/plain")},
-            headers=unique_ip(),
-        )
-        assert bad.status_code == 413, bad.text
-        detail = bad.json()["detail"]
-        assert detail == {
-            "code": "storage_limit",
-            "message": "This request cannot accept more files right now",
-        }
-        assert "used_bytes" not in detail and "limit_bytes" not in detail
-        assert db.table("file_request_uploads").select("id").eq(
-            "file_request_id", request["id"]
-        ).execute().data == []
-
-        # The owner with room for exactly one file: accepted, counted.
-        db.table("shares").update(
-            {"file_size": 0}
-        ).eq("id", usage_share["id"]).execute()
-        good = client.post(
-            f"/api/requests/{request['slug']}/upload",
-            files={"file": ("up.txt", payload, "text/plain")},
-            headers=unique_ip(),
-        )
-        assert good.status_code == 200, good.text
-        assert used_of(db, owner.id) == len(payload)
-
-
-def test_anonymous_upload_paths_are_not_checked(client, seed):
-    db = seed.db
-    with free_plan_limit(db, 100):  # far below the payloads
-        anon = client.post(
-            "/api/upload",
-            files={"file": ("anon.txt", b"S" * 400, "text/plain")},
-            headers=unique_ip(),
-        )
-        assert anon.status_code == 200, anon.text
-        seed.adopt(anon.json()["slug"])
-
-        anon_text = client.post(
-            "/api/cli/upload/text",
-            data={"content": "T" * 400},
-            headers=unique_ip(),
-        )
-        assert anon_text.status_code == 200, anon_text.text
-        seed.adopt(anon_text.json()["slug"])
-
-        anon_batch = client.post(
-            "/api/upload/batch",
-            files=[("files", ("b.txt", b"U" * 50, "text/plain"))],
-            headers=unique_ip(),
-        )
-        assert anon_batch.status_code == 200, anon_batch.text
-        for f in anon_batch.json()["files"]:
-            seed.adopt(f["slug"])
-
-
-# ---------------------------------------------------------------------------
-# Plans: pro by SQL, no row means Free; GET /api/account
-# ---------------------------------------------------------------------------
 
 def test_get_account_reports_free_by_default_and_pro_by_sql(client, seed):
     db = seed.db

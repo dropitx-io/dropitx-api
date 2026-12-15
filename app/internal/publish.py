@@ -308,13 +308,14 @@ async def update_publish(
         raise HTTPException(status_code=404, detail="Share not found")
 
     existing = rows[0]
-    # A retired row (burned, or a consumed one-time download) holds no content
-    # and counts nothing (PR 3, security round): a write would be stored
-    # uncounted and invisible to the accounting.
-    if content_is_gone(existing):
-        raise HTTPException(status_code=410, detail="This share's content is gone")
     if existing.get("user_id") != user.id:
         raise HTTPException(status_code=403, detail="Not authorized to update this share")
+    # A retired row (burned, or a consumed one-time download) holds no content
+    # and counts nothing (PR 3, security round): a write would be stored
+    # uncounted and invisible to the accounting. After the owner check, so a
+    # non-owner learns nothing about the row's state.
+    if content_is_gone(existing):
+        raise HTTPException(status_code=410, detail="This share's content is gone")
 
     # A DXE1-encrypted row is refused here unless the owner is turning
     # encryption off on purpose (design §4): the body must say encrypted=false.
