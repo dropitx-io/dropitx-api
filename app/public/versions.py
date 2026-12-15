@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import logging
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -18,9 +19,10 @@ router = APIRouter()
 _BUCKET = "html-files"
 
 
-def _version_storage_path(slug: str, version_num: int) -> str:
+def _version_storage_path(slug: str, version_num: int, *, encrypted: bool = False) -> str:
     """Storage key of a version's own copy of the share content."""
-    return f"versions/{slug}/{version_num}.html"
+    suffix = "dxe" if encrypted else "html"
+    return f"versions/{slug}/{version_num}.{suffix}"
 
 
 class VersionItem(BaseModel):
@@ -31,6 +33,28 @@ class VersionItem(BaseModel):
     storage_path: str | None = None
     version_num: int
     created_at: str
+    # E2EE: an encrypted version lists its wrapped data key and size, never content.
+    enc_version: int | None = None
+    dek_wrapped_owner: str | None = None
+    file_size: int | None = None
+
+    @property
+    def encrypted(self) -> bool:
+        return self.enc_version is not None
+
+
+def _version_from_row(r: dict) -> VersionItem:
+    return VersionItem(
+        id=r["id"],
+        share_slug=r["share_slug"],
+        content_text=r.get("content_text"),
+        storage_path=r.get("storage_path"),
+        version_num=r["version_num"],
+        created_at=r["created_at"],
+        enc_version=r.get("enc_version"),
+        dek_wrapped_owner=r.get("dek_wrapped_owner"),
+        file_size=r.get("file_size"),
+    )
 
 
 class VersionListResponse(BaseModel):
@@ -81,17 +105,7 @@ async def list_versions(
     rows = resp.data or []
     total = resp.count or 0
 
-    versions = [
-        VersionItem(
-            id=r["id"],
-            share_slug=r["share_slug"],
-            content_text=r.get("content_text"),
-            storage_path=r.get("storage_path"),
-            version_num=r["version_num"],
-            created_at=r["created_at"],
-        )
-        for r in rows
-    ]
+    versions = [_version_from_row(r) for r in rows]
 
     return VersionListResponse(versions=versions, total=total)
 
@@ -141,14 +155,7 @@ async def get_version(
         raise HTTPException(status_code=404, detail="Version not found")
 
     r = rows[0]
-    return VersionItem(
-        id=r["id"],
-        share_slug=r["share_slug"],
-        content_text=r.get("content_text"),
-        storage_path=r.get("storage_path"),
-        version_num=r["version_num"],
-        created_at=r["created_at"],
-    )
+    return _version_from_row(r)
 
 
 class RestoreResponse(BaseModel):
@@ -157,6 +164,75 @@ class RestoreResponse(BaseModel):
     slug: str
     version_num: int
     detail: str
+
+
+def _share_state_conflict() -> HTTPException:
+    """409: the row this request read was changed by a concurrent owner write."""
+    return HTTPException(
+        status_code=409,
+        detail={
+            "code": "share_state_conflict",
+            "message": "The share changed while it was being saved; reload it and try again",
+        },
+    )
+
+
+async def _discard_saved_version(client, saved_version_row: dict | None) -> None:
+    """Roll back the version snapshot this request saved, by its id — never by
+    (share_slug, version_num): nothing stops two rows with the same number, and
+    a concurrent turn-off keeps its pre-turn-off container only in its own
+    snapshot row. The snapshot's object comes down only when the snapshot was
+    plain: a container snapshot may share its key with a concurrent turn-off's
+    snapshot and is harmless to leave."""
+    if not saved_version_row:
+        return
+    try:
+        await asyncio.to_thread(
+            lambda: client.table("share_versions")
+            .delete()
+            .eq("id", saved_version_row["id"])
+            .execute()
+        )
+    except Exception:
+        logger.warning(
+            "Failed to remove the superseded version row id=%s",
+            saved_version_row.get("id"), exc_info=True,
+        )
+    path = saved_version_row.get("storage_path")
+    if path and saved_version_row.get("enc_version") is None:
+        try:
+            await asyncio.to_thread(
+                lambda: client.storage.from_(_BUCKET).remove([path])
+            )
+        except Exception:
+            logger.warning("Failed to remove the superseded snapshot %s", path, exc_info=True)
+
+
+async def _remove_upload_if_unreferenced(client, slug: str, uploaded_path: str | None) -> None:
+    """Remove the object this request uploaded, unless the row points at that
+    key now (a lost race that landed on the same key is harmless to keep). A
+    gone row means remove."""
+    if not uploaded_path:
+        return
+    try:
+        resp = await asyncio.to_thread(
+            lambda: client.table("shares")
+            .select("storage_path")
+            .eq("slug", slug)
+            .execute()
+        )
+    except Exception:
+        logger.warning("Failed to re-read the row of slug=%s", slug, exc_info=True)
+        return
+    current = (resp.data or [{}])[0].get("storage_path")
+    if current == uploaded_path:
+        return
+    try:
+        await asyncio.to_thread(
+            lambda: client.storage.from_(_BUCKET).remove([uploaded_path])
+        )
+    except Exception:
+        logger.warning("Failed to remove the raced upload %s", uploaded_path, exc_info=True)
 
 
 @router.post("/shares/{slug}/versions/{version_num}/restore", response_model=RestoreResponse, tags=["Shares"])
@@ -211,21 +287,45 @@ async def restore_version(
     version_row = version_rows[0]
     restored_content_text = version_row.get("content_text")
     restored_storage_path = version_row.get("storage_path")
-    share_storage_path = share_row.get("storage_path") or f"shares/{slug}.html"
+    restored_enc = version_row.get("enc_version")
+    # The state this request read: the row update below is conditional on both
+    # columns, so an owner write that raced this restore cannot be clobbered.
+    expected_enc = share_row.get("enc_version")
+    expected_path = share_row.get("storage_path")
+    from app.internal.e2ee import _container_storage_path
+    if restored_enc is not None:
+        # The container lives at the one container key, whatever the row pointed
+        # at before (after a turn-off the row points at the plain .html key, and
+        # uploading the container there would leave every read broken).
+        share_storage_path = _container_storage_path(slug)
+    elif expected_enc is not None:
+        # A plain version restored onto an encrypted row gives the share its
+        # plain identity back (security review S1).
+        share_storage_path = f"shares/{slug}.html"
+    else:
+        share_storage_path = expected_path or f"shares/{slug}.html"
 
     # Versions saved before snapshots existed point at the live object: nothing to restore from.
     if not restored_storage_path or restored_storage_path == share_storage_path:
         raise HTTPException(status_code=409, detail="This version has no saved content to restore")
 
-    # Save current state as a new version before restoring
-    await save_version(
+    # Save current state as a new version before restoring (an encrypted current
+    # state keeps its own wrapped data key). The inserted row comes back so a
+    # lost race can delete exactly this snapshot.
+    saved_version_row = await save_version(
         slug=slug,
         content_text=share_row.get("content_text"),
         storage_path=share_row.get("storage_path"),
+        enc_version=share_row.get("enc_version"),
+        dek_wrapped_owner=share_row.get("dek_wrapped_owner"),
+        file_size=share_row.get("file_size"),
     )
 
     # Copy the version's own snapshot over the share's live object
-    content_type = f"{share_row.get('mime_type') or 'text/html'}; charset=utf-8"
+    if restored_enc is not None:
+        content_type = "application/octet-stream"
+    else:
+        content_type = f"{share_row.get('mime_type') or 'text/html'}; charset=utf-8"
     try:
         content_bytes = await asyncio.to_thread(
             lambda: client.storage.from_(_BUCKET).download(restored_storage_path)
@@ -242,21 +342,73 @@ async def restore_version(
         logger.error("Storage update failed during restore: %s", exc)
         raise HTTPException(status_code=500, detail="Failed to restore content") from exc
 
-    # Update the share's content_text and file_size
+    # Restoring an encrypted version keeps the share encrypted (the row shape
+    # comes from the one encrypted write path); a plain version restores plain.
     update_data: dict = {"file_size": restored_size}
-    if restored_content_text is not None:
-        update_data["content_text"] = restored_content_text
-
-    try:
-        await asyncio.to_thread(
-            lambda: client.table("shares")
-            .update(update_data)
-            .eq("slug", slug)
-            .execute()
+    if restored_enc is not None:
+        from app.internal.e2ee import apply_encrypted_row_fields
+        apply_encrypted_row_fields(
+            update_data,
+            slug,
+            dek_wrapped_owner=version_row.get("dek_wrapped_owner"),
+            file_size=restored_size,
         )
+    else:
+        update_data["encrypted"] = False
+        update_data["enc_version"] = None
+        update_data["dek_wrapped_owner"] = None
+        if restored_content_text is not None:
+            update_data["content_text"] = restored_content_text
+        if expected_enc is not None:
+            # Plain identity again: the object the row points at, its type and
+            # its filename come from the plain version (security review S1).
+            update_data["storage_path"] = share_storage_path
+            update_data["mime_type"] = "text/html"
+            update_data["filename"] = f"{slug}.html"
+
+    # The update is conditional on the state read above; a mismatch means an
+    # owner write raced this restore and must not be clobbered.
+    cond = client.table("shares").update(update_data).eq("slug", slug)
+    if expected_enc is None:
+        cond = cond.is_("enc_version", "null")
+    else:
+        cond = cond.eq("enc_version", expected_enc)
+    if expected_path is None:
+        cond = cond.is_("storage_path", "null")
+    else:
+        cond = cond.eq("storage_path", expected_path)
+    try:
+        updated = await asyncio.to_thread(cond.execute)
     except Exception as exc:
         logger.error("DB update failed during restore: %s", exc)
         raise HTTPException(status_code=500, detail="Failed to update share") from exc
+
+    if not (updated.data or []):
+        # Lost the race: the share changed while this request was saving. Take
+        # this request's snapshot and its uploaded object back down, then ask
+        # the client to reload.
+        await _discard_saved_version(client, saved_version_row)
+        await _remove_upload_if_unreferenced(client, slug, share_storage_path)
+        raise _share_state_conflict()
+
+    # The restore won: drop the superseded live object. In both directions the
+    # key the row pointed at differs from the target now (a container restored
+    # onto a turned-off row leaves the plain .html behind; a plain version
+    # restored onto an encrypted row leaves the container behind). The state
+    # was saved as a version snapshot above, so nothing is lost.
+    if expected_path and expected_path != share_storage_path:
+        from app.v1.document_helpers import bucket_for
+        sup_buckets = list(dict.fromkeys([bucket_for(share_row), _BUCKET]))
+        try:
+            for bucket in sup_buckets:
+                await asyncio.to_thread(
+                    lambda b=bucket: client.storage.from_(b).remove([expected_path])
+                )
+        except Exception:
+            logger.warning(
+                "Failed to remove the superseded object %s of slug=%s",
+                expected_path, slug, exc_info=True,
+            )
 
     return RestoreResponse(
         id=share_row["id"],
@@ -266,13 +418,28 @@ async def restore_version(
     )
 
 
-async def save_version(slug: str, content_text: str | None, storage_path: str | None) -> None:
+async def save_version(
+    slug: str,
+    content_text: str | None,
+    storage_path: str | None,
+    *,
+    enc_version: int | None = None,
+    dek_wrapped_owner: str | None = None,
+    file_size: int | None = None,
+) -> dict | None:
     """Save a version snapshot for a share (called on publish/update). A8.
 
     The live object at ``storage_path`` is copied to the version's own key, because
-    the live object is overwritten by the update that follows.
+    the live object is overwritten by the update that follows. An encrypted state
+    (``enc_version`` set) is snapshotted as its own DXE1 container with its own
+    wrapped data key — never any extracted text.
+
+    Returns the row the database gave back for its insert, or None when nothing
+    was saved, so a caller that loses a race can delete exactly this snapshot.
+    Callers that do not race ignore the return value.
     """
     client = get_admin_client()
+    is_encrypted = enc_version is not None
 
     # Get current max version_num
     try:
@@ -292,7 +459,7 @@ async def save_version(slug: str, content_text: str | None, storage_path: str | 
 
     snapshot_path = None
     if storage_path:
-        candidate = _version_storage_path(slug, next_version)
+        candidate = _version_storage_path(slug, next_version, encrypted=is_encrypted)
         try:
             content_bytes = await asyncio.to_thread(
                 lambda: client.storage.from_(_BUCKET).download(storage_path)
@@ -301,7 +468,12 @@ async def save_version(slug: str, content_text: str | None, storage_path: str | 
                 lambda: client.storage.from_(_BUCKET).upload(
                     candidate,
                     content_bytes,
-                    file_options={"content-type": "text/html; charset=utf-8"},
+                    file_options={
+                        "content-type": (
+                            "application/octet-stream" if is_encrypted
+                            else "text/html; charset=utf-8"
+                        )
+                    },
                 ),
             )
             snapshot_path = candidate
@@ -310,16 +482,100 @@ async def save_version(slug: str, content_text: str | None, storage_path: str | 
                            storage_path, next_version, slug, exc_info=True)
 
     # Insert version record
+    record: dict = {
+        "share_slug": slug,
+        "content_text": None if is_encrypted else content_text,
+        "storage_path": snapshot_path,
+        "version_num": next_version,
+    }
+    if is_encrypted:
+        record["enc_version"] = enc_version
+        record["dek_wrapped_owner"] = dek_wrapped_owner
+        record["file_size"] = file_size
     try:
-        await asyncio.to_thread(
-            lambda: client.table("share_versions").insert(
-                {
-                    "share_slug": slug,
-                    "content_text": content_text,
-                    "storage_path": snapshot_path,
-                    "version_num": next_version,
-                }
-            ).execute()
+        resp = await asyncio.to_thread(
+            lambda: client.table("share_versions").insert(record).execute()
         )
+        return (resp.data or [None])[0]
     except Exception:
         logger.warning("Failed to save version for slug=%s", slug, exc_info=True)
+        return None
+
+
+# ---------------------------------------------------------------------------
+# GET /shares/{slug}/versions/{version_num}/content — the container of an
+# encrypted version (owner only). Plain versions have no content endpoint:
+# their text lives in the version row itself.
+# ---------------------------------------------------------------------------
+
+class VersionContentResponse(BaseModel):
+    slug: str
+    version_num: int
+    content: str
+    encoding: str = "base64"
+    encrypted: bool = False
+    enc_version: int | None = None
+    dek_wrapped_owner: str | None = None
+
+
+@router.get(
+    "/shares/{slug}/versions/{version_num}/content",
+    response_model=VersionContentResponse,
+    tags=["Shares"],
+)
+async def get_version_content(
+    slug: str,
+    version_num: int,
+    user: User = Depends(get_current_user),
+):
+    """Read an encrypted version's DXE1 container (base64) and its wrapped DEK."""
+    client = get_admin_client()
+
+    share_resp = await asyncio.to_thread(
+        lambda: client.table("shares").select("user_id").eq("slug", slug).execute()
+    )
+    if not share_resp.data:
+        raise HTTPException(status_code=404, detail="Share not found")
+    if share_resp.data[0].get("user_id") != user.id:
+        raise HTTPException(status_code=403, detail="Not authorized")
+
+    resp = await asyncio.to_thread(
+        lambda: client.table("share_versions")
+        .select("*")
+        .eq("share_slug", slug)
+        .eq("version_num", version_num)
+        .execute()
+    )
+    rows = resp.data or []
+    if not rows:
+        raise HTTPException(status_code=404, detail="Version not found")
+
+    version = rows[0]
+    if version.get("enc_version") is None:
+        raise HTTPException(
+            status_code=409,
+            detail="Version content reads are only available for encrypted versions",
+        )
+
+    storage_path = version.get("storage_path")
+    if not storage_path:
+        raise HTTPException(status_code=404, detail="Version has no stored container")
+
+    try:
+        raw = await asyncio.to_thread(
+            lambda: client.storage.from_(_BUCKET).download(storage_path)
+        )
+    except Exception as exc:
+        logger.error("Version content download failed for %s v%d: %s", slug, version_num, exc)
+        raise HTTPException(status_code=500, detail="Failed to fetch version content") from exc
+
+    content = base64.b64encode(raw if isinstance(raw, bytes) else str(raw).encode()).decode("ascii")
+    return VersionContentResponse(
+        slug=slug,
+        version_num=version_num,
+        content=content,
+        encoding="base64",
+        encrypted=True,
+        enc_version=version.get("enc_version"),
+        dek_wrapped_owner=version.get("dek_wrapped_owner"),
+    )

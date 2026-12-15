@@ -1,0 +1,809 @@
+"""E2EE Stage 1 (DXE1): account keys and ciphertext-only encrypted items.
+
+The server never decrypts. An account key is stored as two wrapped copies of
+the master key plus public KDF parameters; an encrypted item is stored as an
+opaque DXE1 container object with the data key wrapped for the owner. Every
+content-bearing column of an encrypted row stays NULL — the schema's CHECK
+constraints (infra/init/08_e2ee.sql) enforce that at the database.
+
+Log rule (design §12): no handler here logs a body, a header value, a query
+string or any request field other than slug, sizes, ids and status.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import logging
+import re
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+from fastapi import APIRouter, Body, Depends, File, Form, Request, UploadFile
+from fastapi.exceptions import HTTPException
+from fastapi.responses import JSONResponse
+
+from app.dependencies import (
+    ApiKeyAuth,
+    User,
+    ensure_scope,
+    get_api_key,
+    get_client_ip,
+    get_optional_user,
+)
+from core.nanoid import generate_delete_token, generate_slug
+from core.rate_limit import check_upload_rate_limit, rate_limit_exceeded
+from core.security import hash_password
+from core.share_urls import share_page_url
+from core.supabase import get_admin_client
+
+logger = logging.getLogger(__name__)
+
+account_router = APIRouter()
+
+KDF_ID = "PBKDF2-SHA256"
+MIN_ITERATIONS = 600_000
+MAX_ITERATIONS = 10_000_000
+SALT_LEN = 16  # bytes
+WRAP_LEN = 60  # bytes: 12-byte IV + 32-byte key + 16-byte GCM tag
+
+_B64URL_ALPHABET = frozenset(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+)
+
+
+# ---------------------------------------------------------------------------
+# Identity: a Firebase session or an API key
+# ---------------------------------------------------------------------------
+
+class AccountIdentity:
+    """Who is calling an account-key or encrypted-item endpoint."""
+
+    def __init__(self, user_id: str, key: ApiKeyAuth | None):
+        self.user_id = user_id
+        self.key = key
+
+
+def _identity_dependency(scope: str):
+    """JWT session first; a personal API key with `scope` otherwise; 401 with
+    neither. A team key is refused: its `user_id` is the key creator's, so a
+    holder could otherwise read the creator's salt and wraps, replace the
+    creator's account key, or encrypt (and so wipe the history of) the
+    creator's shares."""
+
+    async def dependency(
+        request: Request,
+        user: User | None = Depends(get_optional_user),
+    ) -> AccountIdentity:
+        if user is not None:
+            return AccountIdentity(user.id, None)
+        auth = await get_api_key(request)
+        if auth.team_id is not None:
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "code": "team_key_not_allowed",
+                    "message": "Team keys cannot use the account-key or encrypted-item endpoints; use a personal key or a session",
+                },
+            )
+        ensure_scope(auth, scope)
+        return AccountIdentity(auth.user_id, auth)
+
+    return dependency
+
+
+identity_reader = _identity_dependency("read")
+identity_writer = _identity_dependency("write")
+
+
+# ---------------------------------------------------------------------------
+# Canonical base64url (DXE1 spec §3): no padding, fixed alphabet, no redundant
+# trailing bits — re-encoding the decoded bytes must reproduce the input.
+# ---------------------------------------------------------------------------
+
+def _bad(code: str, message: str) -> HTTPException:
+    return HTTPException(status_code=400, detail={"code": code, "message": message})
+
+
+def decode_b64url(value: Any, *, expected_len: int, field: str) -> bytes:
+    if not isinstance(value, str) or not value:
+        raise _bad("invalid_base64url", f"{field} must be a base64url string")
+    if "=" in value or any(ch not in _B64URL_ALPHABET for ch in value):
+        raise _bad("invalid_base64url", f"{field} is not canonical base64url")
+    try:
+        raw = base64.b64decode(
+            value.translate(str.maketrans("-_", "+/")) + "=" * (-len(value) % 4),
+            validate=True,
+        )
+    except Exception:
+        raise _bad("invalid_base64url", f"{field} is not valid base64url") from None
+    if base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii") != value:
+        raise _bad("non_canonical_base64url", f"{field} has non-canonical trailing bits")
+    if len(raw) != expected_len:
+        raise _bad("invalid_length", f"{field} must decode to exactly {expected_len} bytes")
+    return raw
+
+
+# ---------------------------------------------------------------------------
+# Account key (design §4, S5). GET: 404 or the stored record. PUT: strict
+# validation; create 201; replace only as a compare-and-swap on updated_at
+# (200) — without prev_updated_at, or with any other value, 409.
+# ---------------------------------------------------------------------------
+
+async def _fetch_account_key(client, user_id: str) -> dict | None:
+    resp = await asyncio.to_thread(
+        lambda: client.table("account_keys").select("*").eq("user_id", user_id).execute()
+    )
+    rows = resp.data or []
+    return rows[0] if rows else None
+
+
+def _account_key_payload(row: dict) -> dict:
+    updated_at = row.get("updated_at")
+    if isinstance(updated_at, datetime):
+        updated_at = updated_at.isoformat()
+    return {
+        "v": 1,
+        "kdf": {"id": row["kdf_id"], "iterations": row["kdf_iterations"]},
+        "salt": row["salt"],
+        "mk_wrapped_pass": row["mk_wrapped_pass"],
+        "mk_wrapped_recovery": row["mk_wrapped_recovery"],
+        "updated_at": updated_at,
+    }
+
+
+def _validate_account_key_body(body: Any) -> dict:
+    """Every violation is a 400 with a stable code — never a 422 coercion."""
+    if not isinstance(body, dict):
+        raise _bad("invalid_body", "the body must be a JSON object")
+
+    v = body.get("v")
+    if isinstance(v, bool) or not isinstance(v, int) or v != 1:
+        raise _bad("invalid_version", "v must be 1")
+
+    kdf = body.get("kdf")
+    if not isinstance(kdf, dict) or kdf.get("id") != KDF_ID:
+        raise _bad("invalid_kdf", f"kdf.id must be exactly {KDF_ID}")
+    iterations = kdf.get("iterations")
+    if (
+        isinstance(iterations, bool)
+        or not isinstance(iterations, int)
+        or not MIN_ITERATIONS <= iterations <= MAX_ITERATIONS
+    ):
+        raise _bad(
+            "invalid_iterations",
+            f"kdf.iterations must be an integer from {MIN_ITERATIONS} to {MAX_ITERATIONS}",
+        )
+
+    # Every value below is validated before it is stored; the decoded sizes are
+    # checked, the canonical strings themselves go into the row.
+    decode_b64url(body.get("salt"), expected_len=SALT_LEN, field="salt")
+    decode_b64url(body.get("mk_wrapped_pass"), expected_len=WRAP_LEN, field="mk_wrapped_pass")
+    decode_b64url(body.get("mk_wrapped_recovery"), expected_len=WRAP_LEN, field="mk_wrapped_recovery")
+
+    return {
+        "kdf_iterations": iterations,
+        "salt": body.get("salt"),
+        "mk_wrapped_pass": body.get("mk_wrapped_pass"),
+        "mk_wrapped_recovery": body.get("mk_wrapped_recovery"),
+    }
+
+
+def _same_timestamp(value: Any, current: Any) -> bool:
+    """prev_updated_at names the row's current updated_at (ISO strings compare
+    as instants; anything unparseable can never match)."""
+    if not isinstance(value, str) or not value:
+        return False
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if isinstance(current, str):
+        try:
+            current = datetime.fromisoformat(current.replace("Z", "+00:00"))
+        except ValueError:
+            return False
+    return parsed == current
+
+
+_NO_STORE_HEADERS = {"Cache-Control": "no-store"}
+
+
+@account_router.get("/account/key", tags=["Account key"])
+async def get_account_key(
+    identity: AccountIdentity = Depends(identity_reader),
+):
+    row = await _fetch_account_key(get_admin_client(), identity.user_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail={"code": "account_key_missing"})
+    # The payload is the account's key material: no cache may ever hold it.
+    return JSONResponse(content=_account_key_payload(row), headers=_NO_STORE_HEADERS)
+
+
+@account_router.put("/account/key", tags=["Account key"])
+async def put_account_key(
+    request: Request,
+    body: Any = Body(...),
+    identity: AccountIdentity = Depends(identity_writer),
+):
+    ip = get_client_ip(request)
+    rate = await asyncio.to_thread(check_upload_rate_limit, ip)
+    if not rate.success:
+        raise rate_limit_exceeded(rate)
+
+    fields = _validate_account_key_body(body)
+    client = get_admin_client()
+    existing = await _fetch_account_key(client, identity.user_id)
+
+    update_values = {
+        "kdf_id": KDF_ID,
+        "kdf_iterations": fields["kdf_iterations"],
+        "salt": body.get("salt"),
+        "mk_wrapped_pass": fields["mk_wrapped_pass"],
+        "mk_wrapped_recovery": fields["mk_wrapped_recovery"],
+    }
+
+    if existing is None:
+        # Create (S5: setup runs only on a 404). A concurrent create loses the
+        # race and answers 409.
+        insert_row: dict = {"user_id": identity.user_id}
+        insert_row.update(update_values)
+        try:
+            created = await asyncio.to_thread(
+                lambda: client.table("account_keys").insert(insert_row).execute()
+            )
+        except Exception:
+            if await _fetch_account_key(client, identity.user_id) is not None:
+                raise HTTPException(
+                    status_code=409, detail={"code": "account_key_conflict"}
+                ) from None
+            raise
+        logger.info("account key created user_id=%s", identity.user_id)
+        return JSONResponse(
+            status_code=201,
+            content=_account_key_payload(created.data[0]),
+            headers=_NO_STORE_HEADERS,
+        )
+
+    prev = body.get("prev_updated_at")
+    if prev is None or not _same_timestamp(prev, existing.get("updated_at")):
+        raise HTTPException(status_code=409, detail={"code": "account_key_conflict"})
+
+    # Compare-and-swap on updated_at: the guard re-checks the value the caller
+    # saw, so a concurrent replace answers 409 instead of overwriting blindly.
+    swapped = await asyncio.to_thread(
+        lambda: client.table("account_keys")
+        .update(update_values)
+        .eq("user_id", identity.user_id)
+        .eq("updated_at", existing["updated_at"])
+        .execute()
+    )
+    if not swapped.data:
+        raise HTTPException(status_code=409, detail={"code": "account_key_conflict"})
+
+    logger.info("account key replaced user_id=%s", identity.user_id)
+    row = await _fetch_account_key(client, identity.user_id)
+    if row is None:  # unreachable: the swap above just updated this row
+        raise HTTPException(status_code=500, detail="Account key replaced but not found")
+    return JSONResponse(content=_account_key_payload(row), headers=_NO_STORE_HEADERS)
+
+
+# ---------------------------------------------------------------------------
+# Encrypted items (DXE1 containers). The object is the container exactly:
+# shares/<slug>.dxe in the html-files bucket, application/octet-stream. The
+# server checks the DXE1 magic and the size cap and nothing else — it never
+# decrypts, extracts text, detects a language or makes a thumbnail.
+# ---------------------------------------------------------------------------
+
+items_router = APIRouter()
+
+DXE1_MAGIC = b"DXE1"
+# 16-byte header + 52,428,800 plaintext + 32 x 51,200 chunks (1 KiB minimum).
+MAX_CONTAINER_BYTES = 54_067_216
+
+_EXPIRATION_OPTIONS = {"1h": 3600, "6h": 21600, "24h": 86400, "7d": 604800, "30d": 2592000}
+_DEFAULT_EXPIRATION_SECS = 2592000
+
+
+def apply_encrypted_row_fields(
+    row: dict,
+    slug: str,
+    *,
+    dek_wrapped_owner: str,
+    file_size: int,
+) -> dict:
+    """The one row shape of an encrypted share — every writer of an encrypted
+    row goes through here, and the CHECK constraints back it up. The content
+    and identity columns go NULL and the user's `tags` (user text) is emptied:
+    nothing a plain share carried survives encryption except its slug."""
+    row.update({
+        "encrypted": True,
+        "enc_version": 1,
+        "dek_wrapped_owner": dek_wrapped_owner,
+        # Readers and deleters pick the bucket from `source`; the container lives
+        # in html-files, so every encrypted row must resolve there — an api
+        # document's plain object sits in the shares bucket and would otherwise
+        # survive the transition (security review B1).
+        "source": "editor",
+        "title": None,
+        "content": None,
+        "content_html": None,
+        "content_text": None,
+        "language": None,
+        "encryption_iv": None,
+        "encryption_salt": None,
+        "file_name": None,
+        "file_path": None,
+        "file_type": None,
+        "mime_type": "application/octet-stream",
+        "filename": f"{slug}.dxe",
+        "tags": [],
+        "storage_path": _container_storage_path(slug),
+        "file_size": file_size,
+    })
+    return row
+
+
+def _container_storage_path(slug: str) -> str:
+    return f"shares/{slug}.dxe"
+
+
+_CUSTOM_SLUG_RE = re.compile(r"^[a-z0-9-]+$")
+
+
+def _validate_custom_slug(custom_slug: str | None) -> str | None:
+    """A slug is a URL path segment: lowercase letters, digits and hyphens only,
+    with at least one letter or digit (a lone '-' is not a name)."""
+    if custom_slug is None:
+        return None
+    if (
+        not custom_slug
+        or len(custom_slug) > 100
+        or not _CUSTOM_SLUG_RE.fullmatch(custom_slug)
+        or not re.search(r"[a-z0-9]", custom_slug)
+    ):
+        raise _bad(
+            "invalid_slug",
+            "custom_slug must be 1-100 characters of a-z, 0-9 and '-', with at least one letter or digit",
+        )
+    return custom_slug
+
+
+def _validate_password(password: str | None) -> str | None:
+    """bcrypt refuses passwords longer than 72 bytes; refuse here with a stable
+    400, before anything is stored, instead of a 500 after the upload."""
+    if password is None:
+        return None
+    if not password or len(password.encode("utf-8")) > 72:
+        raise _bad("invalid_password", "password must be 1 to 72 UTF-8 bytes")
+    return password
+
+
+async def _read_container(file) -> bytes:
+    # Read at most one byte over the cap: a huge upload is never held in memory
+    # whole just to be told it is too large.
+    container = await file.read(MAX_CONTAINER_BYTES + 1)
+    if len(container) > MAX_CONTAINER_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail={"code": "container_too_large", "max_bytes": MAX_CONTAINER_BYTES},
+        )
+    if len(container) < 4 or container[:4] != DXE1_MAGIC:
+        raise _bad("bad_container", "the file must be a DXE1 container")
+    return container
+
+
+def _validate_dek_wrapped_owner(value: Any) -> str:
+    decode_b64url(value, expected_len=WRAP_LEN, field="dek_wrapped_owner")
+    return value
+
+
+def _resolve_expires_at(expires_in: str | None) -> str:
+    secs = _DEFAULT_EXPIRATION_SECS
+    if expires_in is not None:
+        ei = expires_in.strip()
+        secs = _EXPIRATION_OPTIONS.get(ei)
+        if secs is None:
+            try:
+                secs = int(ei)
+            except ValueError:
+                secs = _DEFAULT_EXPIRATION_SECS
+    return (datetime.now(timezone.utc) + timedelta(seconds=secs)).isoformat()
+
+
+async def _upload_container(slug: str, container: bytes) -> None:
+    await asyncio.to_thread(
+        lambda: get_admin_client().storage.from_("html-files").upload(
+            _container_storage_path(slug),
+            container,
+            file_options={"content-type": "application/octet-stream", "upsert": "true"},
+        ),
+    )
+
+
+async def _fetch_share_row(slug: str) -> dict | None:
+    resp = await asyncio.to_thread(
+        lambda: get_admin_client().table("shares").select("*").eq("slug", slug).execute()
+    )
+    rows = resp.data or []
+    return rows[0] if rows else None
+
+
+async def _resolve_custom_slug(custom_slug: str) -> str:
+    from app.internal.publish import _resolve_custom_slug
+    return await _resolve_custom_slug(custom_slug)
+
+
+@items_router.post("/encrypted", tags=["Encrypted shares"])
+async def create_encrypted_share(
+    request: Request,
+    file: UploadFile = File(...),
+    dek_wrapped_owner: str = Form(...),
+    is_private: bool = Form(False),
+    expires_in: str | None = Form(None),
+    burn_after_reading: bool = Form(False),
+    one_time_download: bool = Form(False),
+    password: str | None = Form(None),
+    max_downloads: int | None = Form(None),
+    custom_slug: str | None = Form(None),
+    identity: AccountIdentity = Depends(identity_writer),
+):
+    """Store a DXE1 container as a new encrypted share (ciphertext only)."""
+    ip = get_client_ip(request)
+    rate = await asyncio.to_thread(check_upload_rate_limit, ip)
+    if not rate.success:
+        raise rate_limit_exceeded(rate)
+
+    # Validate everything before anything is stored.
+    password = _validate_password(password)
+    _validate_custom_slug(custom_slug)
+    container = await _read_container(file)
+    dek = _validate_dek_wrapped_owner(dek_wrapped_owner)
+
+    if custom_slug:
+        slug = await _resolve_custom_slug(custom_slug)
+    else:
+        slug = generate_slug()
+
+    client = get_admin_client()
+
+    row: dict = {
+        "slug": slug,
+        "user_id": identity.user_id,
+        "source": "editor",
+        "is_private": is_private,
+        "delete_token": generate_delete_token(),
+        "burn_after_reading": burn_after_reading,
+        "one_time_download": one_time_download,
+        "expires_at": _resolve_expires_at(expires_in),
+    }
+    apply_encrypted_row_fields(row, slug, dek_wrapped_owner=dek, file_size=len(container))
+    if max_downloads is not None:
+        row["max_downloads"] = max_downloads
+    if password:
+        row["password_hash"] = hash_password(password)
+
+    # The row goes first: its unique slug is the atomic claim on the name, so a
+    # lost race can never overwrite another share's object (the upload would
+    # have — upsert before insert was the review's N5). If the insert fails,
+    # nothing was uploaded and there is nothing to clean up.
+    try:
+        created = await asyncio.to_thread(
+            lambda: client.table("shares").insert(row).execute()
+        )
+    except Exception as exc:
+        logger.error("DB insert failed for slug=%s: %s", slug, exc)
+        raise HTTPException(status_code=500, detail="Failed to save share") from exc
+
+    try:
+        await _upload_container(slug, container)
+    except Exception as exc:
+        logger.error("Storage upload failed for slug=%s: %s", slug, exc)
+        # The claim row exists but has no container: remove the row, never any
+        # object (this slug's object belongs to this row alone).
+        claim_id = (created.data or [{}])[0].get("id")
+        if claim_id:
+            try:
+                await asyncio.to_thread(
+                    lambda: client.table("shares").delete().eq("id", claim_id).execute()
+                )
+            except Exception:
+                logger.warning("Failed to remove the claim row of slug=%s", slug, exc_info=True)
+        raise HTTPException(status_code=500, detail="Failed to upload content") from exc
+
+    logger.info("encrypted share created slug=%s size=%d", slug, len(container))
+    return {
+        "slug": slug,
+        "url": share_page_url(slug),
+        "filename": row["filename"],
+        "title": None,
+        "custom_slug": custom_slug,
+        "encrypted": True,
+        "enc_version": 1,
+        "encryption_iv": None,
+        "encryption_salt": None,
+        "burn_after_reading": burn_after_reading,
+        "one_time_download": one_time_download,
+        "expires_at": row["expires_at"],
+        "password_protected": bool(password),
+        "language": None,
+    }
+
+
+@items_router.put("/encrypted/{slug}", tags=["Encrypted shares"])
+async def update_encrypted_share(
+    slug: str,
+    request: Request,
+    file: UploadFile = File(...),
+    dek_wrapped_owner: str = Form(...),
+    is_private: bool | None = Form(None),
+    expires_in: str | None = Form(None),
+    max_downloads: int | None = Form(None),
+    identity: AccountIdentity = Depends(identity_writer),
+):
+    """Replace a share's container with a new DXE1 one. Owner only.
+
+    Encrypted → encrypted: the previous container becomes a version with its
+    own wrapped data key. Plain → encrypted (S2): the same operation removes
+    the earlier plain objects and history first, in the order and with the
+    failure behaviour `_transition_plain_to_encrypted` documents.
+
+    A share with member files in `share_files` is refused with 409
+    `multipart_share_unsupported` before anything is read, uploaded or
+    removed: Stage 1 encrypts single-container shares only.
+    """
+    ip = get_client_ip(request)
+    rate = await asyncio.to_thread(check_upload_rate_limit, ip)
+    if not rate.success:
+        raise rate_limit_exceeded(rate)
+
+    existing = await _fetch_share_row(slug)
+    if existing is None:
+        raise HTTPException(status_code=404, detail="Share not found")
+    if existing.get("user_id") != identity.user_id:
+        raise HTTPException(status_code=403, detail="Not authorized to update this share")
+
+    member_files = await asyncio.to_thread(
+        lambda: get_admin_client()
+        .table("share_files")
+        .select("id")
+        .eq("share_id", existing["id"])
+        .limit(1)
+        .execute()
+    )
+    if member_files.data:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "multipart_share_unsupported",
+                "message": "A share with multiple files cannot be encrypted in Stage 1",
+            },
+        )
+
+    container = await _read_container(file)
+    dek = _validate_dek_wrapped_owner(dek_wrapped_owner)
+    client = get_admin_client()
+
+    if existing.get("enc_version") is not None:
+        # Encrypted → encrypted: snapshot the previous container as a version.
+        from app.public.versions import save_version
+        await save_version(
+            slug=slug,
+            content_text=None,
+            storage_path=existing.get("storage_path"),
+            enc_version=existing.get("enc_version"),
+            dek_wrapped_owner=existing.get("dek_wrapped_owner"),
+            file_size=existing.get("file_size"),
+        )
+        update: dict = {}
+        apply_encrypted_row_fields(update, slug, dek_wrapped_owner=dek, file_size=len(container))
+        if is_private is not None:
+            update["is_private"] = is_private
+        if max_downloads is not None:
+            update["max_downloads"] = max_downloads
+        if expires_in is not None:
+            update["expires_at"] = _resolve_expires_at(expires_in)
+        await _upload_container(slug, container)
+        await asyncio.to_thread(
+            lambda: client.table("shares").update(update).eq("slug", slug).execute()
+        )
+        logger.info("encrypted share updated slug=%s size=%d", slug, len(container))
+        return _encrypted_update_response(slug, update)
+
+    # Plain → encrypted (S2, design §12): retire every plain copy first.
+    applied = await _transition_plain_to_encrypted(
+        client, existing, container, dek,
+        is_private, max_downloads,
+        _resolve_expires_at(expires_in) if expires_in is not None else None,
+    )
+    logger.info("share encrypted (plain copy retired) slug=%s size=%d", slug, len(container))
+    return _encrypted_update_response(slug, applied)
+
+
+def _encrypted_update_response(slug: str, update: dict) -> dict:
+    return {
+        "slug": slug,
+        "url": share_page_url(slug),
+        "filename": update["filename"],
+        "title": None,
+        "custom_slug": None,
+        "encrypted": True,
+        "enc_version": 1,
+        "encryption_iv": None,
+        "encryption_salt": None,
+        "burn_after_reading": None,
+        "one_time_download": None,
+        "expires_at": update.get("expires_at"),
+        "password_protected": None,
+        "language": None,
+    }
+
+
+async def _transition_plain_to_encrypted(
+    client,
+    existing: dict,
+    container: bytes,
+    dek_wrapped_owner: str,
+    is_private: bool | None,
+    max_downloads: int | None,
+    expires_at: str | None,
+) -> dict:
+    """S2: encrypting a plain share removes its plain past in a fixed order.
+
+    The data layer has no multi-statement transaction, so the steps are
+    ordered so that every partial state is still a plain share and a retry
+    completes the work:
+
+    1. the new container lands in the bucket (its own key);
+    2. every plain object is removed strictly — from the bucket the plain row's
+       readers used (`bucket_for(existing)`: html-files for upload/editor, the
+       shares bucket for api documents) and, because version snapshots always
+       land in html-files, from that bucket too; a missing key is a no-op. A
+       failure here answers 500 with the share row untouched and the
+       just-uploaded container dropped, so the share is exactly as it was;
+    3. the version rows go, then the revision rows, and only then the share
+       row: the last write is what turns the share encrypted (and points its
+       readers at html-files via `source`);
+    4. the plain keys are swept a second time: a plain publish racing the
+       transition can have re-created the object between steps 2 and 3. Best
+       effort — the row never points at those keys again.
+    5. the racing-writer sweep: an owner write can also race inside step 3,
+       after the sweeps — it leaves a plain version row with its snapshot
+       object, an orphan snapshot object (the sweep list was read before the
+       object existed) and a v1 revision row, none of which is legitimate on
+       an encrypted share. This step removes them, best effort like step 4.
+
+    Between 2 and 3 the row still says plain (with its objects already gone) —
+    a state only an interrupted run leaves behind, and a retry re-runs the
+    whole sequence and completes it. A failed sweep leaves the row exactly as
+    it was too, but when the sweep removed a share's plain keys from one
+    bucket and failed on the other, that first bucket's copies are already
+    gone until the retry's sweep runs there as well.
+    """
+    slug = existing["slug"]
+    update: dict = {}
+    apply_encrypted_row_fields(update, slug, dek_wrapped_owner=dek_wrapped_owner,
+                               file_size=len(container))
+    if is_private is not None:
+        update["is_private"] = is_private
+    if max_downloads is not None:
+        update["max_downloads"] = max_downloads
+    if expires_at is not None:
+        update["expires_at"] = expires_at
+
+    await _upload_container(slug, container)
+    plain_paths: list[str] = []
+    if existing.get("storage_path"):
+        plain_paths.append(existing["storage_path"])
+    versions = await asyncio.to_thread(
+        lambda: client.table("share_versions")
+        .select("storage_path")
+        .eq("share_slug", slug)
+        .execute()
+    )
+    for v in versions.data or []:
+        if v.get("storage_path"):
+            plain_paths.append(v["storage_path"])
+    from core.thumbnail import thumbnail_key
+    removal = list(dict.fromkeys(plain_paths + [thumbnail_key(p) for p in plain_paths]))
+
+    from app.v1.document_helpers import bucket_for
+    plain_bucket = bucket_for(existing)
+    sweep_buckets = list(dict.fromkeys([plain_bucket, "html-files"]))
+
+    try:
+        if removal:
+            for bucket in sweep_buckets:
+                await asyncio.to_thread(
+                    lambda b=bucket: client.storage.from_(b).remove(removal)
+                )
+    except Exception as exc:
+        logger.error("Failed to retire plain objects of slug=%s: %s", slug, exc)
+        # Leave the share exactly as it was: drop the container we just uploaded.
+        try:
+            await asyncio.to_thread(
+                lambda: client.storage.from_("html-files").remove(
+                    [_container_storage_path(slug)]
+                )
+            )
+        except Exception:
+            logger.warning("Failed to cleanup new container of slug=%s", slug, exc_info=True)
+        raise HTTPException(status_code=500, detail="Failed to retire plain content") from exc
+
+    share_id = existing["id"]
+    try:
+        await asyncio.to_thread(
+            lambda: client.table("share_versions").delete().eq("share_slug", slug).execute()
+        )
+        await asyncio.to_thread(
+            lambda: client.table("share_revisions").delete().eq("share_id", share_id).execute()
+        )
+        await asyncio.to_thread(
+            lambda: client.table("shares").update(update).eq("id", share_id).execute()
+        )
+    except Exception as exc:
+        logger.error("Failed to switch share slug=%s to encrypted: %s", slug, exc)
+        # The row stays plain; a retry re-runs the whole sequence and completes it.
+        raise HTTPException(
+            status_code=500,
+            detail="Failed to switch the share to encrypted; retry the request",
+        ) from exc
+
+    # Step 4: sweep again now that the row is encrypted — a plain publish that
+    # raced the transition may have re-created the object after step 2.
+    if plain_paths:
+        try:
+            for bucket in sweep_buckets:
+                await asyncio.to_thread(
+                    lambda b=bucket: client.storage.from_(b).remove(plain_paths)
+                )
+        except Exception:
+            logger.warning(
+                "Post-transition sweep of plain keys failed slug=%s", slug, exc_info=True
+            )
+
+    # Step 5: a plain writer can race the transition inside step 3, after both
+    # sweeps — it leaves a plain version row with its snapshot object, an
+    # orphan snapshot object (the sweep list was read before the object
+    # existed) and a v1 revision row. On an encrypted share none of those is
+    # legitimate; best effort like step 4 — a failure here logs a warning and
+    # never fails the request.
+    try:
+        plain_versions = await asyncio.to_thread(
+            lambda: client.table("share_versions")
+            .select("id, storage_path")
+            .eq("share_slug", slug)
+            .is_("enc_version", "null")
+            .execute()
+        )
+        for raced in plain_versions.data or []:
+            raced_path = raced.get("storage_path")
+            if raced_path:
+                await asyncio.to_thread(
+                    lambda p=raced_path: client.storage.from_("html-files").remove([p])
+                )
+            await asyncio.to_thread(
+                lambda rid=raced["id"]: client.table("share_versions")
+                .delete()
+                .eq("id", rid)
+                .execute()
+            )
+        snapshot_keys = await asyncio.to_thread(
+            lambda: client.storage.from_("html-files").list(prefix=f"versions/{slug}/")
+        )
+        plain_snapshots = [k for k in snapshot_keys if not k.endswith(".dxe")]
+        if plain_snapshots:
+            await asyncio.to_thread(
+                lambda: client.storage.from_("html-files").remove(plain_snapshots)
+            )
+        await asyncio.to_thread(
+            lambda: client.table("share_revisions")
+            .delete()
+            .eq("share_id", share_id)
+            .execute()
+        )
+    except Exception:
+        logger.warning(
+            "Post-transition racing-writer sweep failed slug=%s", slug, exc_info=True
+        )
+    return update

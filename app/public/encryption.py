@@ -100,6 +100,16 @@ async def _fetch_share_for_encrypt(slug: str) -> dict:
     rows = resp.data or []
     if not rows:
         raise HTTPException(status_code=404, detail="Share not found")
+    # Legacy server-side password encryption never touches a DXE1 row (design §4):
+    # the two schemes must not be mixed on one share.
+    if rows[0].get("enc_version") is not None:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "encrypted_share_conflict",
+                "message": "Encrypted (DXE1) shares do not support the legacy server-side password endpoints",
+            },
+        )
     return rows[0]
 
 

@@ -11,7 +11,7 @@ import logging
 import mimetypes
 from typing import Literal
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel
 
 from app.public.shares import _check_download_limit, _fetch_share
@@ -291,6 +291,11 @@ async def get_share_preview(
         raise rate_limit_exceeded(rate)
 
     row = await _fetch_share(slug, viewer=user, enforce_private=True)
+
+    # Encrypted rows are left out of preview entirely: the container holds no
+    # previewable content and the server never decrypts (design §4).
+    if row.get("enc_version") is not None:
+        raise HTTPException(status_code=404, detail="Share not found")
 
     # Check download limit (but don't increment)
     _check_download_limit(row)

@@ -143,7 +143,8 @@ async def fetch_content(client, row: dict, *, binary_as_empty: bool = False) -> 
 
 async def fetch_listing_content(client, row: dict) -> str:
     """Content for one item of a document list: an unreadable document reads as "" so it never fails the list."""
-    if content_is_gone(row):
+    if content_is_gone(row) or row.get("enc_version") is not None:
+        # A ciphertext-only row's bytes are an opaque container, never list content.
         return ""
     try:
         return await fetch_content(client, row, binary_as_empty=True)
@@ -180,6 +181,23 @@ def revision_conflict(current_revision: int | None) -> HTTPException:
     return HTTPException(
         status_code=409,
         detail={"code": "revision_conflict", "current_revision": current_revision},
+    )
+
+
+def encrypted_conflict() -> HTTPException:
+    """409 for a v1 write to a ciphertext-only (DXE1) row, raised before any write.
+
+    The row's CHECK constraints refuse content columns on an encrypted share, so a
+    v1 write would surface as a 500 from the database; the refusal here is the
+    contract instead. The owner works on such a document through the encrypted-item
+    endpoints (app/internal/e2ee.py).
+    """
+    return HTTPException(
+        status_code=409,
+        detail={
+            "code": "encrypted_conflict",
+            "message": "This document is end-to-end encrypted; the v1 content API cannot change it",
+        },
     )
 
 

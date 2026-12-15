@@ -70,6 +70,9 @@ async def oembed(
             lambda: client.table("shares")
             .select("id, slug, filename, title, user_id, mime_type, created_at, is_private")
             .eq("slug", slug)
+            # Encrypted rows are left out of oEmbed (design §4): they are
+            # reported like a missing share.
+            .is_("enc_version", None)
             .execute()
         )
     except Exception as exc:

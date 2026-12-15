@@ -297,6 +297,19 @@ async def _fetchval(conn, sql: str, params: list | tuple = ()):
     return await conn.fetchval(sql, *await _coerce(conn, sql, params))
 
 
+# Tables whose row values are key material: their parameters are never written
+# to the log, at any level (the log rule, security review N1).
+_UNLOGGABLE_TABLES = frozenset({"account_keys"})
+
+
+def _loggable_params(table: str, params: list) -> list:
+    """Parameters safe to log. For an unloggable table the values are replaced
+    with a marker of the same length, so log lines keep their shape."""
+    if table in _UNLOGGABLE_TABLES:
+        return ["[redacted]"] * len(params)
+    return params
+
+
 # ---------------------------------------------------------------------------
 # Query builder
 # ---------------------------------------------------------------------------
@@ -527,7 +540,7 @@ class QueryBuilder:
         if self._offset_val is not None:
             sql += f" OFFSET {self._offset_val}"
 
-        logger.debug("SQL: %s PARAMS: %s", sql, params)
+        logger.debug("SQL: %s PARAMS: %s", sql, _loggable_params(self._table, params))
         rows = await _fetch(conn, sql, params)
 
         # Populate count if requested
@@ -602,7 +615,7 @@ class QueryBuilder:
         where, where_params = self._build_where(param_offset)
         sql = f"UPDATE {self._table} SET {', '.join(set_parts)}{where} RETURNING *"
 
-        logger.debug("SQL: %s PARAMS: %s", sql, set_params + where_params)
+        logger.debug("SQL: %s PARAMS: %s", sql, _loggable_params(self._table, set_params + where_params))
         rows = await _fetch(conn, sql, [*set_params, *where_params])
         return PostgRESTResponse(data=[_serialize_row(r) for r in rows])
 
@@ -717,6 +730,13 @@ class StorageBucket:
     def update(self, path: str, file: bytes, file_options: dict | None = None):
         """Overwrite an existing object (same as upload in S3)."""
         return self.upload(path, file, file_options)
+
+    def list(self, prefix: str = "", limit: int = 1000):
+        """Keys under `prefix` (ListObjectsV2), for tests and tooling."""
+        resp = self._client().list_objects_v2(
+            Bucket=self._bucket, Prefix=prefix, MaxKeys=limit
+        )
+        return [obj["Key"] for obj in resp.get("Contents", [])]
 
 
 class StorageNamespace:

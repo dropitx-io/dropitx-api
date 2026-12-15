@@ -14,6 +14,7 @@ from app.dependencies import ApiKeyAuth, require_scope
 from app.v1.document_helpers import (
     bucket_for,
     current_revision,
+    encrypted_conflict,
     etag_for,
     expected_revision_from,
     fetch_content,
@@ -178,6 +179,9 @@ async def restore_revision(
     """
     client = get_admin_client()
     row = await find_document(client, slug, auth, for_content=True, need="editor")
+    if row.get("enc_version") is not None:
+        # Refused before any write: no snapshot of the ciphertext is taken either.
+        raise encrypted_conflict()
     share_id = row["id"]
     expected = expected_revision_from(body.expected_revision if body else None, if_match)
     if expected is not None and expected != row["revision"]:
