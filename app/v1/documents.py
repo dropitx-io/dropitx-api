@@ -23,6 +23,7 @@ from app.v1.document_helpers import (
     fetch_content,
     fetch_listing_content,
     find_document,
+    encrypted_conflict,
     infer_mime,
     revision_conflict,
     storage_content_type,
@@ -98,6 +99,8 @@ class DocumentResponse(BaseModel):
     encrypted: bool = False
     encryption_iv: str | None = None
     encryption_salt: str | None = None
+    # DXE1 container version: set when the row is ciphertext-only (no content)
+    enc_version: int | None = None
     # Burn after reading
     burn_after_reading: bool = False
     # One-time download
@@ -131,6 +134,7 @@ def _to_response(
         encrypted=row.get("encrypted", False),
         encryption_iv=row.get("encryption_iv"),
         encryption_salt=row.get("encryption_salt"),
+        enc_version=row.get("enc_version"),
         burn_after_reading=row.get("burn_after_reading", False),
         one_time_download=row.get("one_time_download", False),
         expires_at=row.get("expires_at"),
@@ -345,7 +349,12 @@ async def get_document(
     if content_is_gone(row):
         raise HTTPException(status_code=410, detail="Document has been burned")
 
-    content = await fetch_content(client, row, binary_as_empty=True)
+    if row.get("enc_version") is not None:
+        # Ciphertext-only row: the container is opaque and the v1 API never
+        # hands its bytes out — the metadata above is the whole document.
+        content = ""
+    else:
+        content = await fetch_content(client, row, binary_as_empty=True)
     response.headers["ETag"] = etag_for(row)
     return _to_response(row, content, await comment_activity(client, slug))
 
@@ -383,6 +392,8 @@ async def update_document(
     attempts = 1 if expected is not None else 2
     for attempt in range(attempts):
         row = await find_document(client, slug, auth, for_content=True, need="editor")
+        if row.get("enc_version") is not None:
+            raise encrypted_conflict()
         if auth.team_id is not None and body.is_private is not None:
             raise HTTPException(status_code=403, detail="Team keys cannot change a document's privacy")
         if body.is_private is not None and row.get("user_id") != auth.user_id:

@@ -497,3 +497,167 @@ def test_legacy_password_endpoints_refuse_an_encrypted_row(client, seed):
 
     info = client.get(f"/api/shares/{slug}/encryption-info", headers=unique_ip())
     assert info.status_code == 409
+
+
+# ---------------------------------------------------------------------------
+# tags are user text: encryption empties them, and the schema refuses them
+# ---------------------------------------------------------------------------
+
+def test_encrypting_a_plain_share_empties_its_tags(client, seed):
+    act_as(seed.user())
+    published = client.post(
+        "/api/publish",
+        json={"content": f"<p>plain {CANARY}</p>", "title": f"plain title {CANARY}"},
+        headers=unique_ip(),
+    )
+    assert published.status_code == 200, published.text
+    slug = published.json()["slug"]
+    seed.adopt(slug)
+    seed.db.table("shares").update({"tags": ["qa", "leak"]}).eq("slug", slug).execute()
+    assert row_of(seed, slug)["tags"] == ["qa", "leak"]
+
+    container, dek = make_container()
+    resp = client.put(
+        f"/api/encrypted/{slug}",
+        files={"file": ("item.dxe", container, "application/octet-stream")},
+        data={"dek_wrapped_owner": dek},
+        headers=unique_ip(),
+    )
+    assert resp.status_code == 200, resp.text
+
+    row = row_of(seed, slug)
+    assert row["enc_version"] == 1
+    assert row["tags"] == []
+    assert "leak" not in row_json(seed, slug)
+
+
+# ---------------------------------------------------------------------------
+# Multi-file shares: Stage 1 encrypts single-container shares only
+# ---------------------------------------------------------------------------
+
+def test_a_multi_file_share_cannot_be_encrypted_and_nothing_is_touched(client, seed):
+    owner = seed.user()
+    act_as(owner)
+    uploaded = client.post(
+        "/api/upload/multi",
+        files=[
+            ("files", ("one.md", b"# one", "text/markdown")),
+            ("files", ("two.html", f"<p>two {CANARY}</p>".encode(), "text/html")),
+        ],
+        headers=unique_ip(),
+    )
+    assert uploaded.status_code == 200, uploaded.text
+    slug = uploaded.json()["slug"]
+    share = seed.adopt(slug)
+    member_paths = [f["storage_path"] for f in uploaded.json()["files"]]
+    seed.objects.extend(member_paths)
+
+    bucket = seed.db.storage.from_("html-files")
+
+    def share_state():
+        return (
+            json.dumps(row_of(seed, slug), default=str, sort_keys=True),
+            json.dumps(
+                seed.db.table("share_files").select("*").eq("share_id", share["id"]).execute().data,
+                default=str, sort_keys=True,
+            ),
+            {p: object_bytes(bucket, p) for p in member_paths},
+        )
+
+    before = share_state()
+
+    container, dek = make_container()
+    refused = client.put(
+        f"/api/encrypted/{slug}",
+        files={"file": ("item.dxe", container, "application/octet-stream")},
+        data={"dek_wrapped_owner": dek},
+        headers=unique_ip(),
+    )
+    assert refused.status_code == 409
+    assert refused.json()["detail"]["code"] == "multipart_share_unsupported"
+
+    # Nothing moved: the rows and every member object are byte-identical, and
+    # the refused container never landed in the bucket.
+    assert share_state() == before
+    assert row_of(seed, slug)["enc_version"] is None
+    assert object_bytes(bucket, f"shares/{slug}.dxe") is None
+
+
+def test_member_file_listing_of_an_encrypted_share_is_refused(client, seed):
+    act_as(seed.user())
+    slug = post_encrypted(client)["slug"]
+    seed.adopt(slug)
+
+    resp = client.get(f"/api/shares/{slug}/files", headers=unique_ip())
+    assert resp.status_code == 409
+    assert resp.json()["detail"]["code"] == "encrypted_share_conflict"
+
+
+# ---------------------------------------------------------------------------
+# The v1 documents API: an encrypted row is metadata-only, never writable
+# ---------------------------------------------------------------------------
+
+def _v1_personal_key(seed, owner) -> None:
+    from app.dependencies import get_api_key
+    from app.main import app
+    app.dependency_overrides[get_api_key] = lambda key=seed.key_auth(owner): key
+
+
+def test_v1_document_update_of_an_encrypted_share_is_refused_before_any_write(client, seed):
+    owner = seed.user()
+    act_as(owner)
+    slug = post_encrypted(client)["slug"]
+    seed.adopt(slug)
+    _v1_personal_key(seed, owner)
+
+    before = row_of(seed, slug)
+
+    resp = client.patch(
+        f"/api/v1/documents/{slug}",
+        json={"content": f"<p>plain again {CANARY}</p>"},
+    )
+    assert resp.status_code == 409
+    assert resp.json()["detail"]["code"] == "encrypted_conflict"
+
+    # Refused before any write: no snapshot, no revision bump, row identical.
+    assert row_of(seed, slug) == before
+    assert CANARY not in row_json(seed, slug)
+
+
+def test_v1_revision_restore_of_an_encrypted_share_is_refused(client, seed):
+    owner = seed.user()
+    act_as(owner)
+    slug = post_encrypted(client)["slug"]
+    seed.adopt(slug)
+    _v1_personal_key(seed, owner)
+
+    before = row_of(seed, slug)
+
+    resp = client.post(f"/api/v1/documents/{slug}/revisions/1/restore", json={})
+    assert resp.status_code == 409
+    assert resp.json()["detail"]["code"] == "encrypted_conflict"
+    assert row_of(seed, slug) == before
+
+
+def test_v1_document_read_of_an_encrypted_share_reports_encrypted_with_no_content(client, seed):
+    owner = seed.user()
+    act_as(owner)
+    container, dek = make_container()
+    slug = post_encrypted(client, container, dek)["slug"]
+    seed.adopt(slug)
+    _v1_personal_key(seed, owner)
+
+    single = client.get(f"/api/v1/documents/{slug}")
+    assert single.status_code == 200
+    body = single.json()
+    assert body["encrypted"] is True
+    assert body["enc_version"] == 1
+    assert body["content"] == ""
+    assert CANARY not in json.dumps(body)
+
+    listed = client.get("/api/v1/documents")
+    assert listed.status_code == 200
+    by_slug = {d["slug"]: d for d in listed.json()}
+    assert by_slug[slug]["encrypted"] is True
+    assert by_slug[slug]["enc_version"] == 1
+    assert by_slug[slug]["content"] == ""

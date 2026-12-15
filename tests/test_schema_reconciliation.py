@@ -167,8 +167,10 @@ def test_accept_team_invite_adds_the_member_and_names_the_team(db, seed):
 
 
 # ---------------------------------------------------------------------------
-# E2EE (08_e2ee.sql): applied twice it errors nowhere and changes nothing —
-# what the k8s migrate initContainer relies on (it runs every file per rollout).
+# E2EE (08_e2ee.sql): applied twice it errors nowhere and changes nothing.
+# infra/init runs only on an empty data directory; a live database gets the
+# same SQL as migrations/010, applied by hand, until Stage 1 PR 8 adds the
+# migration step.
 # ---------------------------------------------------------------------------
 
 _E2EE_FILE = Path(__file__).resolve().parent.parent / "infra" / "init" / "08_e2ee.sql"
@@ -232,3 +234,49 @@ def test_08_e2ee_sql_applied_twice_changes_nothing():
     for viewdef in second[2]:
         assert "enc_version" in viewdef[1]
     assert "enc_version" in second[3][0][0]
+
+
+# ---------------------------------------------------------------------------
+# migrations/010 — the live-database patch for the schema change above
+# (infra/init only runs on an empty data directory, so a live database gets
+# this file applied by hand until Stage 1 PR 8 adds the migration step).
+# ---------------------------------------------------------------------------
+
+_MIGRATIONS_010 = (
+    Path(__file__).resolve().parent.parent
+    / "migrations" / "010_e2ee_account_keys_encrypted_items.sql"
+)
+
+
+def _executable_sql(path: Path) -> str:
+    """The SQL the database runs from a file: comment-only and blank lines dropped."""
+    lines = [
+        line for line in path.read_text().splitlines()
+        if line.strip() and not line.lstrip().startswith("--")
+    ]
+    return "\n".join(lines)
+
+
+def test_010_is_the_same_sql_as_08_apart_from_its_header():
+    assert _executable_sql(_MIGRATIONS_010) == _executable_sql(_E2EE_FILE)
+
+
+async def _apply_sql_file(path: Path) -> None:
+    conn = await asyncpg.connect(os.environ["DATABASE_URL"])
+    try:
+        await conn.execute(path.read_text())
+    finally:
+        await conn.close()
+
+
+def test_010_and_08_converge_on_a_live_database_in_either_order():
+    """A live database that gets 08 then 010, and one that gets 010 then 08,
+    both end in the schema state that 08 alone produces."""
+    baseline = _e2ee_schema_state()            # 08 alone: infra/init applied it
+    asyncio.run(_apply_sql_file(_MIGRATIONS_010))   # … then 010
+    after_08_then_010 = _e2ee_schema_state()
+    asyncio.run(_apply_sql_file(_E2EE_FILE))        # … then 08 again
+    after_010_then_08 = _e2ee_schema_state()
+
+    assert after_08_then_010 == baseline
+    assert after_010_then_08 == baseline

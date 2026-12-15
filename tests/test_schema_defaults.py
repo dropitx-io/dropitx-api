@@ -78,6 +78,7 @@ def test_encrypted_share_row_with_only_ciphertext_metadata_is_accepted():
     ("filename", "report.pdf"),
     ("mime_type", "text/html"),
     ("dek_wrapped_owner", None),
+    ("tags", ["secret-tag", "leak"]),
 ])
 def test_encrypted_share_row_cannot_carry_plain_metadata(column, value):
     db = get_admin_client()

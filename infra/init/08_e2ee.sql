@@ -4,7 +4,9 @@
 -- database refuses a row that carries text next to a ciphertext.
 --
 -- Idempotent, like 01–06: safe on a fresh database and when applied again by hand
--- to a live one (the k8s migrate initContainer runs every file on every rollout).
+-- to a live one. infra/init/ runs only on an empty data directory; a live
+-- database gets migrations/010_e2ee_account_keys_encrypted_items.sql (the same
+-- SQL) applied by hand, until Stage 1 PR 8 adds the migration step.
 -- Existing plain rows never match the CHECK guards (they only fire when
 -- enc_version IS NOT NULL), so nothing already stored is rejected or rewritten.
 
@@ -48,10 +50,10 @@ ALTER TABLE share_versions ADD COLUMN IF NOT EXISTS file_size BIGINT;
 -- filename carry the generic values only. Columns of shares 01–06 covered here
 -- (everything else stays unconstrained because it may legitimately be set on an
 -- encrypted row — password_hash, delete_token, storage_path, file_size — or is
--- operational, e.g. source, group_id, tags, timestamps, counters):
+-- operational, e.g. source, group_id, timestamps, counters):
 --   encrypted, dek_wrapped_owner, title, content, content_html, content_text,
 --   language, encryption_iv, encryption_salt, file_name, file_path, file_type,
---   mime_type, filename
+--   mime_type, filename, tags
 -- share_versions has no content-bearing column besides content_text; an
 -- encrypted version must point at its own stored container.
 DO $$
@@ -73,6 +75,7 @@ BEGIN
                 AND file_type IS NULL
                 AND mime_type = 'application/octet-stream'
                 AND filename = slug || '.dxe'
+                AND (tags IS NULL OR cardinality(tags) = 0)
             )
         );
     END IF;

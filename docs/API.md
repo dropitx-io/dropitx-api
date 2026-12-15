@@ -97,8 +97,8 @@ Source: `app/v1/documents.py` (router prefix `/documents`, mounted under `/api/v
 |---|---|---|
 | POST | `/api/v1/documents` | Create document owned by the API-key holder. Body `DocumentCreate`. Returns `DocumentResponse` (201). |
 | GET | `/api/v1/documents` | List documents — filtered to the user, or to the team when a `sht_` key is used. Query: `page`, `limit` (≤100). |
-| GET | `/api/v1/documents/{slug}` | Get a single document by slug. |
-| PATCH | `/api/v1/documents/{slug}` | Update document; saves a revision first. Body `DocumentUpdate`. |
+| GET | `/api/v1/documents/{slug}` | Get a single document by slug. A DXE1-encrypted row (`enc_version` set) returns `encrypted: true`, `enc_version` and **no content** (`content: ""`) — the container is opaque and the v1 API never hands its bytes out. |
+| PATCH | `/api/v1/documents/{slug}` | Update document; saves a revision first. Body `DocumentUpdate`. On a DXE1-encrypted row this answers **409 `encrypted_conflict`** before any write (the row's CHECK constraints refuse content columns; use the Encrypted shares endpoints instead). |
 | DELETE | `/api/v1/documents/{slug}` | Delete document and its storage object (204). |
 
 Team keys (`sht_`): a private or password-protected team share gives the same 404 as a missing document on every route that reads or writes its content (GET, PATCH, revisions, restore), and the listing leaves it out. A team key cannot change a share's privacy: a PATCH that sets `is_private` is refused with 403. PATCH never changes a password. Personal keys (`shk_`) are unchanged.
@@ -131,7 +131,7 @@ Source: `app/v1/revisions.py` (router prefix `/documents/{slug}/revisions`, moun
 |---|---|---|
 | GET | `/api/v1/documents/{slug}/revisions` | List revisions newest-first. Query: `page`, `limit`. Returns `RevisionListResponse`. |
 | GET | `/api/v1/documents/{slug}/revisions/{revision}` | Get a specific revision. Returns `ShareRevision`. |
-| POST | `/api/v1/documents/{slug}/revisions/{revision}/restore` | Restore a revision; creates a new revision and overwrites storage. Returns `RestoreResponse`. |
+| POST | `/api/v1/documents/{slug}/revisions/{revision}/restore` | Restore a revision; creates a new revision and overwrites storage. Returns `RestoreResponse`. On a DXE1-encrypted row this answers **409 `encrypted_conflict`** before any write (no snapshot of the ciphertext is taken either). |
 
 ---
 
@@ -328,7 +328,7 @@ Source: `app/internal/e2ee.py` (mounted under `/api`). The server stores ciphert
 | Method | Path | Description |
 |---|---|---|
 | POST | `/api/encrypted` | Multipart: `file` (the DXE1 container), `dek_wrapped_owner`, plus the publish-style options `is_private?`, `expires_in?`, `burn_after_reading?`, `one_time_download?`, `password?`, `max_downloads?`, `custom_slug?` (409 if taken). Returns the publish response shape plus `encrypted: true`, `enc_version: 1`. The row carries no title, no extracted text, no language; `filename` is `<slug>.dxe`. |
-| PUT | `/api/encrypted/{slug}` | Owner only. Multipart: `file`, `dek_wrapped_owner`, optional `is_private?`, `expires_in?`, `max_downloads?`. Encrypted → encrypted: the previous container becomes a version with its own `dek_wrapped_owner`, `enc_version` and `file_size`. Plain → encrypted (S2): the same operation deletes the share's earlier plain `share_versions` rows, `share_revisions` rows and preview/thumbnail objects — bucket objects are removed before the rows change, and if an object cannot be removed the request fails 500 with nothing changed. |
+| PUT | `/api/encrypted/{slug}` | Owner only. Multipart: `file`, `dek_wrapped_owner`, optional `is_private?`, `expires_in?`, `max_downloads?`. A share with member files in `share_files` is refused **409 `multipart_share_unsupported`** before anything is read, uploaded or removed (Stage 1 encrypts single-container shares only). Encrypted → encrypted: the previous container becomes a version with its own `dek_wrapped_owner`, `enc_version` and `file_size`. Plain → encrypted (S2): the earlier plain objects and history are removed in a fixed order — new container first, then the plain objects (a removal failure answers 500 with the share row untouched and the just-uploaded container dropped), then the version rows, the revision rows, and only then the share row; there is no multi-statement transaction, every partial state is still a plain share, and a retry completes the work. |
 
 Log rule: no handler on these paths logs a body, a header value, a query string or any request field other than slug, sizes, ids and status (enforced by `tests/test_e2ee_log_rule.py`).
 
@@ -348,7 +348,7 @@ Source: `app/internal/multi_upload.py` (mounted under `/api`). Model `MultiFileR
 | Method | Path | Auth | Description |
 |---|---|---|---|
 | POST | `/api/upload/multi` | JWT optional | Upload up to 20 files (`_MAX_FILES`) as a single share. Multipart: `files[]`, `title?`, `custom_slug?`, `is_private?`, `password?`. Returns `MultiFileResponse(slug, url, delete_token, files[], file_count)`. |
-| GET | `/api/shares/{slug}/files` | Public | List files attached to a multi-file share. |
+| GET | `/api/shares/{slug}/files` | Public | List files attached to a multi-file share. A share with `enc_version` has no member-file list and answers **409 `encrypted_share_conflict`**. |
 
 ## Internal — Images (JWT)
 

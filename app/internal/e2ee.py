@@ -292,7 +292,9 @@ def apply_encrypted_row_fields(
     file_size: int,
 ) -> dict:
     """The one row shape of an encrypted share — every writer of an encrypted
-    row goes through here, and the CHECK constraints back it up."""
+    row goes through here, and the CHECK constraints back it up. The content
+    and identity columns go NULL and the user's `tags` (user text) is emptied:
+    nothing a plain share carried survives encryption except its slug."""
     row.update({
         "encrypted": True,
         "enc_version": 1,
@@ -309,6 +311,7 @@ def apply_encrypted_row_fields(
         "file_type": None,
         "mime_type": "application/octet-stream",
         "filename": f"{slug}.dxe",
+        "tags": [],
         "storage_path": _container_storage_path(slug),
         "file_size": file_size,
     })
@@ -320,7 +323,9 @@ def _container_storage_path(slug: str) -> str:
 
 
 async def _read_container(file) -> bytes:
-    container = await file.read()
+    # Read at most one byte over the cap: a huge upload is never held in memory
+    # whole just to be told it is too large.
+    container = await file.read(MAX_CONTAINER_BYTES + 1)
     if len(container) > MAX_CONTAINER_BYTES:
         raise HTTPException(
             status_code=413,
@@ -474,10 +479,13 @@ async def update_encrypted_share(
     """Replace a share's container with a new DXE1 one. Owner only.
 
     Encrypted → encrypted: the previous container becomes a version with its
-    own wrapped data key. Plain → encrypted (S2): the same operation deletes
-    the earlier plain versions, revisions and preview/thumbnail objects —
-    bucket objects are removed before the row changes, and a failure there
-    answers 500 with nothing changed.
+    own wrapped data key. Plain → encrypted (S2): the same operation removes
+    the earlier plain objects and history first, in the order and with the
+    failure behaviour `_transition_plain_to_encrypted` documents.
+
+    A share with member files in `share_files` is refused with 409
+    `multipart_share_unsupported` before anything is read, uploaded or
+    removed: Stage 1 encrypts single-container shares only.
     """
     ip = get_client_ip(request)
     rate = await asyncio.to_thread(check_upload_rate_limit, ip)
@@ -489,6 +497,23 @@ async def update_encrypted_share(
         raise HTTPException(status_code=404, detail="Share not found")
     if existing.get("user_id") != identity.user_id:
         raise HTTPException(status_code=403, detail="Not authorized to update this share")
+
+    member_files = await asyncio.to_thread(
+        lambda: get_admin_client()
+        .table("share_files")
+        .select("id")
+        .eq("share_id", existing["id"])
+        .limit(1)
+        .execute()
+    )
+    if member_files.data:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "multipart_share_unsupported",
+                "message": "A share with multiple files cannot be encrypted in Stage 1",
+            },
+        )
 
     container = await _read_container(file)
     dek = _validate_dek_wrapped_owner(dek_wrapped_owner)
@@ -558,11 +583,22 @@ async def _transition_plain_to_encrypted(
     max_downloads: int | None,
     expires_at: str | None,
 ) -> dict:
-    """S2: encrypting a plain share removes its plain past in the same operation.
+    """S2: encrypting a plain share removes its plain past in a fixed order.
 
-    Order: the new container lands first (its own key), then every plain object
-    is removed strictly — any failure answers 500 with nothing changed — and
-    only then do the rows go.
+    The data layer has no multi-statement transaction, so the steps are
+    ordered so that every partial state is still a plain share and a retry
+    completes the work:
+
+    1. the new container lands in the bucket (its own key);
+    2. every plain object is removed strictly — a failure here answers 500
+       with the share row untouched and the just-uploaded container dropped,
+       so the share is exactly as it was;
+    3. the version rows go, then the revision rows, and only then the share
+       row: the last write is what turns the share encrypted.
+
+    Between 2 and 3 the row still says plain (with its objects already gone) —
+    a state only an interrupted run leaves behind, and a retry re-runs the
+    whole sequence and completes it.
     """
     slug = existing["slug"]
     update: dict = {}
