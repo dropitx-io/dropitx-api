@@ -371,10 +371,11 @@ async def upload_batch(
     client = get_admin_client()
     group_slug = generate_slug()
 
-    # Read and validate every file first (PR 3): the group's total size is
-    # checked once, before the first upload, so an over-limit group stores
-    # nothing at all. Validation errors fire before any row or object exists.
-    prepared: list[tuple[UploadFile, str, bytes]] = []
+    # Pass 1 (PR 3, review round): validate every file and total its size,
+    # holding one file's bytes at a time — never the whole request. The
+    # capacity check runs once, before the first upload; pass 2 then re-reads
+    # and uploads one file before reading the next.
+    prepared: list[tuple[UploadFile, str]] = []
     total_bytes = 0
     for file in files:
         content_type = _resolve_content_type(file)
@@ -395,8 +396,9 @@ async def upload_batch(
         if len(content_bytes) == 0:
             raise HTTPException(status_code=400, detail=f"File {file.filename} is empty.")
 
-        prepared.append((file, content_type, content_bytes))
+        prepared.append((file, content_type))
         total_bytes += len(content_bytes)
+        await file.seek(0)  # the bytes are dropped here; pass 2 re-reads
 
     # Storage capacity (PR 3) for the whole group. Anonymous uploads have no
     # account to charge and are not checked.
@@ -425,7 +427,9 @@ async def upload_batch(
     uploaded_files: list[dict] = []
     uploaded_paths: list[str] = []
 
-    for file, content_type, content_bytes in prepared:
+    # Pass 2: read and upload one file at a time.
+    for file, content_type in prepared:
+        content_bytes = await file.read()
         slug = generate_slug()
         ext = _ALLOWED_TYPES[content_type]
         storage_path = f"shares/{slug}.{ext}"

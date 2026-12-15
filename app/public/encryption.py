@@ -255,6 +255,7 @@ async def encrypt_share(
         "encryption_salt": result.salt,
         "password_hash": hash_password(body.password),
         "content_text": None,  # Clear searchable plaintext
+        "file_size": len(result.ciphertext),  # the row matches its object (PR 3)
     }
     await asyncio.to_thread(
         lambda: client.table("shares")
@@ -375,6 +376,7 @@ async def reencrypt_share(
         "encryption_iv": result.iv,
         "encryption_salt": result.salt,
         "password_hash": hash_password(body.new_password),
+        "file_size": len(result.ciphertext),  # the row matches its object (PR 3)
     }
     await asyncio.to_thread(
         lambda: client.table("shares")

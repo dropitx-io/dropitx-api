@@ -445,15 +445,13 @@ async def update_document(
         if body.content:
             from app.v1.revisions import save_revision
             current_content = await fetch_content(client, row)
-            # Storage capacity (PR 3), before anything is stored: the revision
-            # snapshot keeps the old content, so it stays counted — the request
-            # adds the new content's length on top of the current one.
-            current_len = row.get("file_size")
-            if current_len is None:
-                current_len = len(current_content.encode("utf-8"))
+            # Storage capacity (PR 3, review round): the row's file_size moves
+            # from the old content to the new one — the old content stays
+            # counted, as the revision snapshot saved below — so the net
+            # addition is only the new content's length.
             await ensure_storage_capacity(
                 get_admin_client(), auth.user_id,
-                len(body.content.encode("utf-8")) + current_len,
+                len(body.content.encode("utf-8")),
             )
             await save_revision(
                 row["id"],

@@ -218,16 +218,14 @@ async def restore_revision(
 
     # Snapshot the content being replaced under its own revision number
     current_content = await fetch_content(client, row)
-    # Storage capacity (PR 3), before anything is stored: the snapshot keeps
-    # the current content counted, so the restore adds the restored content's
-    # length on top of it.
+    # Storage capacity (PR 3, review round): the row's file_size moves from
+    # the current content to the restored one — the current content stays
+    # counted, as the revision snapshot saved below — so the net addition is
+    # only the restored content's length.
     from app.internal.storage import ensure_storage_capacity
-    current_len = row.get("file_size")
-    if current_len is None:
-        current_len = len(current_content.encode("utf-8"))
     await ensure_storage_capacity(
         get_admin_client(), auth.user_id,
-        len(restored_content.encode("utf-8")) + current_len,
+        len(restored_content.encode("utf-8")),
     )
     await save_revision(
         share_id,

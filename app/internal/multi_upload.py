@@ -83,10 +83,11 @@ async def multi_upload(
     slug = generate_slug()
     delete_token = generate_delete_token()
 
-    # Read and validate every file first (PR 3): the members' total size is
-    # checked once, before the first upload, so an over-limit share stores
-    # nothing at all.
-    prepared: list[tuple[int, UploadFile, str, bytes]] = []
+    # Pass 1 (PR 3, review round): validate every file and total its size,
+    # holding one file's bytes at a time — never the whole request. The
+    # capacity check runs once, before the first upload; pass 2 then re-reads
+    # and uploads one file before reading the next.
+    prepared: list[tuple[int, UploadFile, str]] = []
     total_bytes = 0
     for idx, file in enumerate(files):
         content_type = _resolve_content_type(file)
@@ -105,8 +106,9 @@ async def multi_upload(
         if len(content_bytes) == 0:
             raise HTTPException(status_code=400, detail=f"File '{file.filename}' is empty.")
 
-        prepared.append((idx, file, content_type, content_bytes))
+        prepared.append((idx, file, content_type))
         total_bytes += len(content_bytes)
+        await file.seek(0)  # the bytes are dropped here; pass 2 re-reads
 
     # Storage capacity (PR 3) for all members at once. Anonymous uploads have
     # no account to charge and are not checked.
@@ -119,7 +121,9 @@ async def multi_upload(
     combined_text = ""
 
     try:
-        for idx, file, content_type, content_bytes in prepared:
+        # Pass 2: read and upload one member at a time.
+        for idx, file, content_type in prepared:
+            content_bytes = await file.read()
             ext = _ALLOWED_TYPES[content_type]
             storage_path = f"shares/{slug}/{idx:03d}-{file.filename or f'file.{ext}'}"
             filename = file.filename or f"upload.{ext}"

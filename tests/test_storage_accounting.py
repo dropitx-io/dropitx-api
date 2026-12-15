@@ -311,6 +311,95 @@ def test_account_storage_used_is_zero_for_a_new_user(seed):
     assert used_of(seed.db, uid) == 0
 
 
+def test_gone_shares_do_not_count(seed):
+    """A share whose content Python retired (`_retire_share_content`: burned,
+    or a consumed one-time download) keeps its row as a tombstone but its
+    bytes are gone — rule (a) must not count them, and for a multi-file
+    tombstone it must not start counting the row's member sum either."""
+    db = seed.db
+    owner = seed.user()
+
+    # A burned share with a version and a revision snapshot.
+    burned = seed.share(owner, body="")
+    db.table("shares").update({"file_size": 1000}).eq("id", burned["id"]).execute()
+    db.table("share_versions").insert({
+        "share_slug": burned["slug"],
+        "storage_path": f"versions/{burned['slug']}/1.html",
+        "version_num": 1,
+        "file_size": 123,
+    }).execute()
+    db.table("share_revisions").insert({
+        "share_id": burned["id"], "revision": 1, "content": "z" * 67,
+    }).execute()
+    assert used_of(db, owner.id) == 1000 + 123 + 67
+
+    # Retire it exactly as `_retire_share_content` does: the objects, version
+    # rows, revision rows and member rows go; the row stays as a tombstone.
+    db.table("share_versions").delete().eq("share_slug", burned["slug"]).execute()
+    db.table("share_revisions").delete().eq("share_id", burned["id"]).execute()
+    db.table("shares").update({"burned": True, "content_text": None}).eq(
+        "id", burned["id"]
+    ).execute()
+    assert used_of(db, owner.id) == 0
+
+    # A consumed one-time download: same tombstone shape, recognised by its
+    # download count.
+    consumed = seed.share(owner, body="")
+    db.table("shares").update({"file_size": 2000}).eq("id", consumed["id"]).execute()
+    assert used_of(db, owner.id) == 2000
+    db.table("shares").update({
+        "one_time_download": True, "download_count": 1, "content_text": None,
+    }).eq("id", consumed["id"]).execute()
+    assert used_of(db, owner.id) == 0
+
+    # A multi-file tombstone: the member rows are gone on retire, and the
+    # row's sum must not start counting.
+    multi = seed.share(owner, body="")
+    db.table("shares").update({
+        "file_size": 700, "burned": True, "content_text": None,
+    }).eq("id", multi["id"]).execute()
+    db.table("share_files").insert({
+        "share_id": multi["id"],
+        "storage_path": f"shares/{multi['slug']}-a.html",
+        "filename": "a.html",
+        "mime_type": "text/html",
+        "file_size": 300,
+        "sort_order": 0,
+    }).execute()
+    # members still present (retire not run yet): counted via rule (b)
+    assert used_of(db, owner.id) == 300
+    db.table("share_files").delete().eq("share_id", multi["id"]).execute()
+    # retired: neither the row's sum nor anything else counts
+    assert used_of(db, owner.id) == 0
+
+    # A live share is untouched by all of this.
+    live = seed.share(owner, body="")
+    db.table("shares").update({"file_size": 55}).eq("id", live["id"]).execute()
+    assert used_of(db, owner.id) == 55
+
+
+def test_failing_usage_read_fails_closed(client, seed, monkeypatch):
+    """A broken usage read refuses the write with a JSON 500 — never an
+    open gate, never a bare text answer."""
+    db = seed.db
+    owner = seed.user()
+    act_as(owner)
+
+    from core.db import DatabaseClient
+
+    def boom(self, func, params):
+        raise RuntimeError("storage read unavailable")
+
+    monkeypatch.setattr(DatabaseClient, "rpc", boom)
+    resp = client.post(
+        "/api/publish", json={"content": "<h1>x</h1>"}, headers=unique_ip(),
+    )
+    assert resp.status_code == 500, resp.text
+    assert resp.json()["detail"] == "Failed to check storage capacity"
+    # nothing stored
+    assert _share_count(db, owner.id) == 0
+
+
 def test_save_version_records_a_plain_snapshots_size(client, seed):
     owner = seed.user()
     act_as(owner)
@@ -706,16 +795,19 @@ def test_v1_document_create_enforces_the_limit(client, seed):
         assert _share_count(db, over.id) == 1
 
 
-def test_v1_document_update_adds_old_plus_new(client, seed):
+def test_v1_document_update_counts_only_the_new_bytes(client, seed):
+    """A v1 update moves the old content from the row into a revision row: the
+    same bytes, counted before as the row and after as the revision. The net
+    addition is only the new content's length — an old content larger than the
+    new one must not push a small edit over the limit."""
     db = seed.db
-    current, new = "J" * 500, "K" * 300
+    current, new = "J" * 500, "K" * 300  # old larger than new
     with free_plan_limit(db, 5000):
         ok, over = seed.user(), seed.user()
         ok_key = seed.api_key(ok, scopes=["write", "read"])
         over_key = seed.api_key(over, scopes=["write", "read"])
-        # The create itself is checked: it must pass for both users, whose
-        # usage differs by one byte but leaves room for the create.
-        base_usage = 5000 - len(current) - len(new) - len(current)
+        # The create itself is checked; both usages leave room for it.
+        base_usage = 5000 - len(new) - len(current)
         give_usage(seed, ok, base_usage)
         give_usage(seed, over, base_usage + 1)
         doc_slugs = {}
@@ -729,26 +821,36 @@ def test_v1_document_update_adds_old_plus_new(client, seed):
             seed.adopt(created.json()["slug"])
             doc_slugs[key] = created.json()["slug"]
 
-        # PATCH: the revision snapshot keeps the old content, so the request
-        # adds new + current. ok lands exactly on the limit; over is one past.
+        # PATCH: only the new content is added. ok lands exactly on the limit;
+        # over is one past and nothing is stored.
         good = client.patch(
             f"/api/v1/documents/{doc_slugs[ok_key]}",
             json={"content": new},
             headers={**unique_ip(), **_bearer(ok_key)},
         )
         assert good.status_code == 200, good.text
+        # old content (now the revision snapshot) + new content + usage = limit
+        assert used_of(db, ok.id) == 5000
 
+        used_before_over = used_of(db, over.id)
         bad = client.patch(
             f"/api/v1/documents/{doc_slugs[over_key]}",
             json={"content": new},
             headers={**unique_ip(), **_bearer(over_key)},
         )
-        _expect_413(bad, used_of(db, over.id), 5000)
-        # nothing stored: usage unchanged (the create's bytes + the one over)
-        assert used_of(db, over.id) == base_usage + 1 + len(current)
+        _expect_413(bad, used_before_over, 5000)
+        # nothing stored: the usage is unchanged and no revision row exists
+        assert used_of(db, over.id) == used_before_over
+        assert db.table("share_revisions").select("id").eq(
+            "share_id", db.table("shares").select("id").eq(
+                "slug", doc_slugs[over_key]
+            ).execute().data[0]["id"],
+        ).execute().data == []
 
 
-def test_v1_revision_restore_adds_restored_plus_current(client, seed):
+def test_v1_revision_restore_counts_only_the_restored_bytes(client, seed):
+    """A restore moves the current content from the row into a revision row;
+    the net addition is only the restored content's length."""
     db = seed.db
     restored, current = "L" * 200, "M" * 100
     with free_plan_limit(db, 5000):
@@ -768,8 +870,8 @@ def test_v1_revision_restore_adds_restored_plus_current(client, seed):
                 "content": restored,
             }).execute()
         # used_before = the share row (current) + the revision row (restored)
-        # + usage; the restore adds restored + current on top.
-        usage = 5000 - 2 * len(current) - 2 * len(restored)
+        # + usage; the restore adds only the restored bytes.
+        usage = 5000 - len(current) - 2 * len(restored)
         give_usage(seed, ok, usage)
         give_usage(seed, over, usage + 1)
 
@@ -861,23 +963,29 @@ def test_legacy_encrypt_replaces_the_plaintext_bytes(client, seed):
         act_as(ok)
         good = _encrypt(ok.id)
         assert good.status_code == 200, good.text
-        # the row still carries the plaintext's file_size — the counted bytes
-        # are the row plus the usage, not the new object's length
-        assert used_of(db, ok.id) == len(plain) + (5000 - ct_len)
+        # the row now carries the ciphertext's length (review round): the
+        # counted bytes land exactly on the limit
+        assert used_of(db, ok.id) == 5000
+        row = db.table("shares").select("file_size").eq(
+            "slug", enc_slugs[ok.id]
+        ).execute().data[0]
+        assert row["file_size"] == ct_len
 
         act_as(over)
         bad = _encrypt(over.id)
         _expect_413(bad, used_of(db, over.id), 5000)
-        row = db.table("shares").select("encrypted").eq(
-            "user_id", over.id
+        row = db.table("shares").select("encrypted, file_size").eq(
+            "slug", enc_slugs[over.id]
         ).execute().data[0]
         assert row["encrypted"] is False  # still plain: nothing stored
+        assert row["file_size"] == len(plain)  # the row is untouched
         assert used_of(db, over.id) == len(plain) + (5000 - ct_len + 1)
 
 
 def test_reencrypt_at_the_limit_and_one_over(client, seed):
     db = seed.db
     plain = "<h1>P</h1>" * 10
+    ct_len = len(encrypt_with_password(plain.encode(), "pw-a-123456").ciphertext)
     with free_plan_limit(db, 5000):
         ok, over = seed.user(), seed.user()
         ree_slugs = {}
@@ -903,10 +1011,10 @@ def test_reencrypt_at_the_limit_and_one_over(client, seed):
 
         # Reencrypt replaces the ciphertext on the same key: the net delta is
         # zero, so it passes exactly at the limit and fails one byte over it.
-        # (The rows still carry the plaintext's file_size — the legacy encrypt
-        # does not touch it — so each account's usage is file_size + this row.)
-        give_usage(seed, ok, 5000 - len(plain))       # used == limit → allowed
-        give_usage(seed, over, 5000 - len(plain) + 1)  # used == limit + 1 → 413
+        # (After the encrypt above the rows carry the ciphertext's file_size,
+        # so each account's usage is ct_len + this row.)
+        give_usage(seed, ok, 5000 - ct_len)       # used == limit → allowed
+        give_usage(seed, over, 5000 - ct_len + 1)  # used == limit + 1 → 413
 
         def _reencrypt(uid):
             return client.post(

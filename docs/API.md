@@ -84,8 +84,8 @@ Every path below answers **413 `storage_limit`** with `used_bytes` and `limit_by
 | `POST /api/encrypted` | session/key owner | the container's length |
 | `PUT /api/encrypted/{slug}` | session/key owner | the container's length (encrypted update: the previous container stays counted, as a version; plain → encrypted: `replaced` = the plain row's `file_size`) |
 | `POST /api/v1/documents` | the API key's `user_id` | the content's length |
-| `PATCH /api/v1/documents/{slug}` | the API key's `user_id` | the new content plus the current content (the revision snapshot keeps the old content) |
-| `POST /api/v1/documents/{slug}/revisions/{r}/restore` | the API key's `user_id` | the restored content plus the current content |
+| `PATCH /api/v1/documents/{slug}` | the API key's `user_id` | the new content (the old content moves into the revision snapshot, staying counted) |
+| `POST /api/v1/documents/{slug}/revisions/{r}/restore` | the API key's `user_id` | the restored content (the current content moves into the revision snapshot, staying counted) |
 | `POST /api/shares/{slug}/versions/{v}/restore` | the share's owner | the restored content (the current stays counted, as the snapshot saved first) |
 | `POST /api/shares/{slug}/encrypt`, `POST /api/shares/{slug}/reencrypt` | the share's owner | the ciphertext (`replaced` = the plaintext / the previous ciphertext) |
 | `POST /api/images/upload` | session user | the image's size |

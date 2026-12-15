@@ -64,7 +64,10 @@ CREATE INDEX IF NOT EXISTS idx_file_request_uploads_request_id
 -- =========================================================================
 -- a. shares.file_size of the owned shares that stand for themselves; a share
 --    with member rows in share_files is skipped because its row's file_size
---    is already the sum of the members;
+--    is already the sum of the members, and a share whose content Python has
+--    retired (burned, or a consumed one-time download —
+--    app/public/shares.py `_retire_share_content`) is skipped because its
+--    bytes are gone;
 -- b. plus the member files of the owned multi-file shares;
 -- c. plus the version snapshots of the owned shares (through share_slug);
 --    a legacy row without file_size counts its content_text bytes;
@@ -80,6 +83,9 @@ RETURNS BIGINT AS $$
         FROM shares s
         WHERE s.user_id = p_user_id
           AND NOT EXISTS (SELECT 1 FROM share_files sf WHERE sf.share_id = s.id)
+          AND NOT COALESCE(s.burned, false)
+          AND NOT (COALESCE(s.one_time_download, false)
+                   AND COALESCE(s.download_count, 0) >= 1)
     ) + (
         SELECT COALESCE(SUM(sf.file_size), 0)::BIGINT
         FROM share_files sf

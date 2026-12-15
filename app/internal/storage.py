@@ -49,26 +49,34 @@ class StorageLimitExceeded(HTTPException):
 
 async def read_account_usage(client, user_id: str) -> dict:
     """The account's plan, limit and usage — the body of GET /api/account and
-    the numbers `ensure_storage_capacity` enforces against."""
-    used = await asyncio.to_thread(
-        lambda: client.rpc("account_storage_used", {"p_user_id": user_id}).execute()
-    )
+    the numbers `ensure_storage_capacity` enforces against. A failing read is
+    an error, never an empty answer: enforcement fails closed."""
+    try:
+        used = await asyncio.to_thread(
+            lambda: client.rpc("account_storage_used", {"p_user_id": user_id}).execute()
+        )
 
-    assigned = await asyncio.to_thread(
-        lambda: client.table("account_plans")
-        .select("plan_id")
-        .eq("user_id", user_id)
-        .execute()
-    )
-    # No row means Free.
-    plan_id = (assigned.data or [{}])[0].get("plan_id") or "free"
+        assigned = await asyncio.to_thread(
+            lambda: client.table("account_plans")
+            .select("plan_id")
+            .eq("user_id", user_id)
+            .execute()
+        )
+        # No row means Free.
+        plan_id = (assigned.data or [{}])[0].get("plan_id") or "free"
 
-    plan = await asyncio.to_thread(
-        lambda: client.table("plans")
-        .select("id, name, storage_limit_bytes")
-        .eq("id", plan_id)
-        .execute()
-    )
+        plan = await asyncio.to_thread(
+            lambda: client.table("plans")
+            .select("id, name, storage_limit_bytes")
+            .eq("id", plan_id)
+            .execute()
+        )
+    except Exception as exc:
+        logger.error("Storage usage read failed for user_id=%s: %s", user_id, exc)
+        raise HTTPException(
+            status_code=500, detail="Failed to check storage capacity",
+        ) from exc
+
     if not plan.data:
         # The seeded row is missing (never on a database built from infra/init):
         # fall back to the plan's documented limit rather than failing reads.
