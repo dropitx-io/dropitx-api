@@ -201,9 +201,13 @@ async def _discard_saved_version(client, saved_version_row: dict | None) -> None
     """Roll back the version snapshot this request saved, by its id — never by
     (share_slug, version_num): nothing stops two rows with the same number, and
     a concurrent turn-off keeps its pre-turn-off container only in its own
-    snapshot row. The snapshot's object comes down only when the snapshot was
-    plain: a container snapshot's object under versions/ is ciphertext and is
-    left behind (a sweeper takes orphan snapshots later)."""
+    snapshot row. After the row delete the snapshot's object comes down only
+    when no share_versions row names its key any more: every writer inserts its
+    version row before its row write, so the race winner's row exists and
+    names the same key the loser's snapshot was saved under — the winner's
+    snapshot must survive. The plain case keeps today's remove behaviour, now
+    behind the same re-read; a failed re-read keeps the object (when in
+    doubt, keep), a failed removal is a warning."""
     if not saved_version_row:
         return
     try:
@@ -219,13 +223,30 @@ async def _discard_saved_version(client, saved_version_row: dict | None) -> None
             saved_version_row.get("id"), exc_info=True,
         )
     path = saved_version_row.get("storage_path")
-    if path and saved_version_row.get("enc_version") is None:
-        try:
-            await asyncio.to_thread(
-                lambda: client.storage.from_(_BUCKET).remove([path])
-            )
-        except Exception:
-            logger.warning("Failed to remove the superseded snapshot %s", path, exc_info=True)
+    if not path:
+        return
+    try:
+        resp = await asyncio.to_thread(
+            lambda: client.table("share_versions")
+            .select("id")
+            .eq("storage_path", path)
+            .limit(1)
+            .execute()
+        )
+    except Exception:
+        logger.warning(
+            "Failed to re-read the version rows for the snapshot %s", path,
+            exc_info=True,
+        )
+        return
+    if resp.data:
+        return
+    try:
+        await asyncio.to_thread(
+            lambda: client.storage.from_(_BUCKET).remove([path])
+        )
+    except Exception:
+        logger.warning("Failed to remove the superseded snapshot %s", path, exc_info=True)
 
 
 async def _remove_upload_if_unreferenced(client, slug: str, uploaded_path: str | None) -> None:
@@ -358,6 +379,14 @@ async def restore_version(
     # Save current state as a new version before restoring (an encrypted current
     # state keeps its own wrapped data key). The inserted row comes back so a
     # lost race can delete exactly this snapshot.
+    # An encrypted version restored onto a plain row is a plain → encrypted
+    # transition: the plain page's uploaded images are collected while the
+    # plain object can still be read, and retired after the row update has
+    # been won, like the plain-history purge.
+    restore_page_image_keys: list[str] = []
+    if restored_enc is not None and expected_enc is None:
+        from app.internal.page_images import collect_page_images
+        restore_page_image_keys = await collect_page_images(client, share_row)
     saved_version_row = await save_version(
         slug=slug,
         content_text=share_row.get("content_text"),
@@ -464,6 +493,8 @@ async def restore_version(
             [expected_path] if expected_path else [],
             bucket_for(share_row),
         )
+        from app.internal.page_images import retire_page_images
+        await retire_page_images(client, share_row, restore_page_image_keys)
 
     # The restore won: drop the superseded live object. In both directions the
     # key the row pointed at differs from the target now (a container restored

@@ -2,6 +2,7 @@ from typing import Awaitable, Callable
 
 from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import PlainTextResponse
 
 from core.config import settings
 from app.v1.router import router as v1_router
@@ -112,7 +113,9 @@ app.add_middleware(
 # account endpoints — success or error. The success handlers already set the
 # header; the middleware is the one place that also covers the answers raised
 # before (401 without credentials, 403 for a team key) or beside (422 for a
-# body that is not JSON) the handler, which FastAPI renders without it.
+# body that is not JSON) the handler, which FastAPI renders without it. The
+# header is written unconditionally: a value another component set on these
+# two paths cannot win silently.
 _ACCOUNT_NO_STORE_PATHS = frozenset({"/api/account", "/api/account/key"})
 
 
@@ -121,10 +124,25 @@ async def no_store_on_account_answers(
     request: Request, call_next: Callable[[Request], Awaitable[Response]]
 ) -> Response:
     response = await call_next(request)
-    if (
-        request.url.path.rstrip("/") in _ACCOUNT_NO_STORE_PATHS
-        and "cache-control" not in response.headers
-    ):
+    if request.url.path.rstrip("/") in _ACCOUNT_NO_STORE_PATHS:
+        response.headers["cache-control"] = "no-store"
+    return response
+
+
+@app.exception_handler(Exception)
+async def unhandled_error_with_no_store(request: Request, exc: Exception) -> Response:
+    """The answer of last resort for an unhandled exception.
+
+    Starlette routes a handler registered for `Exception` to the server error
+    middleware, so this replaces its own bare page for every route: the body
+    and the status are exactly what it answered before, and the exception is
+    still re-raised after the response, so the server logs it as before. The
+    only difference is the cache header on the two account paths — this
+    answer never passes through the middleware above, which is why the
+    header is set here.
+    """
+    response = PlainTextResponse("Internal Server Error", status_code=500)
+    if request.url.path.rstrip("/") in _ACCOUNT_NO_STORE_PATHS:
         response.headers["cache-control"] = "no-store"
     return response
 

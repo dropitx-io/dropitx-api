@@ -317,6 +317,27 @@ async def update_publish(
     if content_is_gone(existing):
         raise HTTPException(status_code=410, detail="This share's content is gone")
 
+    # A share with member files is not a single page: today's write would
+    # snapshot the first member as if it were the page, store a
+    # shares/<slug>.html nobody reads and overwrite the row's summed
+    # file_size and content_text. Refused before anything is stored, with
+    # the same shape and code as PUT /api/encrypted/{slug}.
+    member_files = await asyncio.to_thread(
+        lambda: client.table("share_files")
+        .select("id")
+        .eq("share_id", existing["id"])
+        .limit(1)
+        .execute()
+    )
+    if member_files.data:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "multipart_share_unsupported",
+                "message": "A share with multiple files cannot be updated here in Stage 1",
+            },
+        )
+
     # A DXE1-encrypted row is refused here unless the owner is turning
     # encryption off on purpose (design §4): the body must say encrypted=false.
     was_encrypted = existing.get("enc_version") is not None
@@ -432,6 +453,13 @@ async def update_publish(
         updated = await asyncio.to_thread(cond.execute)
     except Exception as exc:
         logger.error("DB update failed for slug=%s: %s", slug, exc)
+        # A database error after the plain upload must not leave the plain
+        # object at its fixed key beside a still-encrypted row (the row
+        # names a container key, so the re-read finds a different key and
+        # the object comes down); a plain row names this very key, so its
+        # object stays. A failed re-read or removal is a warning.
+        from app.public.versions import _remove_upload_if_unreferenced
+        await _remove_upload_if_unreferenced(client, slug, storage_path)
         raise HTTPException(status_code=500, detail="Failed to update share") from exc
 
     if not (updated.data or []):

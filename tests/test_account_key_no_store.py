@@ -206,3 +206,47 @@ def test_trailing_slash_answers_carry_no_store_too(client, seed):
     redirected = client.get("/api/account/key/", headers=unique_ip(), follow_redirects=False)
     assert redirected.status_code == 307
     assert redirected.headers["cache-control"] == "no-store"
+
+
+# ---------------------------------------------------------------------------
+# 6. An unhandled error on the two paths answers 500 with the header; the
+#    same error on another route stays bare
+# ---------------------------------------------------------------------------
+
+def test_an_unhandled_error_keeps_no_store_and_other_routes_stay_bare():
+    """N1: the handler for `Exception` is Starlette's last-resort answer: on
+    /api/account and /api/account/key it carries exactly one
+    `cache-control: no-store`; on another route the body and status are the
+    bare page and no header appears. No database is needed: the auth
+    dependency itself raises.
+    Mutation: the header line dropped from the new error handler → fails."""
+    from fastapi.testclient import TestClient
+
+    from app.dependencies import get_optional_user
+    from app.main import app
+
+    def boom():
+        raise RuntimeError("unhandled")
+
+    app.dependency_overrides[get_optional_user] = boom
+    try:
+        with TestClient(app, raise_server_exceptions=False) as bare:
+            on_account = bare.get("/api/account/key")
+            assert on_account.status_code == 500
+            assert on_account.text == "Internal Server Error"
+            assert on_account.headers.get_list("cache-control") == ["no-store"]
+
+            on_account_path = bare.get("/api/account")
+            assert on_account_path.status_code == 500
+            assert on_account_path.text == "Internal Server Error"
+            assert on_account_path.headers.get_list("cache-control") == ["no-store"]
+
+            # Control: the same raising override on a route outside the two
+            # paths (one whose chain includes get_optional_user) answers the
+            # bare 500 with no header.
+            elsewhere = bare.get("/api/shares/no-store-control/content")
+            assert elsewhere.status_code == 500
+            assert elsewhere.text == "Internal Server Error"
+            assert "cache-control" not in elsewhere.headers
+    finally:
+        app.dependency_overrides.clear()
