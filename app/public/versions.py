@@ -391,6 +391,26 @@ async def restore_version(
         await _remove_upload_if_unreferenced(client, slug, share_storage_path)
         raise _share_state_conflict()
 
+    if restored_enc is not None and expected_enc is None:
+        # The row was plain and is encrypted again: the plain history the
+        # turned-off period left beside it must go, exactly as the
+        # plain-to-encrypted transition removes it — the one purge helper, so
+        # the two paths cannot drift. Best effort after the row update: a
+        # failure logs a warning and never fails the request. Encrypted
+        # version rows and .dxe snapshots stay. A restore of an encrypted
+        # version onto an already-encrypted row has no plain past, and the
+        # key the row points at is a container key, not a plain one — the
+        # purge must not run there.
+        from app.internal.e2ee import _purge_plain_history
+        from app.v1.document_helpers import bucket_for
+        await _purge_plain_history(
+            client,
+            slug,
+            share_row["id"],
+            [expected_path] if expected_path else [],
+            bucket_for(share_row),
+        )
+
     # The restore won: drop the superseded live object. In both directions the
     # key the row pointed at differs from the target now (a container restored
     # onto a turned-off row leaves the plain .html behind; a plain version
