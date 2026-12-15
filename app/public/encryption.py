@@ -225,6 +225,14 @@ async def encrypt_share(
     # Encrypt with password
     result = encrypt_with_password(plaintext, body.password)
 
+    # Storage capacity (PR 3), before anything is stored: the ciphertext
+    # replaces the plaintext object, so its bytes are replaced.
+    from app.internal.storage import ensure_storage_capacity
+    await ensure_storage_capacity(
+        get_admin_client(), row.get("user_id"),
+        len(result.ciphertext), replaced_bytes=len(plaintext),
+    )
+
     # Upload encrypted blob back to storage
     try:
         await asyncio.to_thread(
@@ -338,6 +346,14 @@ async def reencrypt_share(
 
     # Re-encrypt with new password
     result = encrypt_with_password(plaintext, body.new_password)
+
+    # Storage capacity (PR 3), before anything is stored: the new ciphertext
+    # replaces the old one on the same key.
+    from app.internal.storage import ensure_storage_capacity
+    await ensure_storage_capacity(
+        get_admin_client(), row.get("user_id"),
+        len(result.ciphertext), replaced_bytes=len(ciphertext),
+    )
 
     # Upload re-encrypted blob
     try:

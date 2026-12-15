@@ -460,6 +460,10 @@ async def create_encrypted_share(
     container = await _read_container(file)
     dek = _validate_dek_wrapped_owner(dek_wrapped_owner)
 
+    # Storage capacity (PR 3), before anything is stored.
+    from app.internal.storage import ensure_storage_capacity
+    await ensure_storage_capacity(get_admin_client(), identity.user_id, len(container))
+
     if custom_slug:
         slug = await _resolve_custom_slug(custom_slug)
     else:
@@ -583,6 +587,20 @@ async def update_encrypted_share(
     container = await _read_container(file)
     dek = _validate_dek_wrapped_owner(dek_wrapped_owner)
     client = get_admin_client()
+
+    # Storage capacity (PR 3), before anything is stored. Encrypted →
+    # encrypted keeps the previous container counted (it becomes a version);
+    # the plain → encrypted transition retires the plain object, so its bytes
+    # are replaced (the purged plain versions and revisions are ignored: the
+    # safe side).
+    from app.internal.storage import ensure_storage_capacity
+    replaced_bytes = (
+        0 if existing.get("enc_version") is not None
+        else (existing.get("file_size") or 0)
+    )
+    await ensure_storage_capacity(
+        client, identity.user_id, len(container), replaced_bytes=replaced_bytes,
+    )
 
     if existing.get("enc_version") is not None:
         # Encrypted → encrypted: snapshot the previous container as a version.

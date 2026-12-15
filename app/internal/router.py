@@ -1,5 +1,6 @@
 from fastapi import APIRouter
 
+from app.internal.account import router as account_router
 from app.internal.cli_upload import router as cli_upload_router
 from app.internal.download import router as download_router
 from app.internal.e2ee import account_router as e2ee_account_router
@@ -12,6 +13,7 @@ from app.internal.file_requests import router as file_requests_router
 
 router = APIRouter()
 
+router.include_router(account_router)
 router.include_router(publish_router)
 router.include_router(upload_router)
 router.include_router(multi_upload_router)

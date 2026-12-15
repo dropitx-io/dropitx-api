@@ -23,6 +23,9 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
+# The publish body cap, surfaced by GET /api/account as publish_bytes_max.
+PUBLISH_BYTES_MAX = 10_000_000
+
 
 def _publish_mime_type(language: str | None, filename: str | None) -> str:
     """Markdown when the editor says so (language or a .md filename); HTML otherwise."""
@@ -38,7 +41,7 @@ def _plain_text(content: str, mime_type: str) -> str:
 
 
 class PublishRequest(BaseModel):
-    content: str = Field(..., min_length=1, max_length=10_000_000)
+    content: str = Field(..., min_length=1, max_length=PUBLISH_BYTES_MAX)
     filename: str | None = None
     title: str | None = None
     is_private: bool = False
@@ -93,6 +96,12 @@ async def publish(
     rate = await asyncio.to_thread(check_upload_rate_limit, ip)
     if not rate.success:
         raise rate_limit_exceeded(rate)
+
+    # Storage capacity (PR 3), before anything is stored.
+    from app.internal.storage import ensure_storage_capacity
+    await ensure_storage_capacity(
+        get_admin_client(), user.id, len(body.content.encode("utf-8")),
+    )
 
     # Resolve slug
     slug: str
@@ -248,7 +257,7 @@ async def _cleanup_storage(storage_path: str) -> None:
 # ---------------------------------------------------------------------------
 
 class UpdatePublishRequest(BaseModel):
-    content: str = Field(..., min_length=1, max_length=10_000_000)
+    content: str = Field(..., min_length=1, max_length=PUBLISH_BYTES_MAX)
     title: str | None = None
     is_private: bool | None = None
     max_downloads: int | None = None
@@ -271,6 +280,13 @@ async def update_publish(
     rate = await asyncio.to_thread(check_upload_rate_limit, ip)
     if not rate.success:
         raise rate_limit_exceeded(rate)
+
+    # Storage capacity (PR 3), before anything is stored. The content being
+    # replaced stays counted — it becomes a version snapshot below.
+    from app.internal.storage import ensure_storage_capacity
+    await ensure_storage_capacity(
+        get_admin_client(), user.id, len(body.content.encode("utf-8")),
+    )
 
     client = get_admin_client()
 

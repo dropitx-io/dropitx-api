@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field
 
 from app.dashboard.team_helpers import record_share_removed, record_team_event
 from app.dependencies import ApiKeyAuth, ensure_scope, require_scope
+from app.internal.storage import ensure_storage_capacity
 from app.v1.document_helpers import (
     bucket_for,
     content_is_gone,
@@ -189,6 +190,12 @@ async def create_document(
     auth: ApiKeyAuth = Depends(require_scope("write")),
 ) -> DocumentResponse:
     """Create a new document owned by the API key holder."""
+    # Storage capacity (PR 3), before anything is stored.
+    from app.internal.storage import ensure_storage_capacity
+    await ensure_storage_capacity(
+        get_admin_client(), auth.user_id, len(body.content.encode("utf-8")),
+    )
+
     slug = generate_slug()
     delete_token = generate_delete_token()
     storage_path = f"{auth.user_id}/{slug}"
@@ -438,6 +445,16 @@ async def update_document(
         if body.content:
             from app.v1.revisions import save_revision
             current_content = await fetch_content(client, row)
+            # Storage capacity (PR 3), before anything is stored: the revision
+            # snapshot keeps the old content, so it stays counted — the request
+            # adds the new content's length on top of the current one.
+            current_len = row.get("file_size")
+            if current_len is None:
+                current_len = len(current_content.encode("utf-8"))
+            await ensure_storage_capacity(
+                get_admin_client(), auth.user_id,
+                len(body.content.encode("utf-8")) + current_len,
+            )
             await save_revision(
                 row["id"],
                 current_content,

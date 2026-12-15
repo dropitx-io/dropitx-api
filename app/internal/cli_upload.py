@@ -271,8 +271,15 @@ async def cli_upload(
         from core.security import hash_password
         password_hash = hash_password(password)
     
-    # Upload to Supabase Storage
+    # Storage capacity (PR 3), before anything is stored. An anonymous CLI
+    # upload has no account to charge and is not checked.
     client = get_admin_client()
+    from app.internal.storage import ensure_storage_capacity
+    await ensure_storage_capacity(
+        client, api_key_auth.user_id if api_key_auth else None, len(content_bytes),
+    )
+    
+    # Upload to Supabase Storage
     try:
         await asyncio.to_thread(
             lambda: client.storage.from_("html-files").upload(
@@ -437,8 +444,15 @@ async def cli_upload_text(
         from core.security import hash_password
         password_hash = hash_password(password)
     
-    # Upload to Supabase Storage
+    # Storage capacity (PR 3), before anything is stored. An anonymous CLI
+    # upload has no account to charge and is not checked.
     client = get_admin_client()
+    from app.internal.storage import ensure_storage_capacity
+    await ensure_storage_capacity(
+        client, api_key_auth.user_id if api_key_auth else None, len(content_bytes),
+    )
+    
+    # Upload to Supabase Storage
     try:
         await asyncio.to_thread(
             lambda: client.storage.from_("html-files").upload(

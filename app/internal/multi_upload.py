@@ -83,30 +83,43 @@ async def multi_upload(
     slug = generate_slug()
     delete_token = generate_delete_token()
 
+    # Read and validate every file first (PR 3): the members' total size is
+    # checked once, before the first upload, so an over-limit share stores
+    # nothing at all.
+    prepared: list[tuple[int, UploadFile, str, bytes]] = []
+    total_bytes = 0
+    for idx, file in enumerate(files):
+        content_type = _resolve_content_type(file)
+        if not content_type:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid file type for '{file.filename}'. Only .html, .htm, and .md files are allowed.",
+            )
+
+        content_bytes = await file.read()
+        if len(content_bytes) > _MAX_SIZE_PER_FILE:
+            raise HTTPException(
+                status_code=400,
+                detail=f"File '{file.filename}' too large. Maximum size is 50 MB.",
+            )
+        if len(content_bytes) == 0:
+            raise HTTPException(status_code=400, detail=f"File '{file.filename}' is empty.")
+
+        prepared.append((idx, file, content_type, content_bytes))
+        total_bytes += len(content_bytes)
+
+    # Storage capacity (PR 3) for all members at once. Anonymous uploads have
+    # no account to charge and are not checked.
+    if user is not None:
+        from app.internal.storage import ensure_storage_capacity
+        await ensure_storage_capacity(client, user.id, total_bytes)
+
     uploaded_paths: list[str] = []
     file_records: list[dict] = []
     combined_text = ""
 
     try:
-        for idx, file in enumerate(files):
-            # Validate file type
-            content_type = _resolve_content_type(file)
-            if not content_type:
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"Invalid file type for '{file.filename}'. Only .html, .htm, and .md files are allowed.",
-                )
-
-            # Read and validate size
-            content_bytes = await file.read()
-            if len(content_bytes) > _MAX_SIZE_PER_FILE:
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"File '{file.filename}' too large. Maximum size is 50 MB.",
-                )
-            if len(content_bytes) == 0:
-                raise HTTPException(status_code=400, detail=f"File '{file.filename}' is empty.")
-
+        for idx, file, content_type, content_bytes in prepared:
             ext = _ALLOWED_TYPES[content_type]
             storage_path = f"shares/{slug}/{idx:03d}-{file.filename or f'file.{ext}'}"
             filename = file.filename or f"upload.{ext}"
