@@ -12,6 +12,7 @@ import base64
 import json
 import math
 import os
+import re
 import uuid
 
 import pytest
@@ -108,7 +109,7 @@ def test_encrypted_publish_stores_the_container_only(client, seed):
     assert row["filename"] == f"{slug}.dxe"
     assert row["mime_type"] == "application/octet-stream"
     assert row["file_size"] == len(container)
-    assert row["storage_path"] == f"shares/{slug}.dxe"
+    assert re.fullmatch(rf"shares/{slug}/[0-9a-f]{{32}}\.dxe", row["storage_path"])
 
     bucket = seed.db.storage.from_("html-files")
     stored = object_bytes(bucket, row["storage_path"])
@@ -371,7 +372,7 @@ def test_encrypting_a_plain_share_retires_every_plain_copy(client, seed):
     assert object_bytes(bucket, storage_path) is None
     for path in history_paths:
         assert object_bytes(bucket, path) is None, path
-    stored = object_bytes(bucket, f"shares/{slug}.dxe")
+    stored = object_bytes(bucket, row["storage_path"])
     assert stored == container and stored.startswith(b"DXE1")
 
     # The share still serves its container.
@@ -582,7 +583,7 @@ def test_a_multi_file_share_cannot_be_encrypted_and_nothing_is_touched(client, s
     # the refused container never landed in the bucket.
     assert share_state() == before
     assert row_of(seed, slug)["enc_version"] is None
-    assert object_bytes(bucket, f"shares/{slug}.dxe") is None
+    assert [k for k in bucket.list(prefix=f"shares/{slug}") if k.endswith(".dxe")] == []
 
 
 def test_member_file_listing_of_an_encrypted_share_is_refused(client, seed):
@@ -821,7 +822,7 @@ def test_encrypting_a_v1_document_leaves_no_plain_object_in_any_bucket(client, s
     # No version snapshot either, in either bucket.
     assert shares_bucket.list(prefix=f"versions/{slug}/") == []
     assert html_bucket.list(prefix=f"versions/{slug}/") == []
-    assert html_bucket.list(prefix=f"shares/{slug}") == [f"shares/{slug}.dxe"]
+    assert html_bucket.list(prefix=f"shares/{slug}") == [row["storage_path"]]
     assert CANARY not in row_json(seed, slug)
 
     # The content route serves the container from html-files.
@@ -1008,7 +1009,7 @@ def _encrypt_slug(client, slug, container, dek):
 
 
 def test_restoring_an_encrypted_version_after_a_turn_off_serves_the_container(client, seed):
-    """T1: the container goes back to shares/{slug}.dxe even though the row
+    """T1: the container comes back under a fresh key even though the row
     points at the plain .html key after the turn-off, and the superseded
     object is removed after the row update."""
     owner = seed.user()
@@ -1037,7 +1038,7 @@ def test_restoring_an_encrypted_version_after_a_turn_off_serves_the_container(cl
     row = row_of(seed, slug)
     assert row["enc_version"] == 1
     assert row["dek_wrapped_owner"] == dek
-    assert row["storage_path"] == f"shares/{slug}.dxe"
+    assert re.fullmatch(rf"shares/{slug}/[0-9a-f]{{32}}\.dxe", row["storage_path"])
     content = client.get(f"/api/shares/{slug}/content", headers=unique_ip()).json()
     assert base64.b64decode(content["content"]) == container
 
@@ -1045,7 +1046,7 @@ def test_restoring_an_encrypted_version_after_a_turn_off_serves_the_container(cl
     # the container and the encrypted snapshot only — the plain past is gone,
     # including the snapshot this restore itself saved of the plain state
     html = seed.db.storage.from_("html-files")
-    assert html.list(prefix=f"shares/{slug}") == [f"shares/{slug}.dxe"]
+    assert html.list(prefix=f"shares/{slug}") == [row["storage_path"]]
     assert seed.db.storage.from_("shares").list(prefix=f"shares/{slug}") == []
     assert html.list(prefix=f"versions/{slug}/") == [f"versions/{slug}/1.dxe"]
 
@@ -1070,12 +1071,12 @@ def test_restoring_an_encrypted_version_on_an_encrypted_row_keeps_the_container_
 
     row = row_of(seed, slug)
     assert row["enc_version"] == 1 and row["dek_wrapped_owner"] == dek1
-    assert row["storage_path"] == f"shares/{slug}.dxe"
+    assert re.fullmatch(rf"shares/{slug}/[0-9a-f]{{32}}\.dxe", row["storage_path"])
     content = client.get(f"/api/shares/{slug}/content", headers=unique_ip()).json()
     assert base64.b64decode(content["content"]) == first
 
     html = seed.db.storage.from_("html-files")
-    assert html.list(prefix=f"shares/{slug}") == [f"shares/{slug}.dxe"]
+    assert html.list(prefix=f"shares/{slug}") == [row["storage_path"]]
     assert html.list(prefix=f"versions/{slug}/") == [
         f"versions/{slug}/1.dxe",
         f"versions/{slug}/2.dxe",
@@ -1161,7 +1162,7 @@ def test_an_update_losing_the_encryption_race_answers_409_and_leaves_nothing(cli
     content = client.get(f"/api/shares/{slug}/content", headers=unique_ip()).json()
     assert base64.b64decode(content["content"]) == container
     # no plain object of the slug in either bucket
-    assert seed.db.storage.from_("html-files").list(prefix=f"shares/{slug}") == [f"shares/{slug}.dxe"]
+    assert seed.db.storage.from_("html-files").list(prefix=f"shares/{slug}") == [row["storage_path"]]
     assert seed.db.storage.from_("shares").list(prefix=f"shares/{slug}") == []
     # no plain version row left
     versions = seed.db.table("share_versions").select("*").eq("share_slug", slug).execute().data
@@ -1204,7 +1205,7 @@ def test_a_restore_losing_the_encryption_race_answers_409_and_leaves_nothing(cli
     assert row["content_text"] is None
     content = client.get(f"/api/shares/{slug}/content", headers=unique_ip()).json()
     assert base64.b64decode(content["content"]) == container
-    assert seed.db.storage.from_("html-files").list(prefix=f"shares/{slug}") == [f"shares/{slug}.dxe"]
+    assert seed.db.storage.from_("html-files").list(prefix=f"shares/{slug}") == [row["storage_path"]]
     versions = seed.db.table("share_versions").select("*").eq("share_slug", slug).execute().data
     assert versions == []
 
@@ -1367,7 +1368,7 @@ def test_an_update_upload_landing_after_the_transition_is_removed(client, seed, 
     assert base64.b64decode(content["content"]) == container
 
     html = seed.db.storage.from_("html-files")
-    assert html.list(prefix=f"shares/{slug}") == [f"shares/{slug}.dxe"]
+    assert html.list(prefix=f"shares/{slug}") == [row["storage_path"]]
     assert seed.db.storage.from_("shares").list(prefix=f"shares/{slug}") == []
     assert html.list(prefix=f"versions/{slug}/") == []
     versions = seed.db.table("share_versions").select("*").eq("share_slug", slug).execute().data
@@ -1411,7 +1412,7 @@ def test_a_restore_upload_landing_after_the_transition_is_removed(client, seed, 
     assert base64.b64decode(content["content"]) == container
 
     html = seed.db.storage.from_("html-files")
-    assert html.list(prefix=f"shares/{slug}") == [f"shares/{slug}.dxe"]
+    assert html.list(prefix=f"shares/{slug}") == [row["storage_path"]]
     assert seed.db.storage.from_("shares").list(prefix=f"shares/{slug}") == []
     assert html.list(prefix=f"versions/{slug}/") == []
     versions = seed.db.table("share_versions").select("*").eq("share_slug", slug).execute().data
@@ -1498,7 +1499,7 @@ def test_a_plain_write_racing_inside_the_transition_is_swept(client, seed, monke
     assert CANARY not in row_json(seed, slug)
     for key in html.list(prefix=f"versions/{slug}/"):
         assert CANARY.encode() not in html.download(key)
-    stored = html.download(f"shares/{slug}.dxe")
+    stored = html.download(row_of(seed, slug)["storage_path"])
     assert CANARY.encode() not in stored
     assert seed.db.storage.from_("shares").list(prefix=f"shares/{slug}") == []
     content = client.get(f"/api/shares/{slug}/content", headers=unique_ip()).json()
@@ -1557,13 +1558,14 @@ def test_a_taken_custom_slug_leaves_the_existing_share_object_untouched(client, 
     assert created.status_code == 200, created.text
     seed.adopt("qa-taken-slug")
     bucket = seed.db.storage.from_("html-files")
-    before = bucket.download("shares/qa-taken-slug.dxe")
+    live = row_of(seed, "qa-taken-slug")["storage_path"]
+    before = bucket.download(live)
 
     act_as(other)
     second = _post_encrypted(client, {"custom_slug": "qa-taken-slug"})
     assert second.status_code == 409
 
-    assert bucket.download("shares/qa-taken-slug.dxe") == before
+    assert bucket.download(live) == before
     assert row_of(seed, "qa-taken-slug")["dek_wrapped_owner"] == dek1
 
 

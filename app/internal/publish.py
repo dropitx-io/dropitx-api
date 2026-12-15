@@ -314,8 +314,15 @@ async def update_publish(
     # encryption off on purpose (design §4): the body must say encrypted=false.
     was_encrypted = existing.get("enc_version") is not None
     # The state this request read: the row update below is conditional on it,
-    # so an owner write cannot clobber a share that raced this update.
+    # so an owner write cannot clobber a share that raced this update. The
+    # row's key is part of the guard too: with one key per write, a turn-off
+    # (or plain update) that read the row before an encrypted update completed
+    # loses here — the update moved storage_path to its own fresh key —
+    # instead of winning afterwards and leaving two snapshots of one history.
+    # For plain rows the key is fixed (shares/<slug>.html), so the clause
+    # never bites there.
     expected_enc = existing.get("enc_version")
+    expected_path = existing.get("storage_path")
     if was_encrypted and ("encrypted" not in body.model_fields_set or body.encrypted):
         raise HTTPException(
             status_code=409,
@@ -405,6 +412,10 @@ async def update_publish(
         cond = cond.is_("enc_version", "null")
     else:
         cond = cond.eq("enc_version", expected_enc)
+    if expected_path is None:
+        cond = cond.is_("storage_path", "null")
+    else:
+        cond = cond.eq("storage_path", expected_path)
     try:
         updated = await asyncio.to_thread(cond.execute)
     except Exception as exc:

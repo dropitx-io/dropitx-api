@@ -196,8 +196,8 @@ async def _discard_saved_version(client, saved_version_row: dict | None) -> None
     (share_slug, version_num): nothing stops two rows with the same number, and
     a concurrent turn-off keeps its pre-turn-off container only in its own
     snapshot row. The snapshot's object comes down only when the snapshot was
-    plain: a container snapshot may share its key with a concurrent turn-off's
-    snapshot and is harmless to leave."""
+    plain: a container snapshot's object under versions/ is ciphertext and is
+    left behind (a sweeper takes orphan snapshots later)."""
     if not saved_version_row:
         return
     try:
@@ -224,8 +224,8 @@ async def _discard_saved_version(client, saved_version_row: dict | None) -> None
 
 async def _remove_upload_if_unreferenced(client, slug: str, uploaded_path: str | None) -> None:
     """Remove the object this request uploaded, unless the row points at that
-    key now (a lost race that landed on the same key is harmless to keep). A
-    gone row means remove."""
+    key now (the write may have landed after all). A gone row means remove.
+    Keys are per write, so the row names this key only if this request won."""
     if not uploaded_path:
         return
     try:
@@ -306,12 +306,13 @@ async def restore_version(
     # columns, so an owner write that raced this restore cannot be clobbered.
     expected_enc = share_row.get("enc_version")
     expected_path = share_row.get("storage_path")
-    from app.internal.e2ee import _container_storage_path
+    from app.internal.e2ee import _new_container_path
     if restored_enc is not None:
-        # The container lives at the one container key, whatever the row pointed
-        # at before (after a turn-off the row points at the plain .html key, and
-        # uploading the container there would leave every read broken).
-        share_storage_path = _container_storage_path(slug)
+        # A fresh container key per write: the restore uploads to its own key
+        # and never overwrites a live container; the key the row pointed at
+        # is removed after the row update, its content saved in the snapshot
+        # below.
+        share_storage_path = _new_container_path(slug)
     elif expected_enc is not None:
         # A plain version restored onto an encrypted row gives the share its
         # plain identity back (security review S1).
@@ -376,6 +377,7 @@ async def restore_version(
             slug,
             dek_wrapped_owner=version_row.get("dek_wrapped_owner"),
             file_size=restored_size,
+            storage_path=share_storage_path,
         )
     else:
         update_data["encrypted"] = False
@@ -439,14 +441,22 @@ async def restore_version(
     # key the row pointed at differs from the target now (a container restored
     # onto a turned-off row leaves the plain .html behind; a plain version
     # restored onto an encrypted row leaves the container behind). The state
-    # was saved as a version snapshot above, so nothing is lost.
+    # was saved as a version snapshot above, so nothing is lost. The thumbnail
+    # of the superseded path goes here too, in this step's own try: the purge's
+    # best-effort block B is the only other remover of it, and a failure there
+    # must not leave the plain thumbnail of the turned-off period readable
+    # (review note L4).
     if expected_path and expected_path != share_storage_path:
         from app.v1.document_helpers import bucket_for
+        from core.thumbnail import thumbnail_key
+        superseded = list(dict.fromkeys(
+            [expected_path, thumbnail_key(expected_path)]
+        ))
         sup_buckets = list(dict.fromkeys([bucket_for(share_row), _BUCKET]))
         try:
             for bucket in sup_buckets:
                 await asyncio.to_thread(
-                    lambda b=bucket: client.storage.from_(b).remove([expected_path])
+                    lambda b=bucket: client.storage.from_(b).remove(superseded)
                 )
         except Exception:
             logger.warning(
