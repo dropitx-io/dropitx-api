@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field
 from app.dependencies import ApiKeyAuth, require_scope
 from app.v1.document_helpers import (
     bucket_for,
+    content_gone_410,
     content_is_gone,
     current_revision,
     encrypted_conflict,
@@ -22,6 +23,7 @@ from app.v1.document_helpers import (
     find_document,
     infer_mime,
     revision_conflict,
+    share_gone_now,
     snapshot_author,
     storage_content_type,
     swap_revision,
@@ -85,6 +87,25 @@ async def save_revision(
     except Exception as exc:
         # Non-fatal: the edit itself must not fail because history could not be written.
         logger.error("Failed to save revision %d for share %s: %s", revision, share_id, exc)
+
+
+async def delete_saved_revision(share_id: str, revision: int) -> None:
+    """Best effort: remove the revision snapshot this request saved. A writer
+    that lost its claim to a retired row must leave no revision row behind —
+    a gone row holds nothing (security review finding 2)."""
+    try:
+        await asyncio.to_thread(
+            lambda: get_admin_client()
+            .table("share_revisions")
+            .delete()
+            .eq("share_id", share_id)
+            .eq("revision", revision)
+            .execute()
+        )
+    except Exception:
+        logger.warning(
+            "Failed to remove the saved revision %d for share %s", revision, share_id, exc_info=True
+        )
 
 
 @router.get("", response_model=RevisionListResponse, summary="List revisions")
@@ -281,6 +302,14 @@ async def restore_revision(
         logger.error("DB update failed during restore: %s", exc)
         raise HTTPException(status_code=500, detail="Failed to update share") from exc
     if updated is None:
+        # The claim matched nothing: another writer got there first, or the
+        # row was retired while this request was saving (security review
+        # finding 2). A gone row must hold nothing: the revision snapshot
+        # this request saved goes, and the answer is the same 410 the check
+        # above gives.
+        if await share_gone_now(client, slug):
+            await delete_saved_revision(share_id, row["revision"])
+            raise content_gone_410()
         raise revision_conflict(await current_revision(client, share_id))
 
     try:
@@ -295,6 +324,20 @@ async def restore_revision(
         logger.error("Storage update failed during restore: %s", exc)
         await undo_swap(client, row, updated, restored_meta)
         raise HTTPException(status_code=500, detail="Failed to restore content") from exc
+
+    # The object landed after the claim; a retire that ran in between removed
+    # it and marked the row. One more read: gone means this object sits on a
+    # tombstone, so it comes back down (best effort). The response stays the
+    # success the claim already was.
+    if await share_gone_now(client, slug):
+        try:
+            await asyncio.to_thread(
+                lambda: client.storage.from_(bucket_for(row)).remove([row["storage_path"]])
+            )
+        except Exception:
+            logger.warning(
+                "Failed to remove the raced object of slug=%s", slug, exc_info=True
+            )
 
     response.headers["ETag"] = etag_for(updated)
     return RestoreResponse(

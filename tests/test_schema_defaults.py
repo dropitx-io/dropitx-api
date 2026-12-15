@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import secrets
 import uuid
 
 import asyncpg
@@ -46,14 +47,18 @@ def _enc_share(**overrides) -> dict:
     row = _new_share(
         filename=f"{overrides['slug']}.dxe" if "slug" in overrides else None,
         mime_type="application/octet-stream",
-        storage_path=f"shares/{overrides['slug']}.dxe" if "slug" in overrides else None,
+        # one key per write: shares/<slug>/<32-hex-token>.dxe
+        storage_path=(
+            f"shares/{overrides['slug']}/{secrets.token_hex(16)}.dxe"
+            if "slug" in overrides else None
+        ),
         encrypted=True,
         enc_version=1,
         dek_wrapped_owner=_DEK,
         file_size=64,
     )
     row["filename"] = f"{row['slug']}.dxe"
-    row["storage_path"] = f"shares/{row['slug']}.dxe"
+    row["storage_path"] = f"shares/{row['slug']}/{secrets.token_hex(16)}.dxe"
     row.update(overrides)
     return row
 

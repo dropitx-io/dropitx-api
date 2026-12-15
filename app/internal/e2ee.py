@@ -16,6 +16,7 @@ import asyncio
 import base64
 import logging
 import re
+import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -32,7 +33,7 @@ from app.dependencies import (
     get_optional_user,
 )
 from app.internal.storage import ensure_storage_capacity
-from app.v1.document_helpers import content_is_gone
+from app.v1.document_helpers import content_gone_410, content_is_gone, guard_content_not_gone, share_gone_now
 from core.nanoid import generate_delete_token, generate_slug
 from core.rate_limit import check_upload_rate_limit, rate_limit_exceeded
 from core.security import hash_password
@@ -292,7 +293,8 @@ async def put_account_key(
 
 # ---------------------------------------------------------------------------
 # Encrypted items (DXE1 containers). The object is the container exactly:
-# shares/<slug>.dxe in the html-files bucket, application/octet-stream. The
+# shares/<slug>/<token>.dxe in the html-files bucket — a fresh key per write,
+# so nobody ever overwrites a live container. application/octet-stream. The
 # server checks the DXE1 magic and the size cap and nothing else — it never
 # decrypts, extracts text, detects a language or makes a thumbnail.
 # ---------------------------------------------------------------------------
@@ -313,11 +315,15 @@ def apply_encrypted_row_fields(
     *,
     dek_wrapped_owner: str,
     file_size: int,
+    storage_path: str,
 ) -> dict:
     """The one row shape of an encrypted share — every writer of an encrypted
-    row goes through here, and the CHECK constraints back it up. The content
-    and identity columns go NULL and the user's `tags` (user text) is emptied:
-    nothing a plain share carried survives encryption except its slug."""
+    row goes through here, and the CHECK constraints back it up. `storage_path`
+    is the fresh key this writer uploaded (or is about to upload) the container
+    to: one key per write, so the wrapped key in the row and the object behind
+    it always come from the same write. The content and identity columns go
+    NULL and the user's `tags` (user text) is emptied: nothing a plain share
+    carried survives encryption except its slug."""
     row.update({
         "encrypted": True,
         "enc_version": 1,
@@ -340,14 +346,17 @@ def apply_encrypted_row_fields(
         "mime_type": "application/octet-stream",
         "filename": f"{slug}.dxe",
         "tags": [],
-        "storage_path": _container_storage_path(slug),
+        "storage_path": storage_path,
         "file_size": file_size,
     })
     return row
 
 
-def _container_storage_path(slug: str) -> str:
-    return f"shares/{slug}.dxe"
+def _new_container_path(slug: str) -> str:
+    """A fresh object key per write: shares/<slug>/<token>.dxe with a random
+    token. Never a counter (two racing writers would pick the same number)
+    and never anything derived from the content."""
+    return f"shares/{slug}/{secrets.token_hex(16)}.dxe"
 
 
 _CUSTOM_SLUG_RE = re.compile(r"^[a-z0-9-]+$")
@@ -413,10 +422,12 @@ def _resolve_expires_at(expires_in: str | None) -> str:
     return (datetime.now(timezone.utc) + timedelta(seconds=secs)).isoformat()
 
 
-async def _upload_container(slug: str, container: bytes) -> None:
+async def _upload_container(path: str, container: bytes) -> None:
+    # `path` is this request's fresh key (see _new_container_path), so the
+    # upsert option below never matters: the key is never written twice.
     await asyncio.to_thread(
         lambda: get_admin_client().storage.from_("html-files").upload(
-            _container_storage_path(slug),
+            path,
             container,
             file_options={"content-type": "application/octet-stream", "upsert": "true"},
         ),
@@ -473,6 +484,11 @@ async def create_encrypted_share(
 
     client = get_admin_client()
 
+    # The container's key is a fresh one, decided before the claim row: the
+    # row names the key this request will upload to, so the wrapped key in
+    # the row and the object behind it always come from the same write.
+    container_path = _new_container_path(slug)
+
     row: dict = {
         "slug": slug,
         "user_id": identity.user_id,
@@ -483,7 +499,10 @@ async def create_encrypted_share(
         "one_time_download": one_time_download,
         "expires_at": _resolve_expires_at(expires_in),
     }
-    apply_encrypted_row_fields(row, slug, dek_wrapped_owner=dek, file_size=len(container))
+    apply_encrypted_row_fields(
+        row, slug, dek_wrapped_owner=dek, file_size=len(container),
+        storage_path=container_path,
+    )
     if max_downloads is not None:
         row["max_downloads"] = max_downloads
     if password:
@@ -502,11 +521,12 @@ async def create_encrypted_share(
         raise HTTPException(status_code=500, detail="Failed to save share") from exc
 
     try:
-        await _upload_container(slug, container)
+        await _upload_container(container_path, container)
     except Exception as exc:
         logger.error("Storage upload failed for slug=%s: %s", slug, exc)
-        # The claim row exists but has no container: remove the row, never any
-        # object (this slug's object belongs to this row alone).
+        # The claim row exists but has no container: remove the row, and best
+        # effort whatever a partial upload left at this request's fresh key —
+        # a key no other writer ever uses.
         claim_id = (created.data or [{}])[0].get("id")
         if claim_id:
             try:
@@ -515,6 +535,12 @@ async def create_encrypted_share(
                 )
             except Exception:
                 logger.warning("Failed to remove the claim row of slug=%s", slug, exc_info=True)
+        try:
+            await asyncio.to_thread(
+                lambda: client.storage.from_("html-files").remove([container_path])
+            )
+        except Exception:
+            logger.warning("Failed to remove the unfinished container of slug=%s", slug, exc_info=True)
         raise HTTPException(status_code=500, detail="Failed to upload content") from exc
 
     logger.info("encrypted share created slug=%s size=%d", slug, len(container))
@@ -625,25 +651,30 @@ async def update_encrypted_share(
             dek_wrapped_owner=existing.get("dek_wrapped_owner"),
             file_size=existing.get("file_size"),
         )
+        container_path = _new_container_path(slug)
         update: dict = {}
-        apply_encrypted_row_fields(update, slug, dek_wrapped_owner=dek, file_size=len(container))
+        apply_encrypted_row_fields(
+            update, slug, dek_wrapped_owner=dek, file_size=len(container),
+            storage_path=container_path,
+        )
         if is_private is not None:
             update["is_private"] = is_private
         if max_downloads is not None:
             update["max_downloads"] = max_downloads
         if expires_in is not None:
             update["expires_at"] = _resolve_expires_at(expires_in)
-        await _upload_container(slug, container)
+        await _upload_container(container_path, container)
         # The write matches only while enc_version and storage_path are what
         # `existing` held when read, as in restore_version: a turn-off that
         # lands between this read and this write must not be undone — it
         # would leave an encrypted row with no live container behind it.
-        # Two encrypted writes on unchanged state stay last-writer-wins: the
-        # second upload overwrites the live container and the second write
-        # wins, so the page stays consistent. The wrap is deliberately not a
-        # guard token: with it, the second save would lose and answer 409
-        # while its container sits under the first save's wrap — a page
-        # nobody can decrypt until a restore.
+        # A second encrypted writer loses for the same reason: this request
+        # uploaded to its own fresh key, and the row's storage_path has moved
+        # to the other request's, so the update matches nothing. Nobody ever
+        # overwrites a live container, and the wrap never sits over a
+        # container it does not open. The write also requires the row not
+        # gone: a retire that ran while this request was saving must win
+        # (security review finding 2).
         expected_enc = existing.get("enc_version")
         expected_path = existing.get("storage_path")
         cond = client.table("shares").update(update).eq("slug", slug)
@@ -655,15 +686,42 @@ async def update_encrypted_share(
             cond = cond.is_("storage_path", "null")
         else:
             cond = cond.eq("storage_path", expected_path)
-        updated = await asyncio.to_thread(cond.execute)
+        cond = guard_content_not_gone(cond)
+        try:
+            updated = await asyncio.to_thread(cond.execute)
+        except Exception as exc:
+            # A database error here must not leave this request's container
+            # in storage under the row's old wrap: the row still names its
+            # old key, so take the container back down unless the row names
+            # it, keep the snapshot row (the owner can restore it), and
+            # answer the JSON 500 the other two writers answer.
+            logger.error("DB update failed for slug=%s: %s", slug, exc)
+            await _remove_upload_if_unreferenced(client, slug, container_path)
+            raise HTTPException(status_code=500, detail="Failed to update share") from exc
         if not (updated.data or []):
             # Lost the race: take this request's snapshot row and its
-            # uploaded container back down, then ask the client to reload.
+            # uploaded container back down. A gone row must hold nothing and
+            # answers 410; anything else asks the client to reload.
+            gone = await share_gone_now(client, slug)
             await _discard_saved_version(client, saved_version_row)
             await _remove_upload_if_unreferenced(
-                client, slug, _container_storage_path(slug)
+                client, slug, container_path
             )
+            if gone:
+                raise content_gone_410()
             raise _share_state_conflict()
+        # Won: the superseded key the row pointed at goes, in its own try —
+        # its content survives in the version snapshot saved above.
+        if expected_path and expected_path != container_path:
+            try:
+                await asyncio.to_thread(
+                    lambda: client.storage.from_("html-files").remove([expected_path])
+                )
+            except Exception:
+                logger.warning(
+                    "Failed to remove the superseded container %s of slug=%s",
+                    expected_path, slug, exc_info=True,
+                )
         logger.info("encrypted share updated slug=%s size=%d", slug, len(container))
         return _encrypted_update_response(slug, update)
 
@@ -737,9 +795,10 @@ async def _transition_plain_to_encrypted(
     gone until the retry's sweep runs there as well.
     """
     slug = existing["slug"]
+    container_path = _new_container_path(slug)
     update: dict = {}
     apply_encrypted_row_fields(update, slug, dek_wrapped_owner=dek_wrapped_owner,
-                               file_size=len(container))
+                               file_size=len(container), storage_path=container_path)
     if is_private is not None:
         update["is_private"] = is_private
     if max_downloads is not None:
@@ -747,7 +806,7 @@ async def _transition_plain_to_encrypted(
     if expires_at is not None:
         update["expires_at"] = expires_at
 
-    await _upload_container(slug, container)
+    await _upload_container(container_path, container)
     plain_paths: list[str] = []
     if existing.get("storage_path"):
         plain_paths.append(existing["storage_path"])
@@ -778,9 +837,7 @@ async def _transition_plain_to_encrypted(
         # Leave the share exactly as it was: drop the container we just uploaded.
         try:
             await asyncio.to_thread(
-                lambda: client.storage.from_("html-files").remove(
-                    [_container_storage_path(slug)]
-                )
+                lambda: client.storage.from_("html-files").remove([container_path])
             )
         except Exception:
             logger.warning("Failed to cleanup new container of slug=%s", slug, exc_info=True)
@@ -794,9 +851,27 @@ async def _transition_plain_to_encrypted(
         await asyncio.to_thread(
             lambda: client.table("share_revisions").delete().eq("share_id", share_id).execute()
         )
-        await asyncio.to_thread(
-            lambda: client.table("shares").update(update).eq("id", share_id).execute()
-        )
+        # The last write is what turns the share encrypted (and points its
+        # readers at html-files via `source`) — and like every other writer,
+        # it is conditional on the plain state this request read: a competing
+        # owner write that landed first (a restore of an encrypted version,
+        # say) has already made the row encrypted and moved storage_path to
+        # its own fresh key, so this update matches nothing and this
+        # request's just-uploaded container comes back down instead of
+        # orphaning beside the winner's page. It also requires the row not
+        # gone: a retire that ran while this request was saving must win
+        # (security review finding 2).
+        cond = client.table("shares").update(update).eq("id", share_id)
+        if existing.get("enc_version") is None:
+            cond = cond.is_("enc_version", "null")
+        else:
+            cond = cond.eq("enc_version", existing.get("enc_version"))
+        if existing.get("storage_path") is None:
+            cond = cond.is_("storage_path", "null")
+        else:
+            cond = cond.eq("storage_path", existing.get("storage_path"))
+        cond = guard_content_not_gone(cond)
+        switched = await asyncio.to_thread(cond.execute)
     except Exception as exc:
         logger.error("Failed to switch share slug=%s to encrypted: %s", slug, exc)
         # The row stays plain; a retry re-runs the whole sequence and completes it.
@@ -804,6 +879,25 @@ async def _transition_plain_to_encrypted(
             status_code=500,
             detail="Failed to switch the share to encrypted; retry the request",
         ) from exc
+    if not (switched.data or []):
+        # Lost the race: the share is already encrypted under another write's
+        # fresh key, and the plain past this request removed is gone either
+        # way. The container uploaded in step 1 names no row now, so it goes,
+        # and the client reloads — unless the row is a tombstone now, which
+        # answers 410 instead (security review finding 2).
+        from app.public.versions import _share_state_conflict
+        gone = await share_gone_now(client, slug)
+        try:
+            await asyncio.to_thread(
+                lambda: client.storage.from_("html-files").remove([container_path])
+            )
+        except Exception:
+            logger.warning(
+                "Failed to remove the raced container of slug=%s", slug, exc_info=True
+            )
+        if gone:
+            raise content_gone_410()
+        raise _share_state_conflict()
 
     # Steps 4 and 5, in the one purge helper the restore of an encrypted
     # version shares: a plain publish that raced the transition can have

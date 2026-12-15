@@ -208,9 +208,37 @@ async def _retire_share_content(row: dict, *, burned: bool) -> None:
 
     ``burned`` marks the row burned; a consumed one-time download is already
     recognised by its download count.
+
+    The mark comes first (security review finding 2): from this update on, the
+    not-gone guard of every content writer's last row write matches nothing,
+    so a write that passed its 410 check before the mark cannot land its
+    content on the tombstone. The storage removal then works from the row read
+    again after the mark — ``storage_path`` can have become a new container key
+    between the caller's read and the mark — and one best-effort sweep after
+    the row deletes takes the live object and every snapshot under
+    ``versions/{slug}/`` down, so an object stored between the reads above and
+    the deletes is not left behind either. Failures of the reads and the sweep
+    stay warning-only; the tombstone is what the row already is after the mark.
     """
-    await _remove_share_storage(row)
     client = get_admin_client()
+    update: dict = {"content_text": None}
+    if burned:
+        update["burned"] = True
+    await asyncio.to_thread(
+        lambda: client.table("shares").update(update).eq("id", row["id"]).execute()
+    )
+    try:
+        fresh_resp = await asyncio.to_thread(
+            lambda: client.table("shares").select("*").eq("id", row["id"]).execute()
+        )
+        fresh = (fresh_resp.data or [row])[0]
+    except Exception:
+        logger.warning(
+            "Failed to re-read the row of %s before its storage removal",
+            row.get("slug"), exc_info=True,
+        )
+        fresh = row
+    await _remove_share_storage(fresh)
     await asyncio.to_thread(
         lambda: client.table("share_versions").delete().eq("share_slug", row["slug"]).execute()
     )
@@ -221,12 +249,35 @@ async def _retire_share_content(row: dict, *, burned: bool) -> None:
     await asyncio.to_thread(
         lambda: client.table("share_files").delete().eq("share_id", row["id"]).execute()
     )
-    update: dict = {"content_text": None}
-    if burned:
-        update["burned"] = True
-    await asyncio.to_thread(
-        lambda: client.table("shares").update(update).eq("id", row["id"]).execute()
-    )
+    # The last sweep: the live object and every snapshot under versions/{slug}/.
+    # A writer whose object or snapshot landed between the reads above and the
+    # row deletes has nothing naming it any more — it goes by key, whatever the
+    # rows said. Best effort, like every removal here.
+    live_paths = [
+        p for p in dict.fromkeys([fresh.get("storage_path"), row.get("storage_path")]) if p
+    ]
+    try:
+        if live_paths:
+            source_bucket = "html-files" if fresh.get("source", "") in ("upload", "editor") else "shares"
+            for bucket in dict.fromkeys(["html-files", source_bucket]):
+                await asyncio.to_thread(
+                    lambda b=bucket: client.storage.from_(b).remove(live_paths)
+                )
+    except Exception:
+        logger.warning("Failed to sweep the live object of %s", row.get("slug"), exc_info=True)
+    try:
+        snapshot_keys = await asyncio.to_thread(
+            lambda: client.storage.from_("html-files").list(prefix=f"versions/{row['slug']}/")
+        )
+        snapshots = [k for k in snapshot_keys or [] if k]
+        if snapshots:
+            await asyncio.to_thread(
+                lambda: client.storage.from_("html-files").remove(snapshots)
+            )
+    except Exception:
+        logger.warning(
+            "Failed to sweep the version snapshots of %s", row.get("slug"), exc_info=True
+        )
 
 
 async def _consume_share(row: dict) -> None:

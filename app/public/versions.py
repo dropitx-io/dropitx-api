@@ -10,7 +10,12 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
 
 from app.dependencies import User, get_current_user
-from app.v1.document_helpers import content_is_gone
+from app.v1.document_helpers import (
+    content_gone_410,
+    content_is_gone,
+    guard_content_not_gone,
+    share_gone_now,
+)
 from core.supabase import get_admin_client
 
 logger = logging.getLogger(__name__)
@@ -197,8 +202,8 @@ async def _discard_saved_version(client, saved_version_row: dict | None) -> None
     (share_slug, version_num): nothing stops two rows with the same number, and
     a concurrent turn-off keeps its pre-turn-off container only in its own
     snapshot row. The snapshot's object comes down only when the snapshot was
-    plain: a container snapshot may share its key with a concurrent turn-off's
-    snapshot and is harmless to leave."""
+    plain: a container snapshot's object under versions/ is ciphertext and is
+    left behind (a sweeper takes orphan snapshots later)."""
     if not saved_version_row:
         return
     try:
@@ -225,8 +230,8 @@ async def _discard_saved_version(client, saved_version_row: dict | None) -> None
 
 async def _remove_upload_if_unreferenced(client, slug: str, uploaded_path: str | None) -> None:
     """Remove the object this request uploaded, unless the row points at that
-    key now (a lost race that landed on the same key is harmless to keep). A
-    gone row means remove."""
+    key now (the write may have landed after all). A gone row means remove.
+    Keys are per write, so the row names this key only if this request won."""
     if not uploaded_path:
         return
     try:
@@ -313,12 +318,13 @@ async def restore_version(
     # columns, so an owner write that raced this restore cannot be clobbered.
     expected_enc = share_row.get("enc_version")
     expected_path = share_row.get("storage_path")
-    from app.internal.e2ee import _container_storage_path
+    from app.internal.e2ee import _new_container_path
     if restored_enc is not None:
-        # The container lives at the one container key, whatever the row pointed
-        # at before (after a turn-off the row points at the plain .html key, and
-        # uploading the container there would leave every read broken).
-        share_storage_path = _container_storage_path(slug)
+        # A fresh container key per write: the restore uploads to its own key
+        # and never overwrites a live container; the key the row pointed at
+        # is removed after the row update, its content saved in the snapshot
+        # below.
+        share_storage_path = _new_container_path(slug)
     elif expected_enc is not None:
         # A plain version restored onto an encrypted row gives the share its
         # plain identity back (security review S1).
@@ -383,6 +389,7 @@ async def restore_version(
             slug,
             dek_wrapped_owner=version_row.get("dek_wrapped_owner"),
             file_size=restored_size,
+            storage_path=share_storage_path,
         )
     else:
         update_data["encrypted"] = False
@@ -398,7 +405,9 @@ async def restore_version(
             update_data["filename"] = f"{slug}.html"
 
     # The update is conditional on the state read above; a mismatch means an
-    # owner write raced this restore and must not be clobbered.
+    # owner write raced this restore and must not be clobbered. It also
+    # requires the row not gone: a retire that ran while this request was
+    # saving must win over the write (security review finding 2).
     cond = client.table("shares").update(update_data).eq("slug", slug)
     if expected_enc is None:
         cond = cond.is_("enc_version", "null")
@@ -408,6 +417,7 @@ async def restore_version(
         cond = cond.is_("storage_path", "null")
     else:
         cond = cond.eq("storage_path", expected_path)
+    cond = guard_content_not_gone(cond)
     try:
         updated = await asyncio.to_thread(cond.execute)
     except Exception as exc:
@@ -415,10 +425,23 @@ async def restore_version(
         raise HTTPException(status_code=500, detail="Failed to update share") from exc
 
     if not (updated.data or []):
-        # Lost the race: the share changed while this request was saving. Take
-        # this request's snapshot and its uploaded object back down, then ask
-        # the client to reload.
+        gone = await share_gone_now(client, slug)
+        # Lost the race: take this request's snapshot and its uploaded object
+        # back down, then ask the client to reload — a gone row answers 410
+        # and must hold nothing, so its object comes down whatever the row
+        # points at (the plain restore overwrites the live key the row still
+        # names).
         await _discard_saved_version(client, saved_version_row)
+        if gone:
+            try:
+                await asyncio.to_thread(
+                    lambda: client.storage.from_(_BUCKET).remove([share_storage_path])
+                )
+            except Exception:
+                logger.warning(
+                    "Failed to remove the raced upload of slug=%s", slug, exc_info=True
+                )
+            raise content_gone_410()
         await _remove_upload_if_unreferenced(client, slug, share_storage_path)
         raise _share_state_conflict()
 
@@ -446,14 +469,22 @@ async def restore_version(
     # key the row pointed at differs from the target now (a container restored
     # onto a turned-off row leaves the plain .html behind; a plain version
     # restored onto an encrypted row leaves the container behind). The state
-    # was saved as a version snapshot above, so nothing is lost.
+    # was saved as a version snapshot above, so nothing is lost. The thumbnail
+    # of the superseded path goes here too, in this step's own try: the purge's
+    # best-effort block B is the only other remover of it, and a failure there
+    # must not leave the plain thumbnail of the turned-off period readable
+    # (review note L4).
     if expected_path and expected_path != share_storage_path:
         from app.v1.document_helpers import bucket_for
+        from core.thumbnail import thumbnail_key
+        superseded = list(dict.fromkeys(
+            [expected_path, thumbnail_key(expected_path)]
+        ))
         sup_buckets = list(dict.fromkeys([bucket_for(share_row), _BUCKET]))
         try:
             for bucket in sup_buckets:
                 await asyncio.to_thread(
-                    lambda b=bucket: client.storage.from_(b).remove([expected_path])
+                    lambda b=bucket: client.storage.from_(b).remove(superseded)
                 )
         except Exception:
             logger.warning(

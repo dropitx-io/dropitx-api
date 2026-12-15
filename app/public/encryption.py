@@ -17,7 +17,12 @@ from pydantic import BaseModel, Field
 
 from app.dependencies import User, get_client_ip, get_current_user, get_optional_user
 from app.public._share_auth import authorize_owner, require_share_visible
-from app.v1.document_helpers import content_is_gone
+from app.v1.document_helpers import (
+    content_gone_410,
+    content_is_gone,
+    guard_content_not_gone,
+    share_gone_now,
+)
 from core.encryption import (
     _b64decode,
     _b64encode,
@@ -265,12 +270,29 @@ async def encrypt_share(
         "content_text": None,  # Clear searchable plaintext
         "file_size": len(result.ciphertext),  # the row matches its object (PR 3)
     }
-    await asyncio.to_thread(
-        lambda: client.table("shares")
-        .update(update_data)
-        .eq("id", row["id"])
-        .execute()
-    )
+    # The write also requires the row not gone: the object write above races
+    # the retire like every other writer's (security review finding 2) — on a
+    # tombstone the update matches nothing and the ciphertext comes back down.
+    cond = client.table("shares").update(update_data).eq("id", row["id"])
+    cond = guard_content_not_gone(cond)
+    try:
+        updated = await asyncio.to_thread(cond.execute)
+    except Exception as exc:
+        logger.error("Failed to update share slug=%s: %s", slug, exc)
+        raise HTTPException(status_code=500, detail="Failed to update share") from exc
+    if not (updated.data or []):
+        if await share_gone_now(client, slug):
+            try:
+                await asyncio.to_thread(
+                    lambda: client.storage.from_(bucket).remove([storage_path])
+                )
+            except Exception:
+                logger.warning(
+                    "Failed to remove the raced object of slug=%s", slug, exc_info=True
+                )
+            raise content_gone_410()
+        from app.public.versions import _share_state_conflict
+        raise _share_state_conflict()
 
     # Build share URL
     from core.config import settings
@@ -393,12 +415,29 @@ async def reencrypt_share(
         "password_hash": hash_password(body.new_password),
         "file_size": len(result.ciphertext),  # the row matches its object (PR 3)
     }
-    await asyncio.to_thread(
-        lambda: client.table("shares")
-        .update(update_data)
-        .eq("id", row["id"])
-        .execute()
-    )
+    # The write also requires the row not gone: the object write above races
+    # the retire like every other writer's (security review finding 2) — on a
+    # tombstone the update matches nothing and the ciphertext comes back down.
+    cond = client.table("shares").update(update_data).eq("id", row["id"])
+    cond = guard_content_not_gone(cond)
+    try:
+        updated = await asyncio.to_thread(cond.execute)
+    except Exception as exc:
+        logger.error("Failed to update share slug=%s: %s", slug, exc)
+        raise HTTPException(status_code=500, detail="Failed to update share") from exc
+    if not (updated.data or []):
+        if await share_gone_now(client, slug):
+            try:
+                await asyncio.to_thread(
+                    lambda: client.storage.from_(bucket).remove([storage_path])
+                )
+            except Exception:
+                logger.warning(
+                    "Failed to remove the raced object of slug=%s", slug, exc_info=True
+                )
+            raise content_gone_410()
+        from app.public.versions import _share_state_conflict
+        raise _share_state_conflict()
 
     from core.config import settings
     share_url = f"{settings.frontend_url}/s/{slug}"

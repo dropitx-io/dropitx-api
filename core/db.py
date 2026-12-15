@@ -322,6 +322,9 @@ class QueryBuilder:
         self._op: str = "select"
         self._columns: str = "*"
         self._filters: list[tuple[str, str, Any, bool]] = []  # (col, op, val, negated)
+        # PostgREST or-groups: ("col.op.val,col.op.val") — the group's conditions
+        # OR together; the group ANDs with the other filters and or-groups.
+        self._or_groups: list[tuple[list[tuple[str, str, Any]], bool]] = []
         self._negate_next = False
         self._order_by: tuple[str, str] | None = None
         self._limit_val: int | None = None
@@ -411,6 +414,61 @@ class QueryBuilder:
     def overlaps(self, col: str, val: Any) -> "QueryBuilder":
         return self._add_filter(col, "&&", val)
 
+    # Values accepted inside an or_() condition: null -> None (with is: IS NULL),
+    # true/false -> booleans, integer-looking -> int, anything else verbatim.
+    _OR_SCALAR_OPS = frozenset({"eq", "neq", "gt", "gte", "lt", "lte", "is"})
+
+    @staticmethod
+    def _parse_or_value(token: str) -> Any:
+        if token == "null":
+            return None
+        if token == "true":
+            return True
+        if token == "false":
+            return False
+        try:
+            return int(token)
+        except ValueError:
+            return token
+
+    def or_(self, conditions: str) -> "QueryBuilder":
+        """PostgREST or-filter, as supabase-py's ``.or_``: a comma-separated
+        ``col.op.val`` list whose conditions OR together, while the group
+        itself ANDs with every other filter on the query. Supported ops are
+        the scalar comparisons (eq, neq, gt, gte, lt, lte, is)."""
+        group: list[tuple[str, str, Any]] = []
+        for raw in conditions.split(","):
+            piece = raw.strip()
+            try:
+                col, op, value_text = piece.split(".", 2)
+            except ValueError as exc:
+                raise ValueError(f"or_ needs col.op.val conditions, got {piece!r}") from exc
+            if op not in self._OR_SCALAR_OPS:
+                raise ValueError(f"or_ does not support the {op!r} operator")
+            group.append((col, op, self._parse_or_value(value_text)))
+        self._or_groups.append((group, self._negate_next))
+        self._negate_next = False
+        return self
+
+    @staticmethod
+    def _or_group_sql(group: list[tuple[str, str, Any]], params: list, idx: int) -> str:
+        """One or-group as SQL; consumes params from the shared list."""
+        sql_ops = {"eq": "=", "neq": "!=", "gt": ">", "gte": ">=", "lt": "<", "lte": "<="}
+        parts: list[str] = []
+        for col, op, val in group:
+            _identifier(col)
+            if op == "is":
+                if val is None:
+                    parts.append(f"{col} IS NULL")
+                    continue
+                if isinstance(val, bool):
+                    parts.append(f"{col} IS {'TRUE' if val else 'FALSE'}")
+                    continue
+            params.append(val)
+            parts.append(f"{col} {sql_ops[op]} ${idx}")
+            idx += 1
+        return "(" + " OR ".join(parts) + ")"
+
     # --- Pagination / ordering ---
     def order(self, col: str, desc: bool = False, foreign_table: str | None = None) -> "QueryBuilder":
         self._order_by = (col, "DESC" if desc else "ASC"); return self
@@ -428,7 +486,7 @@ class QueryBuilder:
 
     # --- Build WHERE clause ---
     def _build_where(self, param_offset: int = 0) -> tuple[str, list]:
-        if not self._filters:
+        if not self._filters and not self._or_groups:
             return "", []
 
         parts: list[str] = []
@@ -462,6 +520,12 @@ class QueryBuilder:
             # NOT (...) follows SQL three-valued logic, as PostgREST's not.<op> does:
             # rows where the column is NULL are not returned by a negated comparison.
             parts.append(f"NOT ({clause})" if negated else clause)
+
+        for group, negated in self._or_groups:
+            before = len(params)
+            group_sql = self._or_group_sql(group, params, idx + 1)
+            idx += len(params) - before  # the slots this group consumed
+            parts.append(f"NOT ({group_sql})" if negated else group_sql)
 
         return " WHERE " + " AND ".join(parts), params
 

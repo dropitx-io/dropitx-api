@@ -108,7 +108,7 @@ def test_restoring_an_encrypted_version_onto_a_plain_share_removes_the_plain_his
         for key in bucket.list(prefix=f"shares/{slug}"):
             assert CANARY.encode() not in bucket.download(key)
     # the plain live key and its thumbnail are gone
-    assert html.list(prefix=f"shares/{slug}") == [f"shares/{slug}.dxe"]
+    assert html.list(prefix=f"shares/{slug}") == [row["storage_path"]]
     assert seed.db.storage.from_("shares").list(prefix=f"shares/{slug}") == []
     assert object_bytes(html, thumb) is None
 
@@ -464,7 +464,7 @@ def test_an_encrypted_update_losing_a_turn_off_race_answers_409_and_leaves_nothi
     original_upload_container = e2ee_module._upload_container
     raced = {"done": False}
 
-    async def upload_container_after_turnoff(slug_, container_):
+    async def upload_container_after_turnoff(path_, container_):
         if not raced["done"]:
             raced["done"] = True
             # The turn-off runs to completion BEFORE this request's container
@@ -476,7 +476,7 @@ def test_an_encrypted_update_losing_a_turn_off_race_answers_409_and_leaves_nothi
                 headers=unique_ip(),
             )
             assert r.status_code == 200, r.text
-        await original_upload_container(slug_, container_)
+        await original_upload_container(path_, container_)
 
     monkeypatch.setattr(e2ee_module, "_upload_container", upload_container_after_turnoff)
     lost = client.put(
@@ -508,14 +508,18 @@ def test_an_encrypted_update_losing_a_turn_off_race_answers_409_and_leaves_nothi
     assert html.download(snap).startswith(b"DXE1")
 
 
-def test_a_turn_off_landing_after_a_completed_encrypted_update_still_wins(client, seed, monkeypatch):
-    """U2: the encrypted update completes first, then the turn-off's row
-    write lands — the turn-off's guard is satisfied (the update left
-    enc_version and storage_path unchanged), so the turn-off wins and the
-    update's just-uploaded container goes down with the row's retired object.
-    This is today's behaviour, measured on the base commit (the turn-off's
-    guard checks enc_version only, which an encrypted-to-encrypted update
-    does not change); the test pins it so the new guard cannot change it."""
+def test_a_turn_off_landing_after_a_completed_encrypted_update_loses(client, seed, monkeypatch):
+    """U2, rewritten for one key per write: the encrypted update completes
+    first, then the turn-off's row write lands — the turn-off loses with 409,
+    because the update moved storage_path to its own fresh key. Its snapshot
+    row and its plain upload are taken down; one version row and exactly one
+    live key remain, and the update's page still reads. (On the base the
+    turn-off's guard checked enc_version only, which an encrypted update
+    never changed, so the turn-off won and two snapshots of one history
+    stayed; one key per write makes the storage_path guard safe in every
+    order, so the turn-off now loses instead — see K8.)
+    Mutation: the turn-off's storage_path guard clause removed → fails
+    (the turn-off would answer 200 and two version rows would remain)."""
     owner = seed.user()
     act_as(owner)
     slug = post_encrypted(client)["slug"]
@@ -548,19 +552,23 @@ def test_a_turn_off_landing_after_a_completed_encrypted_update_still_wins(client
         headers=unique_ip(),
     )
     monkeypatch.undo()
-    assert turnoff.status_code == 200, turnoff.text
+    assert turnoff.status_code == 409
+    assert turnoff.json()["detail"]["code"] == "share_state_conflict"
 
     row = row_of(seed, slug)
-    assert row["enc_version"] is None
-    assert "turned off" in row["content_text"]
+    assert row["enc_version"] == 1
+    assert row["dek_wrapped_owner"] == dek
     read = client.get(f"/api/shares/{slug}/content", headers=unique_ip())
     assert read.status_code == 200, read.text
-    assert "turned off" in read.json()["content"]
-    # the update's container went down with the retired object
+    assert base64.b64decode(read.json()["content"]) == container
+    # exactly the row's key is left under the live keys in either bucket
     html = seed.db.storage.from_("html-files")
-    assert html.list(prefix=f"shares/{slug}") == [f"shares/{slug}.html"]
+    assert html.list(prefix=f"shares/{slug}") == [row["storage_path"]]
     assert seed.db.storage.from_("shares").list(prefix=f"shares/{slug}") == []
-    # both encrypted snapshots (the turn-off's and the update's) survive
+    # one version row remains (the update's snapshot); the turn-off's
+    # snapshot row was discarded with its 409
     versions = seed.db.table("share_versions").select("*").eq("share_slug", slug).execute().data
-    assert len(versions) == 2
+    assert len(versions) == 1
     assert all(v["enc_version"] == 1 for v in versions)
+    assert versions[0]["storage_path"] == f"versions/{slug}/{versions[0]['version_num']}.dxe"
+    assert html.download(versions[0]["storage_path"]).startswith(b"DXE1")
