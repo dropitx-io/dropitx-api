@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 import os
 import uuid
 
@@ -21,18 +22,34 @@ from tests.test_e2ee import make_container, row_of
 
 CANARY = f"DXE1LOG-{uuid.uuid4().hex}"
 
+# The attributes every LogRecord carries; anything else on a record is an
+# `extra` field a handler passed to the logger.
+_RECORD_ATTRS = frozenset(
+    logging.LogRecord("n", 0, "p", 1, "m", None, None).__dict__
+) | {"message", "asctime"}
+
 
 def b64url(raw: bytes) -> str:
     return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
 
 
 def _all_log_text(caplog) -> str:
-    """The server's own log records (app.*, core.*). httpx/botocore/asyncio
-    records belong to the test process's client, not to any server handler."""
+    """The server's own log records (app.*, core.*): the formatted message, any
+    `extra` field the record carries, and a formatted exception if attached —
+    a leak in any of the three counts. httpx/botocore/asyncio records belong
+    to the test process's client, not to any server handler."""
     server = ("app", "core", "uvicorn")
-    return "\n".join(
-        r.getMessage() for r in caplog.records if r.name.split(".")[0] in server
-    )
+    parts = []
+    for r in caplog.records:
+        if r.name.split(".")[0] not in server:
+            continue
+        parts.append(r.getMessage())
+        parts.extend(
+            str(v) for k, v in r.__dict__.items() if k not in _RECORD_ATTRS
+        )
+        if r.exc_text:
+            parts.append(r.exc_text)
+    return "\n".join(parts)
 
 
 def test_encrypted_endpoints_log_no_request_fields(client, seed, caplog):
@@ -111,6 +128,38 @@ def test_account_key_endpoints_log_no_request_fields(client, seed, caplog):
         assert rejected.status_code == 400
 
     assert CANARY not in _all_log_text(caplog)
+
+
+def test_account_key_values_never_reach_the_debug_log(client, seed, caplog):
+    """N1: the data layer logs UPDATE parameters at DEBUG — an account-key
+    replace must never write the salt or either wrap to any record."""
+    act_as(seed.user())
+    salt = b64url(os.urandom(16))
+    mk_wrapped_pass = b64url(os.urandom(60))
+    mk_wrapped_recovery = b64url(os.urandom(60))
+    body = {
+        "v": 1,
+        "kdf": {"id": "PBKDF2-SHA256", "iterations": 600_000},
+        "salt": salt,
+        "mk_wrapped_pass": mk_wrapped_pass,
+        "mk_wrapped_recovery": mk_wrapped_recovery,
+    }
+
+    with caplog.at_level("DEBUG"):
+        created = client.put("/api/account/key", json=body, headers=unique_ip())
+        assert created.status_code == 201, created.text
+        replaced_salt = b64url(os.urandom(16))
+        replaced = client.put(
+            "/api/account/key",
+            json={**body, "salt": replaced_salt, "prev_updated_at": created.json()["updated_at"]},
+            headers=unique_ip(),
+        )
+        assert replaced.status_code == 200, replaced.text
+
+    # DEBUG was on and the account_keys queries did run.
+    assert "account_keys" in _all_log_text(caplog)
+    for secret in (salt, mk_wrapped_pass, mk_wrapped_recovery, replaced_salt):
+        assert secret not in _all_log_text(caplog), "key material leaked into the log"
 
 
 def test_plain_to_encrypted_transition_logs_no_plaintext(client, seed, caplog):

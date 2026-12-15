@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import logging
+import re
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -64,7 +65,11 @@ class AccountIdentity:
 
 
 def _identity_dependency(scope: str):
-    """JWT session first; an API key with `scope` otherwise; 401 with neither."""
+    """JWT session first; a personal API key with `scope` otherwise; 401 with
+    neither. A team key is refused: its `user_id` is the key creator's, so a
+    holder could otherwise read the creator's salt and wraps, replace the
+    creator's account key, or encrypt (and so wipe the history of) the
+    creator's shares."""
 
     async def dependency(
         request: Request,
@@ -73,6 +78,14 @@ def _identity_dependency(scope: str):
         if user is not None:
             return AccountIdentity(user.id, None)
         auth = await get_api_key(request)
+        if auth.team_id is not None:
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "code": "team_key_not_allowed",
+                    "message": "Team keys cannot use the account-key or encrypted-item endpoints; use a personal key or a session",
+                },
+            )
         ensure_scope(auth, scope)
         return AccountIdentity(auth.user_id, auth)
 
@@ -193,6 +206,9 @@ def _same_timestamp(value: Any, current: Any) -> bool:
     return parsed == current
 
 
+_NO_STORE_HEADERS = {"Cache-Control": "no-store"}
+
+
 @account_router.get("/account/key", tags=["Account key"])
 async def get_account_key(
     identity: AccountIdentity = Depends(identity_reader),
@@ -200,7 +216,8 @@ async def get_account_key(
     row = await _fetch_account_key(get_admin_client(), identity.user_id)
     if row is None:
         raise HTTPException(status_code=404, detail={"code": "account_key_missing"})
-    return _account_key_payload(row)
+    # The payload is the account's key material: no cache may ever hold it.
+    return JSONResponse(content=_account_key_payload(row), headers=_NO_STORE_HEADERS)
 
 
 @account_router.put("/account/key", tags=["Account key"])
@@ -242,7 +259,11 @@ async def put_account_key(
                 ) from None
             raise
         logger.info("account key created user_id=%s", identity.user_id)
-        return JSONResponse(status_code=201, content=_account_key_payload(created.data[0]))
+        return JSONResponse(
+            status_code=201,
+            content=_account_key_payload(created.data[0]),
+            headers=_NO_STORE_HEADERS,
+        )
 
     prev = body.get("prev_updated_at")
     if prev is None or not _same_timestamp(prev, existing.get("updated_at")):
@@ -264,7 +285,7 @@ async def put_account_key(
     row = await _fetch_account_key(client, identity.user_id)
     if row is None:  # unreachable: the swap above just updated this row
         raise HTTPException(status_code=500, detail="Account key replaced but not found")
-    return _account_key_payload(row)
+    return JSONResponse(content=_account_key_payload(row), headers=_NO_STORE_HEADERS)
 
 
 # ---------------------------------------------------------------------------
@@ -299,6 +320,11 @@ def apply_encrypted_row_fields(
         "encrypted": True,
         "enc_version": 1,
         "dek_wrapped_owner": dek_wrapped_owner,
+        # Readers and deleters pick the bucket from `source`; the container lives
+        # in html-files, so every encrypted row must resolve there — an api
+        # document's plain object sits in the shares bucket and would otherwise
+        # survive the transition (security review B1).
+        "source": "editor",
         "title": None,
         "content": None,
         "content_html": None,
@@ -320,6 +346,31 @@ def apply_encrypted_row_fields(
 
 def _container_storage_path(slug: str) -> str:
     return f"shares/{slug}.dxe"
+
+
+_CUSTOM_SLUG_RE = re.compile(r"^[a-z0-9-]+$")
+
+
+def _validate_custom_slug(custom_slug: str | None) -> str | None:
+    """A slug is a URL path segment: lowercase letters, digits and hyphens only."""
+    if custom_slug is None:
+        return None
+    if not custom_slug or len(custom_slug) > 100 or not _CUSTOM_SLUG_RE.fullmatch(custom_slug):
+        raise _bad(
+            "invalid_slug",
+            "custom_slug must be 1-100 characters of a-z, 0-9 and '-'",
+        )
+    return custom_slug
+
+
+def _validate_password(password: str | None) -> str | None:
+    """bcrypt refuses passwords longer than 72 bytes; refuse here with a stable
+    400, before anything is stored, instead of a 500 after the upload."""
+    if password is None:
+        return None
+    if not password or len(password.encode("utf-8")) > 72:
+        raise _bad("invalid_password", "password must be 1 to 72 UTF-8 bytes")
+    return password
 
 
 async def _read_container(file) -> bytes:
@@ -397,23 +448,18 @@ async def create_encrypted_share(
     if not rate.success:
         raise rate_limit_exceeded(rate)
 
+    # Validate everything before anything is stored.
+    password = _validate_password(password)
+    _validate_custom_slug(custom_slug)
     container = await _read_container(file)
     dek = _validate_dek_wrapped_owner(dek_wrapped_owner)
-    if custom_slug and len(custom_slug) > 100:
-        raise _bad("invalid_slug", "custom_slug must be at most 100 characters")
 
     if custom_slug:
         slug = await _resolve_custom_slug(custom_slug)
     else:
         slug = generate_slug()
 
-    storage_path = _container_storage_path(slug)
     client = get_admin_client()
-    try:
-        await _upload_container(slug, container)
-    except Exception as exc:
-        logger.error("Storage upload failed for slug=%s: %s", slug, exc)
-        raise HTTPException(status_code=500, detail="Failed to upload content") from exc
 
     row: dict = {
         "slug": slug,
@@ -431,20 +477,33 @@ async def create_encrypted_share(
     if password:
         row["password_hash"] = hash_password(password)
 
+    # The row goes first: its unique slug is the atomic claim on the name, so a
+    # lost race can never overwrite another share's object (the upload would
+    # have — upsert before insert was the review's N5). If the insert fails,
+    # nothing was uploaded and there is nothing to clean up.
     try:
-        await asyncio.to_thread(
+        created = await asyncio.to_thread(
             lambda: client.table("shares").insert(row).execute()
         )
     except Exception as exc:
         logger.error("DB insert failed for slug=%s: %s", slug, exc)
-        # Compensating transaction: remove the uploaded container
-        try:
-            await asyncio.to_thread(
-                lambda: client.storage.from_("html-files").remove([storage_path])
-            )
-        except Exception:
-            logger.warning("Failed to cleanup container path=%s", storage_path, exc_info=True)
         raise HTTPException(status_code=500, detail="Failed to save share") from exc
+
+    try:
+        await _upload_container(slug, container)
+    except Exception as exc:
+        logger.error("Storage upload failed for slug=%s: %s", slug, exc)
+        # The claim row exists but has no container: remove the row, never any
+        # object (this slug's object belongs to this row alone).
+        claim_id = (created.data or [{}])[0].get("id")
+        if claim_id:
+            try:
+                await asyncio.to_thread(
+                    lambda: client.table("shares").delete().eq("id", claim_id).execute()
+                )
+            except Exception:
+                logger.warning("Failed to remove the claim row of slug=%s", slug, exc_info=True)
+        raise HTTPException(status_code=500, detail="Failed to upload content") from exc
 
     logger.info("encrypted share created slug=%s size=%d", slug, len(container))
     return {
@@ -590,11 +649,18 @@ async def _transition_plain_to_encrypted(
     completes the work:
 
     1. the new container lands in the bucket (its own key);
-    2. every plain object is removed strictly — a failure here answers 500
-       with the share row untouched and the just-uploaded container dropped,
-       so the share is exactly as it was;
+    2. every plain object is removed strictly — from the bucket the plain row's
+       readers used (`bucket_for(existing)`: html-files for upload/editor, the
+       shares bucket for api documents) and, because version snapshots always
+       land in html-files, from that bucket too; a missing key is a no-op. A
+       failure here answers 500 with the share row untouched and the
+       just-uploaded container dropped, so the share is exactly as it was;
     3. the version rows go, then the revision rows, and only then the share
-       row: the last write is what turns the share encrypted.
+       row: the last write is what turns the share encrypted (and points its
+       readers at html-files via `source`);
+    4. the plain keys are swept a second time: a plain publish racing the
+       transition can have re-created the object between steps 2 and 3. Best
+       effort — the row never points at those keys again.
 
     Between 2 and 3 the row still says plain (with its objects already gone) —
     a state only an interrupted run leaves behind, and a retry re-runs the
@@ -627,10 +693,16 @@ async def _transition_plain_to_encrypted(
     from core.thumbnail import thumbnail_key
     removal = list(dict.fromkeys(plain_paths + [thumbnail_key(p) for p in plain_paths]))
 
+    from app.v1.document_helpers import bucket_for
+    plain_bucket = bucket_for(existing)
+    sweep_buckets = list(dict.fromkeys([plain_bucket, "html-files"]))
+
     try:
-        await asyncio.to_thread(
-            lambda: client.storage.from_("html-files").remove(removal)
-        )
+        if removal:
+            for bucket in sweep_buckets:
+                await asyncio.to_thread(
+                    lambda b=bucket: client.storage.from_(b).remove(removal)
+                )
     except Exception as exc:
         logger.error("Failed to retire plain objects of slug=%s: %s", slug, exc)
         # Leave the share exactly as it was: drop the container we just uploaded.
@@ -654,4 +726,17 @@ async def _transition_plain_to_encrypted(
     await asyncio.to_thread(
         lambda: client.table("shares").update(update).eq("id", share_id).execute()
     )
+
+    # Step 4: sweep again now that the row is encrypted — a plain publish that
+    # raced the transition may have re-created the object after step 2.
+    if plain_paths:
+        try:
+            for bucket in sweep_buckets:
+                await asyncio.to_thread(
+                    lambda b=bucket: client.storage.from_(b).remove(plain_paths)
+                )
+        except Exception:
+            logger.warning(
+                "Post-transition sweep of plain keys failed slug=%s", slug, exc_info=True
+            )
     return update

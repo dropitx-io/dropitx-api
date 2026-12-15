@@ -233,6 +233,9 @@ async def list_share_files(
         raise HTTPException(status_code=404, detail="Share not found")
 
     share = share_resp.data[0]
+    # Visibility first, so a stranger reads the same 404 a private plain share
+    # gives — the encrypted 409 would set an encrypted share apart.
+    require_share_visible(share, user)
     if share.get("enc_version") is not None:
         # An encrypted share has exactly one opaque member (its container);
         # its member-file list would be a lie, so it does not exist.
@@ -243,7 +246,6 @@ async def list_share_files(
                 "message": "An encrypted share has no member-file list",
             },
         )
-    require_share_visible(share, user)
 
     # Get files (storage_path is internal and not part of the listing)
     files_resp = await asyncio.to_thread(

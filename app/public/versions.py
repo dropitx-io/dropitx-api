@@ -220,6 +220,15 @@ async def restore_version(
     restored_storage_path = version_row.get("storage_path")
     restored_enc = version_row.get("enc_version")
     share_storage_path = share_row.get("storage_path") or f"shares/{slug}.html"
+    # A plain version restored onto an encrypted row must give the share its
+    # plain identity back: the live object becomes shares/<slug>.html with the
+    # plain type and filename, not HTML under the container's .dxe key
+    # (security review S1).
+    restoring_plain_onto_encrypted = (
+        share_row.get("enc_version") is not None and restored_enc is None
+    )
+    if restoring_plain_onto_encrypted:
+        share_storage_path = f"shares/{slug}.html"
 
     # Versions saved before snapshots existed point at the live object: nothing to restore from.
     if not restored_storage_path or restored_storage_path == share_storage_path:
@@ -274,6 +283,12 @@ async def restore_version(
         update_data["dek_wrapped_owner"] = None
         if restored_content_text is not None:
             update_data["content_text"] = restored_content_text
+        if restoring_plain_onto_encrypted:
+            # Plain identity again: the object the row points at, its type and
+            # its filename come from the plain version (security review S1).
+            update_data["storage_path"] = share_storage_path
+            update_data["mime_type"] = "text/html"
+            update_data["filename"] = f"{slug}.html"
 
     try:
         await asyncio.to_thread(

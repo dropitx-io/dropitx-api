@@ -355,6 +355,11 @@ async def update_publish(
         update_data["dek_wrapped_owner"] = None
         update_data["mime_type"] = mime_type
         update_data["filename"] = f"{slug}.html"
+        # Point the row at the plain object written above; the container it
+        # pointed at is removed below (security review S1: a stale .dxe
+        # storage_path left the page unreadable and made a later re-encrypt
+        # remove the wrong object).
+        update_data["storage_path"] = storage_path
     if body.title is not None:
         update_data["title"] = body.title
     if body.is_private is not None:

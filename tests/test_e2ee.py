@@ -14,7 +14,9 @@ import math
 import os
 import uuid
 
+import pytest
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from fastapi.exceptions import HTTPException
 
 from tests.conftest import act_as, unique_ip
 
@@ -762,3 +764,429 @@ def test_v1_access_grant_works_on_an_encrypted_private_share(client, seed):
 
     # The grant writes share_access only: the encrypted row is untouched.
     assert row_of(seed, slug) == before
+
+
+# ---------------------------------------------------------------------------
+# Security review of 526260f (Shugo): B1, S1, S2, S3 and the notes
+# ---------------------------------------------------------------------------
+
+def _post_encrypted(client, data=None):
+    return client.post(
+        "/api/encrypted",
+        files={"file": ("item.dxe", make_container()[0], "application/octet-stream")},
+        data={"dek_wrapped_owner": b64url(os.urandom(60)), **(data or {})},
+        headers=unique_ip(),
+    )
+
+
+def test_encrypting_a_v1_document_leaves_no_plain_object_in_any_bucket(client, seed):
+    """B1: an api document's plaintext lives in the shares bucket; the
+    transition must remove it there and leave a readable encrypted row."""
+    owner = seed.user()
+    act_as(owner)
+    _v1_personal_key(seed, owner)
+    created = client.post(
+        "/api/v1/documents",
+        json={"content": f"# api doc {CANARY}\nbody\n", "filename": "doc.md", "is_private": False},
+    )
+    assert created.status_code == 201, created.text
+    slug = created.json()["slug"]
+    share = seed.adopt(slug)
+    plain_path = share["storage_path"]
+    assert plain_path.startswith(f"{owner.id}/")
+
+    shares_bucket = seed.db.storage.from_("shares")
+    html_bucket = seed.db.storage.from_("html-files")
+    assert plain_path in shares_bucket.list(prefix=f"{owner.id}/")
+
+    container, dek = make_container()
+    act_as(owner)
+    resp = client.put(
+        f"/api/encrypted/{slug}",
+        files={"file": ("item.dxe", container, "application/octet-stream")},
+        data={"dek_wrapped_owner": dek},
+        headers=unique_ip(),
+    )
+    assert resp.status_code == 200, resp.text
+
+    row = row_of(seed, slug)
+    assert row["source"] == "editor"
+    assert row["enc_version"] == 1
+
+    # The listing of the shares bucket for this owner: the plain key is gone.
+    remaining = shares_bucket.list(prefix=f"{owner.id}/")
+    assert plain_path not in remaining, remaining
+    for key in remaining:
+        assert CANARY.encode() not in shares_bucket.download(key)
+    # No version snapshot either, in either bucket.
+    assert shares_bucket.list(prefix=f"versions/{slug}/") == []
+    assert html_bucket.list(prefix=f"versions/{slug}/") == []
+    assert html_bucket.list(prefix=f"shares/{slug}") == [f"shares/{slug}.dxe"]
+    assert CANARY not in row_json(seed, slug)
+
+    # The content route serves the container from html-files.
+    content = client.get(f"/api/shares/{slug}/content", headers=unique_ip()).json()
+    assert content["encoding"] == "base64"
+    assert base64.b64decode(content["content"]) == container
+
+    # A later v1 DELETE leaves nothing in either bucket (act_as cleared the
+    # API-key override above, so it is applied again here).
+    _v1_personal_key(seed, owner)
+    assert client.delete(f"/api/v1/documents/{slug}").status_code == 204
+    assert shares_bucket.list(prefix=f"{owner.id}/") == []
+    assert html_bucket.list(prefix=f"shares/{slug}") == []
+    assert seed.db.table("shares").select("id").eq("slug", slug).execute().data == []
+
+
+def test_turning_encryption_off_and_reencrypting_keeps_the_page_readable(client, seed):
+    """S1: the turn-off update repoints storage_path at the plain object."""
+    owner = seed.user()
+    act_as(owner)
+    published = client.post(
+        "/api/publish", json={"content": f"<p>plain {CANARY}</p>"}, headers=unique_ip()
+    )
+    slug = published.json()["slug"]
+    seed.adopt(slug)
+    container, dek = make_container()
+    assert client.put(
+        f"/api/encrypted/{slug}",
+        files={"file": ("item.dxe", container, "application/octet-stream")},
+        data={"dek_wrapped_owner": dek},
+        headers=unique_ip(),
+    ).status_code == 200
+
+    off = client.put(
+        f"/api/publish/{slug}",
+        json={"content": "<p>plain again</p>", "encrypted": False},
+        headers=unique_ip(),
+    )
+    assert off.status_code == 200, off.text
+    row = row_of(seed, slug)
+    assert row["enc_version"] is None
+    assert row["storage_path"] == f"shares/{slug}.html"
+    assert row["mime_type"] == "text/html"
+
+    read = client.get(f"/api/shares/{slug}/content", headers=unique_ip())
+    assert read.status_code == 200, read.text
+    body = read.json()
+    plain_back = (
+        base64.b64decode(body["content"]).decode()
+        if body.get("encoding") == "base64"
+        else body["content"]
+    )
+    assert "plain again" in plain_back
+
+    # A re-encrypt must not remove the container it just uploaded.
+    again, dek2 = make_container()
+    reenc = client.put(
+        f"/api/encrypted/{slug}",
+        files={"file": ("item.dxe", again, "application/octet-stream")},
+        data={"dek_wrapped_owner": dek2},
+        headers=unique_ip(),
+    )
+    assert reenc.status_code == 200, reenc.text
+    content = client.get(f"/api/shares/{slug}/content", headers=unique_ip()).json()
+    assert base64.b64decode(content["content"]) == again
+    assert CANARY not in row_json(seed, slug)
+
+
+def test_restoring_a_plain_version_onto_an_encrypted_row_gives_the_plain_identity_back(client, seed):
+    """S1: mime_type, filename and storage_path reset from the plain version."""
+    owner = seed.user()
+    act_as(owner)
+    published = client.post("/api/publish", json={"content": "<p>v1</p>"}, headers=unique_ip())
+    slug = published.json()["slug"]
+    seed.adopt(slug)
+    container, dek = make_container()
+    assert client.put(
+        f"/api/encrypted/{slug}",
+        files={"file": ("item.dxe", container, "application/octet-stream")},
+        data={"dek_wrapped_owner": dek},
+        headers=unique_ip(),
+    ).status_code == 200
+
+    # A plain version snapshot on the encrypted row (the API cannot create one:
+    # the transition deletes versions, so it is seeded directly).
+    version_path = f"versions/{slug}/1.html"
+    html_bucket = seed.db.storage.from_("html-files")
+    html_bucket.upload(
+        version_path, b"<p>restored plain</p>", file_options={"content-type": "text/html"}
+    )
+    seed.objects.append(version_path)
+    seed.db.table("share_versions").insert({
+        "share_slug": slug,
+        "content_text": "restored plain",
+        "storage_path": version_path,
+        "version_num": 1,
+    }).execute()
+
+    restored = client.post(f"/api/shares/{slug}/versions/1/restore", headers=unique_ip())
+    assert restored.status_code == 200, restored.text
+
+    row = row_of(seed, slug)
+    assert row["enc_version"] is None
+    assert row["storage_path"] == f"shares/{slug}.html"
+    assert row["mime_type"] == "text/html"
+    assert row["filename"] == f"{slug}.html"
+    assert row["content_text"] == "restored plain"
+    read = client.get(f"/api/shares/{slug}/content", headers=unique_ip())
+    assert read.status_code == 200, read.text
+
+
+def test_team_keys_are_refused_on_the_account_key_and_encrypted_endpoints(client, seed):
+    """S2: a team key acts as its creator; the endpoints refuse it with 403."""
+    creator = seed.user()
+    act_as(creator)
+    slug = post_encrypted(client)["slug"]
+    seed.adopt(slug)
+    before = row_of(seed, slug)
+
+    from app.dependencies import get_api_key
+    from app.main import app
+    # A real team key: `_identity_dependency` calls `get_api_key` directly, so a
+    # dependency override would be bypassed. `teams` is seeded by hand (this
+    # Seed helper has no team-without-share path) and removed with the key in
+    # FK order at the end.
+    team = seed.db.table("teams").insert({
+        "name": "Team S2",
+        "slug": f"t-{uuid.uuid4().hex[:10]}",
+        "owner_id": creator.id,
+    }).execute().data[0]
+    seed.db.table("team_members").insert({
+        "team_id": team["id"], "user_id": creator.id, "role": "owner",
+    }).execute()
+    team_raw = seed.api_key(creator, "team", team_id=team["id"])
+    act_as(None)
+    auth = {"Authorization": f"Bearer {team_raw}"}
+
+    got = client.get("/api/account/key", headers={**auth, **unique_ip()})
+    assert got.status_code == 403
+    assert got.json()["detail"]["code"] == "team_key_not_allowed"
+
+    body = {
+        "v": 1,
+        "kdf": {"id": "PBKDF2-SHA256", "iterations": 600_000},
+        "salt": b64url(os.urandom(16)),
+        "mk_wrapped_pass": b64url(os.urandom(60)),
+        "mk_wrapped_recovery": b64url(os.urandom(60)),
+    }
+    put = client.put("/api/account/key", json=body, headers={**auth, **unique_ip()})
+    assert put.status_code == 403
+    assert put.json()["detail"]["code"] == "team_key_not_allowed"
+    assert seed.db.table("account_keys").select("*").eq("user_id", creator.id).execute().data == []
+
+    enc = client.put(
+        f"/api/encrypted/{slug}",
+        files={"file": ("item.dxe", make_container()[0], "application/octet-stream")},
+        data={"dek_wrapped_owner": b64url(os.urandom(60))},
+        headers={**auth, **unique_ip()},
+    )
+    assert enc.status_code == 403
+    assert enc.json()["detail"]["code"] == "team_key_not_allowed"
+    assert row_of(seed, slug) == before
+
+    # Teardown in FK order: the team key, its membership, then the team
+    # (Seed.cleanup deletes teams before the user cascade removes api_keys).
+    seed.db.table("api_keys").delete().eq("team_id", team["id"]).execute()
+    seed.db.table("team_members").delete().eq("team_id", team["id"]).execute()
+    seed.db.table("teams").delete().eq("id", team["id"]).execute()
+
+
+def test_a_stranger_gets_404_on_the_files_route_of_a_private_encrypted_share(client, seed):
+    """S3: visibility first, so a private encrypted share is not distinguishable."""
+    owner = seed.user()
+    act_as(owner)
+    slug = post_encrypted(client, is_private=True)["slug"]
+    seed.adopt(slug)
+    plain = client.post("/api/publish", json={"content": "<p>x</p>"}, headers=unique_ip()).json()["slug"]
+    seed.adopt(plain)
+    seed.db.table("shares").update({"is_private": True}).eq("slug", plain).execute()
+
+    act_as(None)
+    encrypted_status = client.get(f"/api/shares/{slug}/files", headers=unique_ip()).status_code
+    plain_status = client.get(f"/api/shares/{plain}/files", headers=unique_ip()).status_code
+    assert encrypted_status == 404 == plain_status
+
+    # The owner still reads the encrypted 409.
+    act_as(owner)
+    assert client.get(f"/api/shares/{slug}/files", headers=unique_ip()).status_code == 409
+
+
+def test_a_failed_upload_after_the_insert_leaves_no_row_and_no_object(client, seed, monkeypatch):
+    """N5: the row is the claim; a failed upload removes the row, never an object."""
+    owner = seed.user()
+    act_as(owner)
+
+    async def broken_upload(slug, container):
+        raise RuntimeError("storage unavailable")
+
+    monkeypatch.setattr("app.internal.e2ee._upload_container", broken_upload)
+    resp = _post_encrypted(client, {"custom_slug": "qa-n5-failed-upload"})
+    assert resp.status_code == 500
+
+    assert seed.db.table("shares").select("id").eq("slug", "qa-n5-failed-upload").execute().data == []
+    assert seed.db.storage.from_("html-files").list(prefix="shares/qa-n5-failed-upload") == []
+    assert seed.db.storage.from_("shares").list(prefix="shares/qa-n5-failed-upload") == []
+
+
+def test_a_taken_custom_slug_leaves_the_existing_share_object_untouched(client, seed):
+    """N5: a lost slug race must not delete or overwrite the other share's object."""
+    owner = seed.user()
+    other = seed.user()
+    act_as(owner)
+    first, dek1 = make_container()
+    created = client.post(
+        "/api/encrypted",
+        files={"file": ("item.dxe", first, "application/octet-stream")},
+        data={"dek_wrapped_owner": dek1, "custom_slug": "qa-taken-slug"},
+        headers=unique_ip(),
+    )
+    assert created.status_code == 200, created.text
+    seed.adopt("qa-taken-slug")
+    bucket = seed.db.storage.from_("html-files")
+    before = bucket.download("shares/qa-taken-slug.dxe")
+
+    act_as(other)
+    second = _post_encrypted(client, {"custom_slug": "qa-taken-slug"})
+    assert second.status_code == 409
+
+    assert bucket.download("shares/qa-taken-slug.dxe") == before
+    assert row_of(seed, "qa-taken-slug")["dek_wrapped_owner"] == dek1
+
+
+def test_an_oversized_password_is_refused_before_anything_is_stored(client, seed):
+    """N6: bcrypt's 72-byte limit is enforced up front with a stable 400."""
+    owner = seed.user()
+    act_as(owner)
+    resp = _post_encrypted(client, {"password": "x" * 100, "custom_slug": "qa-n6-long-password"})
+    assert resp.status_code == 400
+    assert resp.json()["detail"]["code"] == "invalid_password"
+    assert seed.db.table("shares").select("id").eq("slug", "qa-n6-long-password").execute().data == []
+    assert seed.db.storage.from_("html-files").list(prefix="shares/qa-n6-long-password") == []
+
+
+def test_the_password_validator_rejects_empty_and_oversized_values():
+    """N6: the validator itself (an empty multipart field never reaches it —
+    the transport drops it — so the boundary lives on the function)."""
+    from app.internal.e2ee import _validate_password
+
+    assert _validate_password(None) is None
+    assert _validate_password("pw123456") == "pw123456"
+    with pytest.raises(HTTPException) as exc:
+        _validate_password("")
+    assert exc.value.status_code == 400
+    assert exc.value.detail["code"] == "invalid_password"
+    with pytest.raises(HTTPException) as exc:
+        _validate_password("x" * 73)
+    assert exc.value.status_code == 400
+    assert exc.value.detail["code"] == "invalid_password"
+
+
+def test_a_custom_slug_outside_the_charset_is_refused(client, seed):
+    """N4, this endpoint: a slug is a URL path segment (a-z, 0-9, '-')."""
+    owner = seed.user()
+    act_as(owner)
+    for bad in ("bad slug", "has/slash", "UPPER", "dot.name", "../evil", "a b?c#d"):
+        resp = _post_encrypted(client, {"custom_slug": bad})
+        assert resp.status_code == 400, (bad, resp.text)
+        assert resp.json()["detail"]["code"] == "invalid_slug"
+        assert seed.db.table("shares").select("id").eq("slug", bad).execute().data == []
+
+
+def test_a_plain_row_with_no_object_can_still_be_encrypted(client, seed):
+    """N7: remove([]) raises, so an empty removal list must be skipped."""
+    owner = seed.user()
+    act_as(owner)
+    slug = f"qa-n7-{uuid.uuid4().hex[:10]}"
+    seed.db.table("shares").insert({
+        "slug": slug,
+        "user_id": owner.id,
+        "filename": f"{slug}.html",
+        "source": "upload",
+        "storage_path": None,
+        "delete_token": f"tok-{uuid.uuid4().hex}",
+        "is_private": False,
+    }).execute()
+    seed.adopt(slug)
+
+    container, dek = make_container()
+    resp = client.put(
+        f"/api/encrypted/{slug}",
+        files={"file": ("item.dxe", container, "application/octet-stream")},
+        data={"dek_wrapped_owner": dek},
+        headers=unique_ip(),
+    )
+    assert resp.status_code == 200, resp.text
+    assert row_of(seed, slug)["enc_version"] == 1
+    content = client.get(f"/api/shares/{slug}/content", headers=unique_ip()).json()
+    assert base64.b64decode(content["content"]) == container
+
+
+def test_account_key_responses_carry_no_store(client, seed):
+    """N8: the key material is never cacheable."""
+    act_as(seed.user())
+    body = {
+        "v": 1,
+        "kdf": {"id": "PBKDF2-SHA256", "iterations": 600_000},
+        "salt": b64url(os.urandom(16)),
+        "mk_wrapped_pass": b64url(os.urandom(60)),
+        "mk_wrapped_recovery": b64url(os.urandom(60)),
+    }
+    created = client.put("/api/account/key", json=body, headers=unique_ip())
+    assert created.status_code == 201, created.text
+    assert created.headers["cache-control"] == "no-store"
+
+    read = client.get("/api/account/key", headers=unique_ip())
+    assert read.status_code == 200
+    assert read.headers["cache-control"] == "no-store"
+
+    replaced = client.put(
+        "/api/account/key",
+        json={**body, "salt": b64url(os.urandom(16)), "prev_updated_at": created.json()["updated_at"]},
+        headers=unique_ip(),
+    )
+    assert replaced.status_code == 200, replaced.text
+    assert replaced.headers["cache-control"] == "no-store"
+
+
+def test_a_plain_object_recreated_mid_transition_is_swept_again(client, seed, monkeypatch):
+    """N9b: a plain publish racing the transition is removed a second time."""
+    owner = seed.user()
+    act_as(owner)
+    canary_body = f"<p>plain {CANARY}</p>".encode()
+    published = client.post(
+        "/api/publish", json={"content": canary_body.decode()}, headers=unique_ip()
+    )
+    slug = published.json()["slug"]
+    share = seed.adopt(slug)
+    plain_path = share["storage_path"]
+    bucket = seed.db.storage.from_("html-files")
+    assert object_bytes(bucket, plain_path) is not None
+
+    from core.db import StorageBucket
+    original_remove = StorageBucket.remove
+    state = {"removals_of_plain": 0}
+
+    def remove_with_race(self, paths):
+        result = original_remove(self, paths)
+        if plain_path in paths:
+            state["removals_of_plain"] += 1
+            if state["removals_of_plain"] == 1:
+                # The strict removal just ran; a racing plain publish re-creates
+                # the object here, before the post-row-update sweep runs.
+                bucket.upload(plain_path, canary_body, file_options={"content-type": "text/html"})
+        return result
+
+    monkeypatch.setattr(StorageBucket, "remove", remove_with_race)
+    container, dek = make_container()
+    resp = client.put(
+        f"/api/encrypted/{slug}",
+        files={"file": ("item.dxe", container, "application/octet-stream")},
+        data={"dek_wrapped_owner": dek},
+        headers=unique_ip(),
+    )
+    monkeypatch.undo()
+    assert resp.status_code == 200, resp.text
+    assert state["removals_of_plain"] >= 2
+    assert object_bytes(bucket, plain_path) is None
+    assert CANARY not in row_json(seed, slug)
