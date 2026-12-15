@@ -1327,6 +1327,187 @@ def test_a_failed_row_phase_answers_json_and_the_row_stays_plain(client, seed, m
     assert CANARY not in row_json(seed, slug)
 
 
+def test_an_update_upload_landing_after_the_transition_is_removed(client, seed, monkeypatch):
+    """The other interleaving of T4: the transition finishes first and only
+    then does the plain upload land — removing the raced upload is the only
+    thing standing between the slug and a plain object on an encrypted share."""
+    owner = seed.user()
+    act_as(owner)
+    published = client.post("/api/publish", json={"content": "<p>v1</p>"}, headers=unique_ip())
+    slug = published.json()["slug"]
+    seed.adopt(slug)
+    container, dek = make_container()
+
+    from core.db import StorageBucket
+    original_upload = StorageBucket.upload
+    raced = {"done": False}
+
+    def upload_transition_first(self, path, file, file_options=None):
+        if path == f"shares/{slug}.html" and not raced["done"]:
+            raced["done"] = True
+            # The transition runs to completion BEFORE this request's plain
+            # upload: every sweep has already run when the object lands.
+            r = _encrypt_slug(client, slug, container, dek)
+            assert r.status_code == 200, r.text
+        return original_upload(self, path, file, file_options)
+
+    monkeypatch.setattr(StorageBucket, "upload", upload_transition_first)
+    lost = client.put(
+        f"/api/publish/{slug}",
+        json={"content": "<p>plain again</p>"},
+        headers=unique_ip(),
+    )
+    monkeypatch.undo()
+    assert lost.status_code == 409
+    assert lost.json()["detail"]["code"] == "share_state_conflict"
+
+    row = row_of(seed, slug)
+    assert row["enc_version"] == 1
+    assert row["content_text"] is None
+    assert row["title"] is None
+    assert row["filename"] == f"{slug}.dxe"
+    content = client.get(f"/api/shares/{slug}/content", headers=unique_ip()).json()
+    assert base64.b64decode(content["content"]) == container
+
+    html = seed.db.storage.from_("html-files")
+    assert html.list(prefix=f"shares/{slug}") == [f"shares/{slug}.dxe"]
+    assert seed.db.storage.from_("shares").list(prefix=f"shares/{slug}") == []
+    assert html.list(prefix=f"versions/{slug}/") == []
+    versions = seed.db.table("share_versions").select("*").eq("share_slug", slug).execute().data
+    assert versions == []
+
+
+def test_a_restore_upload_landing_after_the_transition_is_removed(client, seed, monkeypatch):
+    """The other interleaving of T5: the transition finishes first and only
+    then does the restore's plain upload land."""
+    owner = seed.user()
+    act_as(owner)
+    published = client.post("/api/publish", json={"content": "<p>v1</p>"}, headers=unique_ip())
+    slug = published.json()["slug"]
+    seed.adopt(slug)
+    assert client.put(
+        f"/api/publish/{slug}", json={"content": "<p>v2</p>"}, headers=unique_ip()
+    ).status_code == 200  # saves version 1 (plain)
+    container, dek = make_container()
+
+    from core.db import StorageBucket
+    original_upload = StorageBucket.upload
+    raced = {"done": False}
+
+    def upload_transition_first(self, path, file, file_options=None):
+        if path == f"shares/{slug}.html" and not raced["done"]:
+            raced["done"] = True
+            r = _encrypt_slug(client, slug, container, dek)
+            assert r.status_code == 200, r.text
+        return original_upload(self, path, file, file_options)
+
+    monkeypatch.setattr(StorageBucket, "upload", upload_transition_first)
+    lost = client.post(f"/api/shares/{slug}/versions/1/restore", headers=unique_ip())
+    monkeypatch.undo()
+    assert lost.status_code == 409
+    assert lost.json()["detail"]["code"] == "share_state_conflict"
+
+    row = row_of(seed, slug)
+    assert row["enc_version"] == 1
+    assert row["content_text"] is None
+    content = client.get(f"/api/shares/{slug}/content", headers=unique_ip()).json()
+    assert base64.b64decode(content["content"]) == container
+
+    html = seed.db.storage.from_("html-files")
+    assert html.list(prefix=f"shares/{slug}") == [f"shares/{slug}.dxe"]
+    assert seed.db.storage.from_("shares").list(prefix=f"shares/{slug}") == []
+    assert html.list(prefix=f"versions/{slug}/") == []
+    versions = seed.db.table("share_versions").select("*").eq("share_slug", slug).execute().data
+    assert versions == []
+
+
+def test_a_plain_write_racing_inside_the_transition_is_swept(client, seed, monkeypatch):
+    """A plain writer can race inside step 3: its plain version row and
+    snapshot object, an orphan snapshot object, and a v1 revision row all
+    survive the sweeps — step 5 takes them down."""
+    owner = seed.user()
+    act_as(owner)
+    published = client.post(
+        "/api/publish",
+        json={"content": f"<p>plain {CANARY}</p>"},
+        headers=unique_ip(),
+    )
+    slug = published.json()["slug"]
+    share = seed.adopt(slug)
+    container, dek = make_container()
+
+    from core.db import QueryBuilder
+    import asyncio
+    import threading
+    original_do_delete = QueryBuilder._do_delete
+    revision_deletes = {"n": 0}
+
+    async def do_delete_with_race(self, conn):
+        result = await original_do_delete(self, conn)
+        if self._table == "share_revisions":
+            revision_deletes["n"] += 1
+            if revision_deletes["n"] == 1:
+                # A plain writer races right after the transition's
+                # revision-row delete and before the share-row update. The
+                # plant runs on its own thread and this hook yields the shim's
+                # background loop until it is done: a sync shim call from the
+                # loop's own thread, or blocking that thread, would deadlock.
+                done = threading.Event()
+
+                def plant():
+                    html = seed.db.storage.from_("html-files")
+                    html.upload(
+                        f"versions/{slug}/99.html",
+                        f"raced snapshot {CANARY}".encode(),
+                        file_options={"content-type": "text/html"},
+                    )
+                    seed.db.table("share_versions").insert({
+                        "share_slug": slug,
+                        "content_text": f"raced snapshot {CANARY}",
+                        "storage_path": f"versions/{slug}/99.html",
+                        "version_num": 99,
+                    }).execute()
+                    html.upload(
+                        f"versions/{slug}/98.html",
+                        b"orphan snapshot",
+                        file_options={"content-type": "text/html"},
+                    )
+                    seed.db.table("share_revisions").insert({
+                        "share_id": share["id"],
+                        "revision": 1,
+                        "content": f"raced revision {CANARY}",
+                    }).execute()
+                    done.set()
+
+                threading.Thread(target=plant).start()
+                while not done.is_set():
+                    await asyncio.sleep(0.02)
+        return result
+
+    monkeypatch.setattr(QueryBuilder, "_do_delete", do_delete_with_race)
+    resp = _encrypt_slug(client, slug, container, dek)
+    monkeypatch.undo()
+    assert resp.status_code == 200, resp.text
+
+    # no plain version row for the slug, no revision row for the share
+    versions = seed.db.table("share_versions").select("*").eq("share_slug", slug).execute().data
+    assert all(v["enc_version"] is not None for v in versions)
+    revisions = seed.db.table("share_revisions").select("*").eq("share_id", share["id"]).execute().data
+    assert revisions == []
+    # the only objects under versions/{slug}/ end in .dxe
+    html = seed.db.storage.from_("html-files")
+    assert [k for k in html.list(prefix=f"versions/{slug}/") if not k.endswith(".dxe")] == []
+    # the canary is in no row and no object of either bucket
+    assert CANARY not in row_json(seed, slug)
+    for key in html.list(prefix=f"versions/{slug}/"):
+        assert CANARY.encode() not in html.download(key)
+    stored = html.download(f"shares/{slug}.dxe")
+    assert CANARY.encode() not in stored
+    assert seed.db.storage.from_("shares").list(prefix=f"shares/{slug}") == []
+    content = client.get(f"/api/shares/{slug}/content", headers=unique_ip()).json()
+    assert base64.b64decode(content["content"]) == container
+
+
 def test_a_stranger_gets_404_on_the_files_route_of_a_private_encrypted_share(client, seed):
     """S3: visibility first, so a private encrypted share is not distinguishable."""
     owner = seed.user()

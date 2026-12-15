@@ -667,6 +667,11 @@ async def _transition_plain_to_encrypted(
     4. the plain keys are swept a second time: a plain publish racing the
        transition can have re-created the object between steps 2 and 3. Best
        effort — the row never points at those keys again.
+    5. the racing-writer sweep: an owner write can also race inside step 3,
+       after the sweeps — it leaves a plain version row with its snapshot
+       object, an orphan snapshot object (the sweep list was read before the
+       object existed) and a v1 revision row, none of which is legitimate on
+       an encrypted share. This step removes them, best effort like step 4.
 
     Between 2 and 3 the row still says plain (with its objects already gone) —
     a state only an interrupted run leaves behind, and a retry re-runs the
@@ -756,4 +761,49 @@ async def _transition_plain_to_encrypted(
             logger.warning(
                 "Post-transition sweep of plain keys failed slug=%s", slug, exc_info=True
             )
+
+    # Step 5: a plain writer can race the transition inside step 3, after both
+    # sweeps — it leaves a plain version row with its snapshot object, an
+    # orphan snapshot object (the sweep list was read before the object
+    # existed) and a v1 revision row. On an encrypted share none of those is
+    # legitimate; best effort like step 4 — a failure here logs a warning and
+    # never fails the request.
+    try:
+        plain_versions = await asyncio.to_thread(
+            lambda: client.table("share_versions")
+            .select("id, storage_path")
+            .eq("share_slug", slug)
+            .is_("enc_version", "null")
+            .execute()
+        )
+        for raced in plain_versions.data or []:
+            raced_path = raced.get("storage_path")
+            if raced_path:
+                await asyncio.to_thread(
+                    lambda p=raced_path: client.storage.from_("html-files").remove([p])
+                )
+            await asyncio.to_thread(
+                lambda rid=raced["id"]: client.table("share_versions")
+                .delete()
+                .eq("id", rid)
+                .execute()
+            )
+        snapshot_keys = await asyncio.to_thread(
+            lambda: client.storage.from_("html-files").list(prefix=f"versions/{slug}/")
+        )
+        plain_snapshots = [k for k in snapshot_keys if not k.endswith(".dxe")]
+        if plain_snapshots:
+            await asyncio.to_thread(
+                lambda: client.storage.from_("html-files").remove(plain_snapshots)
+            )
+        await asyncio.to_thread(
+            lambda: client.table("share_revisions")
+            .delete()
+            .eq("share_id", share_id)
+            .execute()
+        )
+    except Exception:
+        logger.warning(
+            "Post-transition racing-writer sweep failed slug=%s", slug, exc_info=True
+        )
     return update
