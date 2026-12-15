@@ -75,7 +75,7 @@ async def list_versions(
     try:
         share_resp = await asyncio.to_thread(
             lambda: client.table("shares")
-            .select("user_id")
+            .select("user_id, enc_version")
             .eq("slug", slug)
             .execute()
         )
@@ -89,11 +89,19 @@ async def list_versions(
     if share_resp.data[0].get("user_id") != user.id:
         raise HTTPException(status_code=403, detail="Not authorized")
 
+    # A DXE1 row keeps no plain version history: the plain-past purge owns
+    # every plain version row, and a raced one survives only a failed
+    # best-effort sweep. A plain row's `content_text` must never be listed
+    # beside an encrypted share, so only encrypted versions are listed there.
+    encrypted_share = share_resp.data[0].get("enc_version") is not None
+
     # Fetch versions
     try:
+        query = client.table("share_versions")
+        if encrypted_share:
+            query = query.not_.is_("enc_version", "null")
         resp = await asyncio.to_thread(
-            lambda: client.table("share_versions")
-            .select("*", count="exact")
+            lambda: query.select("*", count="exact")
             .eq("share_slug", slug)
             .order("version_num", desc=True)
             .execute()
@@ -123,7 +131,7 @@ async def get_version(
     try:
         share_resp = await asyncio.to_thread(
             lambda: client.table("shares")
-            .select("user_id")
+            .select("user_id, enc_version")
             .eq("slug", slug)
             .execute()
         )
@@ -137,11 +145,17 @@ async def get_version(
     if share_resp.data[0].get("user_id") != user.id:
         raise HTTPException(status_code=403, detail="Not authorized")
 
+    # As in the listing: on a DXE1 row a plain version row (a raced leftover)
+    # is not part of the history and its `content_text` is never served.
+    encrypted_share = share_resp.data[0].get("enc_version") is not None
+
     # Fetch specific version
     try:
+        query = client.table("share_versions")
+        if encrypted_share:
+            query = query.not_.is_("enc_version", "null")
         resp = await asyncio.to_thread(
-            lambda: client.table("share_versions")
-            .select("*")
+            lambda: query.select("*")
             .eq("share_slug", slug)
             .eq("version_num", version_num)
             .execute()

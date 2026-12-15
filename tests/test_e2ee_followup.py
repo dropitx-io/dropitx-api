@@ -16,6 +16,7 @@ Every test names the mutation that must kill it.
 from __future__ import annotations
 
 import base64
+import json
 import logging
 import os
 import uuid
@@ -389,6 +390,56 @@ def test_v1_revision_reads_of_a_plain_share_still_answer_200(client, seed):
     assert listed.json()["total"] >= 1
     got = client.get(f"/api/v1/documents/{slug}/revisions/1")
     assert got.status_code == 200, got.text
+
+
+# ---------------------------------------------------------------------------
+# Sweep finding: the version routes never serve a plain row on an encrypted share
+# ---------------------------------------------------------------------------
+
+def test_a_raced_plain_version_row_is_not_served_on_an_encrypted_share(client, seed):
+    """Sweep finding: on a DXE1 row the version list and the version read
+    never return a plain version row (a raced leftover that survived a failed
+    best-effort sweep) — its `content_text` stays unlisted.
+    Mutations: either filter removed → fails."""
+    owner = seed.user()
+    act_as(owner)
+    slug = post_encrypted(client)["slug"]
+    seed.adopt(slug)
+    seed.db.table("share_versions").insert({
+        "share_slug": slug,
+        "content_text": f"raced plain {CANARY}",
+        "storage_path": None,
+        "version_num": 1,
+    }).execute()
+    seed.db.table("share_versions").insert({
+        "share_slug": slug,
+        "storage_path": f"versions/{slug}/2.dxe",
+        "version_num": 2,
+        "enc_version": 1,
+        "dek_wrapped_owner": b64url(os.urandom(60)),
+        "file_size": 10,
+    }).execute()
+
+    listed = client.get(f"/api/shares/{slug}/versions", headers=unique_ip())
+    assert listed.status_code == 200, listed.text
+    body = listed.json()
+    assert body["total"] == 1
+    assert [v["version_num"] for v in body["versions"]] == [2]
+    assert CANARY not in json.dumps(body)
+
+    got = client.get(f"/api/shares/{slug}/versions/1", headers=unique_ip())
+    assert got.status_code == 404
+
+    # a plain share lists its plain versions as before
+    plain_slug = client.post(
+        "/api/publish", json={"content": f"<p>plain {CANARY}</p>"}, headers=unique_ip()
+    ).json()["slug"]
+    seed.adopt(plain_slug)
+    client.put(f"/api/publish/{plain_slug}", json={"content": "<p>v2</p>"}, headers=unique_ip())
+    plain_listed = client.get(f"/api/shares/{plain_slug}/versions", headers=unique_ip())
+    assert plain_listed.status_code == 200
+    assert plain_listed.json()["total"] == 1
+    assert CANARY in json.dumps(plain_listed.json())
 
 
 # ---------------------------------------------------------------------------
