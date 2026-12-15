@@ -412,6 +412,11 @@ async def update_document(
     attempts = 1 if expected is not None else 2
     for attempt in range(attempts):
         row = await find_document(client, slug, auth, for_content=True, need="editor")
+        # A retired row (burned, or a consumed one-time download) holds no
+        # content and counts nothing (PR 3, security round): a write would be
+        # stored uncounted.
+        if content_is_gone(row):
+            raise HTTPException(status_code=410, detail="This share's content is gone")
         if row.get("enc_version") is not None and (_CONTENT_BEARING_FIELDS & body.model_fields_set):
             raise encrypted_conflict()
         if auth.team_id is not None and body.is_private is not None:
@@ -443,16 +448,30 @@ async def update_document(
 
         # Save the content being replaced as a snapshot of its own revision number
         if body.content:
+            from app.internal.storage import (
+                StorageLimitExceeded,
+                sanitized_storage_limit,
+            )
             from app.v1.revisions import save_revision
             current_content = await fetch_content(client, row)
-            # Storage capacity (PR 3, review round): the row's file_size moves
-            # from the old content to the new one — the old content stays
-            # counted, as the revision snapshot saved below — so the net
-            # addition is only the new content's length.
-            await ensure_storage_capacity(
-                get_admin_client(), auth.user_id,
-                len(body.content.encode("utf-8")),
-            )
+            # Storage capacity (PR 3): the bytes count under the share owner's
+            # account (rules a and d), not the caller's — a team member or a
+            # granted editor writes into the owner's quota, so the owner's
+            # numbers are hidden from a caller who is not the owner.
+            try:
+                await ensure_storage_capacity(
+                    get_admin_client(), row["user_id"],
+                    len(body.content.encode("utf-8")),
+                )
+            except StorageLimitExceeded as exc:
+                if row["user_id"] != auth.user_id:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=sanitized_storage_limit(
+                            "The owner of this document has no storage left for this change"
+                        ),
+                    ) from exc
+                raise
             await save_revision(
                 row["id"],
                 current_content,

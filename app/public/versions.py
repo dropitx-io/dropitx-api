@@ -10,6 +10,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
 
 from app.dependencies import User, get_current_user
+from app.v1.document_helpers import content_is_gone
 from core.supabase import get_admin_client
 
 logger = logging.getLogger(__name__)
@@ -280,6 +281,12 @@ async def restore_version(
     share_row = share_resp.data[0]
     if share_row.get("user_id") != user.id:
         raise HTTPException(status_code=403, detail="Not authorized")
+    # A retired row (burned, or a consumed one-time download) holds no content
+    # and counts nothing (PR 3, security round): a restore would write
+    # uncounted bytes. After the owner check, so a non-owner learns nothing
+    # about the row's state.
+    if content_is_gone(share_row):
+        raise HTTPException(status_code=410, detail="This share's content is gone")
 
     # Fetch the target version
     try:
@@ -519,9 +526,6 @@ async def save_version(
             content_bytes = await asyncio.to_thread(
                 lambda: client.storage.from_(_BUCKET).download(storage_path)
             )
-            # The snapshot's own byte length (PR 3): rule c of
-            # account_storage_used counts it exactly from now on.
-            snapshot_size = len(content_bytes)
             await asyncio.to_thread(
                 lambda: client.storage.from_(_BUCKET).upload(
                     candidate,
@@ -534,12 +538,22 @@ async def save_version(
                     },
                 ),
             )
+            # The snapshot's own byte length (PR 3), recorded only after the
+            # snapshot upload succeeded: no object, no row, no size (security
+            # review note on the over-count edge).
+            snapshot_size = len(content_bytes)
             snapshot_path = candidate
         except Exception:
             logger.warning("Failed to snapshot %s for version %d of slug=%s",
                            storage_path, next_version, slug, exc_info=True)
 
     # Insert version record
+    if is_encrypted and storage_path and snapshot_path is None:
+        # No object means nothing to restore for an encrypted version, and the
+        # CHECK requires the container key: no row (security review).
+        logger.warning("Snapshot of %s failed; no version row recorded for slug=%s",
+                       storage_path, slug)
+        return None
     record: dict = {
         "share_slug": slug,
         "content_text": None if is_encrypted else content_text,

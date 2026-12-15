@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field
 
 from app.dependencies import User, get_client_ip, get_current_user, get_optional_user
 from app.public._share_auth import authorize_owner, require_share_visible
+from app.v1.document_helpers import content_is_gone
 from core.encryption import (
     _b64decode,
     _b64encode,
@@ -200,6 +201,13 @@ async def encrypt_share(
 
     authorize_owner(row, user, body.delete_token)
 
+    # A retired row (burned, or a consumed one-time download) holds no content
+    # and counts nothing (PR 3, security round): encrypting it would write
+    # uncounted bytes. Checked after authorization: a wrong delete token keeps
+    # its 401/403/404.
+    if content_is_gone(row):
+        raise HTTPException(status_code=410, detail="This share's content is gone")
+
     if row.get("encrypted"):
         raise HTTPException(
             status_code=400,
@@ -311,6 +319,13 @@ async def reencrypt_share(
     row = await _fetch_share_for_encrypt(slug)
 
     authorize_owner(row, user, body.delete_token)
+
+    # A retired row (burned, or a consumed one-time download) holds no content
+    # and counts nothing (PR 3, security round): re-encrypting it would write
+    # uncounted bytes. Checked after authorization: a wrong delete token keeps
+    # its 401/403/404.
+    if content_is_gone(row):
+        raise HTTPException(status_code=410, detail="This share's content is gone")
 
     if not row.get("encrypted"):
         raise HTTPException(

@@ -32,6 +32,8 @@ from app.dependencies import (
     get_client_ip,
     get_optional_user,
 )
+from app.internal.storage import ensure_storage_capacity
+from app.v1.document_helpers import content_is_gone
 from core.nanoid import generate_delete_token, generate_slug
 from core.rate_limit import check_upload_rate_limit, rate_limit_exceeded
 from core.security import hash_password
@@ -592,6 +594,11 @@ async def update_encrypted_share(
         raise HTTPException(status_code=404, detail="Share not found")
     if existing.get("user_id") != identity.user_id:
         raise HTTPException(status_code=403, detail="Not authorized to update this share")
+    # A retired row (burned, or a consumed one-time download) holds no content
+    # and counts nothing (PR 3, security round): a write would be stored
+    # uncounted. Refused before the body is read, after the owner check.
+    if content_is_gone(existing):
+        raise HTTPException(status_code=410, detail="This share's content is gone")
 
     member_files = await asyncio.to_thread(
         lambda: get_admin_client()

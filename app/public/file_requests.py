@@ -184,17 +184,15 @@ async def upload_to_file_request(
     # Storage capacity (PR 3): the file is stored on the request owner's
     # account, so the check is the owner's. The answer carries no numbers —
     # a stranger must not learn the owner's usage.
-    from app.internal.storage import StorageLimitExceeded, ensure_storage_capacity
+    from app.internal.storage import (
+        StorageLimitExceeded,
+        ensure_storage_capacity,
+        sanitized_storage_limit,
+    )
     try:
         await ensure_storage_capacity(client, req["user_id"], len(content_bytes))
-    except StorageLimitExceeded:
-        raise HTTPExc(
-            status_code=413,
-            detail={
-                "code": "storage_limit",
-                "message": "This request cannot accept more files right now",
-            },
-        )
+    except StorageLimitExceeded as exc:
+        raise HTTPExc(status_code=413, detail=sanitized_storage_limit()) from exc
 
     # Generate storage path
     from core.nanoid import generate_slug as gen_slug

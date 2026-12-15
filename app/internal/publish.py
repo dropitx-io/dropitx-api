@@ -11,6 +11,7 @@ from fastapi.exceptions import HTTPException
 from pydantic import BaseModel, Field
 
 from app.dependencies import User, get_client_ip, get_current_user
+from app.v1.document_helpers import content_is_gone
 from core.extract_text import extract_text_from_html, extract_text_from_markdown
 from core.language_detect import detect_language
 from core.nanoid import generate_delete_token, generate_slug
@@ -309,6 +310,12 @@ async def update_publish(
     existing = rows[0]
     if existing.get("user_id") != user.id:
         raise HTTPException(status_code=403, detail="Not authorized to update this share")
+    # A retired row (burned, or a consumed one-time download) holds no content
+    # and counts nothing (PR 3, security round): a write would be stored
+    # uncounted and invisible to the accounting. After the owner check, so a
+    # non-owner learns nothing about the row's state.
+    if content_is_gone(existing):
+        raise HTTPException(status_code=410, detail="This share's content is gone")
 
     # A DXE1-encrypted row is refused here unless the owner is turning
     # encryption off on purpose (design §4): the body must say encrypted=false.
