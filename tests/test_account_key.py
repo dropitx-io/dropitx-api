@@ -35,7 +35,8 @@ def key_body(**overrides) -> dict:
 
 
 def _put(client, body, **kwargs):
-    return client.put("/api/account/key", json=body, headers=unique_ip(), **kwargs)
+    headers = {**unique_ip(), **kwargs.pop("headers", {})}
+    return client.put("/api/account/key", json=body, headers=headers, **kwargs)
 
 
 def test_get_without_a_record_is_404(client, seed):
@@ -107,11 +108,21 @@ def test_unparseable_prev_updated_at_is_409(client, seed):
     assert resp.json()["detail"]["code"] == "account_key_conflict"
 
 
+def body_without(*keys: str) -> dict:
+    body = key_body()
+    for key in keys:
+        body.pop(key)
+    return body
+
+
+_DELETE = object()
+
+
 @pytest.mark.parametrize("override", [
     {"v": 2},
     {"v": "1"},
     {"v": True},
-    pytest.param({k: v for k, v in key_body().items() if k != "v"}, id="v-missing"),
+    {"v": _DELETE},
     {"kdf": {"id": "PBKDF2-SHA-256", "iterations": 600_000}},
     {"kdf": {"iterations": 600_000}},
     {"kdf": {"id": "PBKDF2-SHA256"}},
@@ -130,7 +141,14 @@ def test_unparseable_prev_updated_at_is_409(client, seed):
 def test_invalid_bodies_are_400_with_a_code(client, seed, override):
     act_as(seed.user())
 
-    resp = _put(client, key_body(**override))
+    body = key_body()
+    for key, value in override.items():
+        if value is _DELETE:
+            body.pop(key, None)
+        else:
+            body[key] = value
+
+    resp = _put(client, body)
 
     assert resp.status_code == 400, resp.text
     assert "code" in resp.json()["detail"]
@@ -170,12 +188,18 @@ def test_api_key_with_read_scope_can_read_but_not_write(client, seed, anonymous_
 
 def test_api_key_with_write_scope_can_create(client, seed, anonymous_web_session):
     owner = seed.user()
-    raw = seed.api_key(owner, "writer", scopes=["write"])
-    headers = {"Authorization": f"Bearer {raw}"}
+    writer = seed.api_key(owner, "writer", scopes=["write"])
+    reader = seed.api_key(owner, "reader", scopes=["read"])
 
-    created = _put(client, key_body(), headers=headers)
+    created = _put(client, key_body(), headers={"Authorization": f"Bearer {writer}"})
     assert created.status_code == 201
-    assert client.get("/api/account/key", headers=headers).status_code == 200
+    # A write-scoped key cannot read; a read-scoped key can.
+    assert client.get(
+        "/api/account/key", headers={"Authorization": f"Bearer {writer}"}
+    ).status_code == 403
+    assert client.get(
+        "/api/account/key", headers={"Authorization": f"Bearer {reader}"}
+    ).status_code == 200
 
 
 def test_put_is_rate_limited_like_other_write_endpoints(client, seed):

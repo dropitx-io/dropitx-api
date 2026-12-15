@@ -231,6 +231,7 @@ def test_password_gating_of_an_encrypted_share(client, seed):
     slug = post_encrypted(client, container, dek, password="pw123456")["slug"]
     seed.adopt(slug)
 
+    act_as(None)  # the reads below are a visitor, not the owner
     anon = client.get(f"/api/shares/{slug}/content", headers=unique_ip()).json()
     assert anon["password_protected"] is True
     assert anon["content"] == ""
@@ -240,6 +241,9 @@ def test_password_gating_of_an_encrypted_share(client, seed):
     wrong = client.post(f"/api/shares/{slug}/unlock", json={"password": "nope"}, headers=unique_ip())
     assert wrong.status_code == 401
 
+    owner_uid = seed.users[0]
+    from app.dependencies import User
+    act_as(User(id=owner_uid, email=f"{owner_uid}@example.com"))
     unlocked = client.post(
         f"/api/shares/{slug}/unlock", json={"password": "pw123456"}, headers=unique_ip()
     ).json()
@@ -267,7 +271,7 @@ def test_burn_after_reading_still_consumes_an_encrypted_share(client, seed):
 def test_encrypted_item_is_left_out_of_the_public_surface(client, seed):
     owner = seed.user()
     act_as(owner)
-    seed.username(owner)
+    handle = seed.username(owner)
     container, _ = make_container()
     slug = post_encrypted(client, container, is_private=False)["slug"]
     seed.adopt(slug)
@@ -281,7 +285,7 @@ def test_encrypted_item_is_left_out_of_the_public_surface(client, seed):
     trending = client.get("/api/explore/trending", headers=unique_ip())
     assert slug not in trending.text
 
-    profile = client.get(f"/api/u/{seed.username(owner)}", headers=unique_ip())
+    profile = client.get(f"/api/u/{handle}", headers=unique_ip())
     assert slug not in profile.text
 
     assert client.get(f"/api/shares/{slug}/preview", headers=unique_ip()).status_code == 404

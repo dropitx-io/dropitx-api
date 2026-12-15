@@ -162,8 +162,15 @@ def _validate_account_key_body(body: Any) -> dict:
             f"kdf.iterations must be an integer from {MIN_ITERATIONS} to {MAX_ITERATIONS}",
         )
 
+    # Every value below is validated before it is stored; the decoded sizes are
+    # checked, the canonical strings themselves go into the row.
+    decode_b64url(body.get("salt"), expected_len=SALT_LEN, field="salt")
+    decode_b64url(body.get("mk_wrapped_pass"), expected_len=WRAP_LEN, field="mk_wrapped_pass")
+    decode_b64url(body.get("mk_wrapped_recovery"), expected_len=WRAP_LEN, field="mk_wrapped_recovery")
+
     return {
         "kdf_iterations": iterations,
+        "salt": body.get("salt"),
         "mk_wrapped_pass": body.get("mk_wrapped_pass"),
         "mk_wrapped_recovery": body.get("mk_wrapped_recovery"),
     }
@@ -301,6 +308,7 @@ def encrypted_row_fields(
         "file_type": None,
         "mime_type": "application/octet-stream",
         "filename": f"{slug}.dxe",
+        "storage_path": _container_storage_path(slug),
         "file_size": file_size,
     }
 
@@ -403,7 +411,6 @@ async def create_encrypted_share(
     row: dict = {
         "slug": slug,
         "user_id": identity.user_id,
-        "storage_path": storage_path,
         "source": "editor",
         "is_private": is_private,
         "delete_token": generate_delete_token(),

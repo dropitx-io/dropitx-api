@@ -27,7 +27,12 @@ def b64url(raw: bytes) -> str:
 
 
 def _all_log_text(caplog) -> str:
-    return "\n".join(r.getMessage() for r in caplog.records)
+    """The server's own log records (app.*, core.*). httpx/botocore/asyncio
+    records belong to the test process's client, not to any server handler."""
+    server = ("app", "core", "uvicorn")
+    return "\n".join(
+        r.getMessage() for r in caplog.records if r.name.split(".")[0] in server
+    )
 
 
 def test_encrypted_endpoints_log_no_request_fields(client, seed, caplog):
