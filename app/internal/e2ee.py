@@ -279,13 +279,23 @@ async def put_account_key(
 
     # Compare-and-swap on updated_at: the guard re-checks the value the caller
     # saw, so a concurrent replace answers 409 instead of overwriting blindly.
-    swapped = await asyncio.to_thread(
-        lambda: client.table("account_keys")
-        .update(update_values)
-        .eq("user_id", identity.user_id)
-        .eq("updated_at", existing["updated_at"])
-        .execute()
-    )
+    # A failed write's database error carries both wraps in its message: it is
+    # logged as class name and SQLSTATE only, and answers the JSON 500 the
+    # sibling writers answer.
+    try:
+        swapped = await asyncio.to_thread(
+            lambda: client.table("account_keys")
+            .update(update_values)
+            .eq("user_id", identity.user_id)
+            .eq("updated_at", existing["updated_at"])
+            .execute()
+        )
+    except Exception as exc:
+        logger.error(
+            "Account key update failed for user_id=%s: %s",
+            identity.user_id, db_error(exc),
+        )
+        raise HTTPException(status_code=500, detail="Failed to update account key") from exc
     if not swapped.data:
         raise HTTPException(status_code=409, detail={"code": "account_key_conflict"})
 
@@ -799,8 +809,8 @@ async def _transition_plain_to_encrypted(
     bucket and failed on the other, that first bucket's copies are already
     gone until the retry's sweep runs there as well.
 
-    The page's uploaded images: collected while the plain page can still be
-    read (step 2.5, strict — an unexpected read failure fails the request
+    The page's uploaded images: collected before step 2, while the plain page
+    can still be read (strict — an unexpected read failure fails the request
     before anything is removed) and retired right after step 2, whatever its
     outcome — after a failed step 2 as well, so the retry of a failed step 3
     leaves no image behind. A second collect runs after the version and
@@ -939,8 +949,9 @@ async def _transition_plain_to_encrypted(
         raise
     except Exception as read_exc:
         logger.warning(
-            "Failed to re-read the page of slug=%s before its row write; "
-            "nothing has been removed", slug, exc_info=True,
+            "Failed to re-read the page of slug=%s before its row write; the "
+            "plain objects are already removed and the first collect's images "
+            "retired, the container just uploaded is dropped", slug, exc_info=True,
         )
         try:
             await asyncio.to_thread(

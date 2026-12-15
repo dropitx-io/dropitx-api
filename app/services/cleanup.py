@@ -162,7 +162,9 @@ async def cleanup_old_revisions(keep_per_share: int = 50) -> int:
                 )
                 deleted += 1
         except Exception as exc:
-            logger.error("Failed to cleanup revisions for share %s: %s", share_id, exc)
+            logger.error(
+                "Failed to cleanup revisions for share %s: %s", share_id, db_error(exc),
+            )
 
     if deleted:
         logger.info("Cleaned up %d old revisions", deleted)

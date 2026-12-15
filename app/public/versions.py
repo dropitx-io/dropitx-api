@@ -468,9 +468,21 @@ async def restore_version(
     restore_page_image_keys: list[str] = []
     if restored_enc is not None and expected_enc is None:
         # Strict, like the transition's collect: an unexpected failure of the
-        # page read fails the restore before anything is removed.
+        # page read fails the restore with the same retryable JSON detail.
+        # Nothing has been saved or removed at this point — the snapshot, the
+        # upload and the row write are all still ahead.
         from app.internal.page_images import collect_page_images
-        restore_page_image_keys = await collect_page_images(client, share_row, strict=True)
+        try:
+            restore_page_image_keys = await collect_page_images(client, share_row, strict=True)
+        except Exception as read_exc:
+            logger.warning(
+                "Failed to read the page of slug=%s before its restore; "
+                "nothing has been saved or removed", slug, exc_info=True,
+            )
+            raise HTTPException(
+                status_code=500,
+                detail="Failed to read the page before encrypting it; retry the request",
+            ) from read_exc
     saved_version_row = await save_version(
         slug=slug,
         content_text=share_row.get("content_text"),

@@ -99,9 +99,14 @@ async def collect_page_images(
     each key of `extra_paths` (a plain publish racing a transition re-creates
     that object with new references); only candidates with a recorded
     ``image_uploads`` row of this owner come back, so only a recorded image is
-    ever retired.
+    ever retired. An encrypted row (``enc_version`` set) reads no object: its
+    content columns are NULL by the schema, and its object is an opaque
+    container — deleting or burning it must not download and decode the whole
+    container for nothing.
 
-    A missing object is a warning and the collect goes on with the column
+    Objects are read whole, one at a time, in whatever number the caller
+    hands over. A missing object is a warning (one line naming the slug and
+    the keys, without a traceback) and the collect goes on with the column
     matches (an interrupted earlier transition leaves a plain row whose object
     is gone, and its retry must complete). Any other read failure raises with
     `strict` on — the caller fails the request before anything is removed —
@@ -118,10 +123,15 @@ async def collect_page_images(
         column_candidates.extend(page_image_keys(row.get(column), owner_id))
     object_candidates: list[str] = []
     paths: list[str] = []
-    if row.get("storage_path"):
-        paths.append(row["storage_path"])
-    paths.extend(extra_paths)
-    for path in dict.fromkeys(paths):
+    if row.get("enc_version") is None:
+        # An encrypted row's object is its DXE1 container: reading it can
+        # only cost the download of ciphertext no image key ever names.
+        if row.get("storage_path"):
+            paths.append(row["storage_path"])
+        paths.extend(extra_paths)
+    paths = list(dict.fromkeys(paths))
+    missing_paths: list[str] = []
+    for path in paths:
         bucket = _bucket_for_path(row, path)
         try:
             raw = await asyncio.to_thread(
@@ -131,7 +141,10 @@ async def collect_page_images(
                 page_image_keys(raw.decode("utf-8", errors="replace"), owner_id)
             )
         except Exception as exc:
-            if strict and not _is_missing_object(exc):
+            if _is_missing_object(exc):
+                missing_paths.append(path)
+                continue
+            if strict:
                 logger.warning(
                     "page images: could not read the object %s of slug=%s "
                     "with strict on; failing the write before anything is "
@@ -145,6 +158,12 @@ async def collect_page_images(
                 slug,
                 exc_info=True,
             )
+    if missing_paths:
+        logger.warning(
+            "page images: %d of the %d objects of slug=%s are missing (%s); "
+            "the column references are the candidates",
+            len(missing_paths), len(paths), slug, ", ".join(missing_paths),
+        )
     candidates = list(dict.fromkeys(column_candidates + object_candidates))
     recorded: set[str] = set()
     if candidates:
@@ -181,16 +200,19 @@ async def _keys_other_plain_shares_use(client, row: dict, keys: list[str]) -> se
     Live plain shares: ``user_id`` = the owner, ``id`` ≠ this row,
     ``enc_version`` NULL, not burned, not a consumed one-time download. Every
     live plain share is read, in pages of 100 ordered by ``updated_at``
-    descending then ``id`` (the cursor is the last row of the page, so a share
-    can be re-read but never skipped; already-read shares are skipped by id).
+    descending then ``id``; the cursor is the last row of the page, so a
+    share can be re-read but never skipped. When a full page brings no share
+    that was not read already (more live plain shares share one
+    ``updated_at`` than a page holds), the scan stops and keeps every
+    undecided key — it never cuts past the shared timestamp.
 
     Bounded per request: a share's text columns are checked first, and its
-    stored object is read only while at least one key is still undecided —
-    at most 50 objects per request, at most 4 MiB per object. A larger object
-    counts as referencing every undecided key, and past the object budget
-    every undecided key is kept. Every such keep logs one line with its
-    reason. A share not readable counts as referencing too: every undecided
-    key is kept (when in doubt, keep).
+    stored object is read only while at least one key is still undecided.
+    Objects are read whole, one at a time, at most 50 per request; an object
+    larger than 4 MiB counts as referencing every undecided key, and past the
+    object budget every undecided key is kept. Every such keep logs one line
+    with its reason. A share not readable counts as referencing too: every
+    undecided key is kept (when in doubt, keep).
     """
     owner_id = row["user_id"]
     undecided: set[str] = set(keys)
@@ -207,7 +229,6 @@ async def _keys_other_plain_shares_use(client, row: dict, keys: list[str]) -> se
         logger.info("page image retire slug=%s: %s", row.get("slug"), reason)
 
     cursor_updated: str | None = None
-    cursor_strict = False  # a page with no new share widens the cut to <
     while not keep_all:
         try:
             query = (
@@ -228,12 +249,11 @@ async def _keys_other_plain_shares_use(client, row: dict, keys: list[str]) -> se
             if cursor_updated is not None:
                 # From the last row of the previous page on: rows of the same
                 # timestamp come again and are skipped by id, so nothing is
-                # ever skipped. A page with no new share is widened to a
-                # strict cut so the scan cannot stall on one timestamp.
-                if cursor_strict:
-                    query = query.lt("updated_at", cursor_updated)
-                else:
-                    query = query.lte("updated_at", cursor_updated)
+                # ever skipped. A full page with no new share means more live
+                # plain shares share one timestamp than a page holds — the
+                # scan keeps every undecided key instead of cutting past the
+                # shared timestamp (which would skip those shares).
+                query = query.lte("updated_at", cursor_updated)
             resp = await asyncio.to_thread(query.execute)
         except Exception:
             logger.warning(
@@ -307,8 +327,16 @@ async def _keys_other_plain_shares_use(client, row: dict, keys: list[str]) -> se
 
         if keep_all or not undecided or len(rows) < _OTHER_SHARE_PAGE:
             break
+        if not saw_new:
+            # A full page of already-read shares: more live plain shares share
+            # one updated_at than a page holds. Cutting past the timestamp
+            # would skip them, so every undecided key is kept instead.
+            keep_everything(
+                f"more than {_OTHER_SHARE_PAGE} live plain shares share one "
+                "updated_at; every undecided key is kept"
+            )
+            break
         cursor_updated = rows[-1].get("updated_at")
-        cursor_strict = not saw_new
         if cursor_updated is None:
             break
 

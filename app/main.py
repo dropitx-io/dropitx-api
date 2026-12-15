@@ -29,11 +29,17 @@ async def lifespan(app: FastAPI):
     under_pytest = "PYTEST_CURRENT_URL" in os.environ
     task: asyncio.Task | None = None
     if not under_pytest:
-        from core.logging_config import setup_logging
+        from core.logging_config import sanitize_uvicorn_error_handler, setup_logging
 
         setup_logging(level=settings.log_level)
-        # The app's lines are new; uvicorn's access lines stay as they are.
+        # Nothing written today is lost: the access lines stay at INFO, and so
+        # do the server's own startup and shutdown lines on uvicorn.error.
         logging.getLogger("uvicorn.access").setLevel(logging.INFO)
+        logging.getLogger("uvicorn.error").setLevel(logging.INFO)
+        # The server's error records ("Exception in ASGI application") go
+        # through the app's sanitizing formatter, so a failed row write never
+        # prints its row on the server's own path.
+        sanitize_uvicorn_error_handler()
         from app.services.cleanup import run_cleanup_loop
 
         task = asyncio.create_task(run_cleanup_loop())

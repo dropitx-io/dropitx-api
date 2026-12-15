@@ -25,6 +25,7 @@ import asyncio
 import logging
 import os
 import re
+import sys
 import uuid
 
 import pytest
@@ -990,8 +991,9 @@ def test_e3_a_check_violation_is_logged_as_class_and_sqlstate(client, seed, capl
             "new row for relation \"shares\" violates check constraint "
             "\"shares_e2ee_ciphertext_only\"",
         )
+        # the attributes exactly as asyncpg sets them on a real error
         exc.sqlstate = "23514"
-        exc.constraint = "shares_e2ee_ciphertext_only"
+        exc.constraint_name = "shares_e2ee_ciphertext_only"
         exc.detail = f"Failing row contains ({CANARY}, {CANARY}, secret)."
         raise exc
 
@@ -1016,6 +1018,14 @@ def test_e3_a_check_violation_is_logged_as_class_and_sqlstate(client, seed, capl
     assert CANARY not in line
     assert "Failing row" not in line
     assert "violates check constraint" not in line
+    # the sanitizer prints the constraint name from the real attribute
+    from core.logging_config import JSONFormatter as _JSONF
+    forced = asyncpg.CheckViolationError("check constraint violated")
+    forced.sqlstate = "23514"
+    forced.constraint_name = "shares_e2ee_ciphertext_only"
+    assert "constraint shares_e2ee_ciphertext_only" in _JSONF().formatException(
+        (type(forced), forced, forced.__traceback__)
+    )
 
     # the formatters print the same shape for a database error and, for any
     # other exception, what they printed before
@@ -1058,7 +1068,8 @@ def test_e3_a_check_violation_is_logged_as_class_and_sqlstate(client, seed, capl
         formatted = JSONFormatter().formatException(ei)
         assert "CheckViolationError" in formatted
         assert "SQLSTATE 23514" in formatted
-        assert getattr(db_exc, "constraint", "") in formatted
+        # the name comes from the attribute asyncpg really sets
+        assert getattr(db_exc, "constraint_name", "") in formatted
 
 
 # ---------------------------------------------------------------------------
@@ -1178,3 +1189,455 @@ def test_g1_a_replace_with_no_row_answers_409_and_stores_nothing(client, seed):
     assert stored[0]["salt"] == body["salt"]
     assert stored[0]["mk_wrapped_pass"] == body["mk_wrapped_pass"]
     assert stored[0]["mk_wrapped_recovery"] == body["mk_wrapped_recovery"]
+
+
+# ---------------------------------------------------------------------------
+# Round 2 (review of PR #38): the log rule on the server's own path, and the
+# smaller truths the review measured
+# ---------------------------------------------------------------------------
+
+R2CANARY = f"ROWVAL-{uuid.uuid4().hex}"
+
+_SHARED_TS = "2026-12-16T00:00:00+00:00"
+
+
+def _db_error_with_row():
+    """An asyncpg-shaped error whose message carries the failing row, the way
+    the database's DETAIL does for a CHECK violation."""
+    import asyncpg
+
+    exc = asyncpg.CheckViolationError(
+        f'new row for relation "shares" violates check constraint "shares_e2ee_ciphertext_only"'
+    )
+    exc.sqlstate = "23514"
+    exc.constraint_name = "shares_e2ee_ciphertext_only"
+    exc.detail = f"Failing row contains ({R2CANARY}, {R2CANARY}, secret)."
+    return exc
+
+
+def _snapshot_logging_state():
+    snap = {
+        "root_level": logging.getLogger().level,
+        "root_handlers": list(logging.getLogger().handlers),
+    }
+    for name in ("uvicorn", "uvicorn.error", "uvicorn.access"):
+        lg = logging.getLogger(name)
+        snap[name] = (list(lg.handlers), lg.level, lg.propagate)
+    return snap
+
+
+def _restore_logging_state(snap):
+    root = logging.getLogger()
+    root.setLevel(snap["root_level"])
+    root.handlers[:] = snap["root_handlers"]
+    for name in ("uvicorn", "uvicorn.error", "uvicorn.access"):
+        handlers, level, propagate = snap[name]
+        lg = logging.getLogger(name)
+        lg.handlers[:] = handlers
+        lg.setLevel(level)
+        lg.propagate = propagate
+
+
+def test_r1_the_servers_error_logger_prints_no_row_after_the_lifespan_setup():
+    """Control: with uvicorn's own logging config alone, a database error
+    logged on uvicorn.error prints its failing row on stderr. After the same
+    setup the lifespan runs (setup_logging + the uvicorn handler sanitizer),
+    neither stream holds the row; the class name and the SQLSTATE are there.
+    The logging state is snapshotted and restored, so the suite's own log
+    capture survives this test (run the log-rule files after it: item 1.2).
+    """
+    import io
+    import logging.config
+    from uvicorn.config import LOGGING_CONFIG
+    from core.logging_config import sanitize_uvicorn_error_handler, setup_logging
+
+    snapshot = _snapshot_logging_state()
+    saved_out, saved_err = sys.stdout, sys.stderr
+    try:
+        out_buf, err_buf = io.StringIO(), io.StringIO()
+        sys.stdout, sys.stderr = out_buf, err_buf
+        logging.config.dictConfig(LOGGING_CONFIG)
+        logger = logging.getLogger("uvicorn.error")
+
+        # control: without the lifespan's setup, the row reaches stderr
+        try:
+            raise _db_error_with_row()
+        except Exception:
+            logger.error("Exception in ASGI application", exc_info=True)
+        assert R2CANARY in err_buf.getvalue()
+
+        # the lifespan's setup
+        setup_logging(level="INFO")
+        sanitize_uvicorn_error_handler()
+        err_buf.seek(0)
+        err_buf.truncate(0)
+        out_buf.seek(0)
+        out_buf.truncate(0)
+
+        # (a) a database error, (b) an ordinary exception raised from one
+        try:
+            raise _db_error_with_row()
+        except Exception:
+            logger.error("Exception in ASGI application", exc_info=True)
+        try:
+            raise _db_error_with_row()
+        except Exception as cause:
+            try:
+                raise RuntimeError("wrapped the database error")
+            except RuntimeError:
+                logger.error("Exception in ASGI application", exc_info=True)
+
+        text_err, text_out = err_buf.getvalue(), out_buf.getvalue()
+        assert R2CANARY not in text_err
+        assert R2CANARY not in text_out
+        assert "CheckViolationError" in text_err
+        assert "SQLSTATE 23514" in text_err
+    finally:
+        sys.stdout, sys.stderr = saved_out, saved_err
+        _restore_logging_state(snapshot)
+
+
+def test_r2_a_database_error_lower_in_the_chain_prints_no_row():
+    """Both chain kinds: a database error that is the cause (raised `from`) or
+    the context (raised inside the except) of the logged exception prints as
+    its one safe line, never its row. An ordinary chain prints both
+    tracebacks, as before."""
+    import sys
+
+    from core.logging_config import JSONFormatter
+
+    # (a) the database error is the cause
+    try:
+        try:
+            raise _db_error_with_row()
+        except Exception as cause:
+            raise RuntimeError("outer failed") from cause
+    except RuntimeError:
+        text = JSONFormatter().formatException(sys.exc_info())
+    assert R2CANARY not in text
+    assert "CheckViolationError" in text
+    assert "SQLSTATE 23514" in text
+    # when a database error is in the chain, only its one safe line prints —
+    # the outer traceback, whose shape is ordinary, is suppressed
+
+    # (b) the database error is the context
+    try:
+        try:
+            raise _db_error_with_row()
+        except Exception:
+            raise RuntimeError("outer failed")
+    except RuntimeError:
+        text = JSONFormatter().formatException(sys.exc_info())
+    assert R2CANARY not in text
+    assert "CheckViolationError" in text
+    assert "SQLSTATE 23514" in text
+
+    # an ordinary chain prints both tracebacks, as before
+    marker_a, marker_b = f"FIRST-{uuid.uuid4().hex}", f"SECOND-{uuid.uuid4().hex}"
+    try:
+        try:
+            raise RuntimeError(f"the first failure {marker_a}")
+        except RuntimeError:
+            raise RuntimeError(f"the second failure {marker_b}")
+    except RuntimeError:
+        text = JSONFormatter().formatException(sys.exc_info())
+    assert marker_a in text
+    assert marker_b in text
+
+
+def test_r4_a_failed_account_key_replace_answers_json_and_logs_no_row(
+    client, seed, caplog, monkeypatch
+):
+    """Mutation: the handler removed at the account-key write → fails (the
+    answer is not the JSON 500)."""
+    owner = seed.user()
+    act_as(owner)
+    body = {
+        "v": 1,
+        "kdf": {"id": "PBKDF2-SHA256", "iterations": 600_000},
+        "salt": b64url(os.urandom(16)),
+        "mk_wrapped_pass": b64url(os.urandom(60)),
+        "mk_wrapped_recovery": b64url(os.urandom(60)),
+    }
+    created = client.put("/api/account/key", json=body, headers=unique_ip())
+    assert created.status_code == 201, created.text
+
+    from core.db import QueryBuilder
+
+    original_update = QueryBuilder._do_update
+
+    async def update_boom_for_account_keys(self, conn):
+        if self._table == "account_keys":
+            raise _db_error_with_row()
+        return await original_update(self, conn)
+
+    monkeypatch.setattr(QueryBuilder, "_do_update", update_boom_for_account_keys)
+    with caplog.at_level(logging.DEBUG):
+        replaced = client.put(
+            "/api/account/key",
+            json={**body, "salt": b64url(os.urandom(16)),
+                  "prev_updated_at": created.json()["updated_at"]},
+            headers=unique_ip(),
+        )
+    monkeypatch.undo()
+
+    assert replaced.status_code == 500, replaced.text
+    assert replaced.json()["detail"] == "Failed to update account key"
+    assert R2CANARY not in caplog.text
+    # nothing was stored: the row still holds the created values
+    stored = seed.db.table("account_keys").select("*").eq("user_id", owner.id).execute().data
+    assert len(stored) == 1
+    assert stored[0]["salt"] == body["salt"]
+
+
+def test_r4_a_failed_password_write_answers_json_and_logs_no_row(
+    client, seed, caplog, monkeypatch
+):
+    """Mutation: the handler removed at the set_password write → fails (the
+    answer is not the JSON 500)."""
+    owner = seed.user()
+    share = seed.share(owner)
+    act_as(owner)
+
+    from core.db import QueryBuilder
+
+    original_update = QueryBuilder._do_update
+
+    async def update_boom_for_shares(self, conn):
+        if self._table == "shares":
+            raise _db_error_with_row()
+        return await original_update(self, conn)
+
+    monkeypatch.setattr(QueryBuilder, "_do_update", update_boom_for_shares)
+    with caplog.at_level(logging.DEBUG):
+        resp = client.post(
+            f"/api/shares/{share['slug']}/set-password",
+            json={"password": "pw-" + R2CANARY, "delete_token": share["delete_token"]},
+            headers=unique_ip(),
+        )
+    monkeypatch.undo()
+
+    assert resp.status_code == 500, resp.text
+    assert resp.json()["detail"] == "Failed to update share"
+    assert R2CANARY not in caplog.text
+    # nothing was stored
+    row = row_of(seed, share["slug"])
+    assert row["password_hash"] is None
+
+
+def test_r5_a_missing_object_is_one_warning_without_a_traceback(
+    client, seed, caplog
+):
+    """Mutation: a traceback put back on the missing-key warning, or the
+    per-key warnings restored → fails (a record carries a traceback, or more
+    than one warning fires)."""
+    owner = seed.user()
+    slug = publish_page(client, seed, owner, "<p>plain v1</p>")
+    # a second plain publish: the page's object and one snapshot exist, and
+    # step 2 of the transition removes both
+    assert client.put(
+        f"/api/publish/{slug}",
+        json={"content": "<p>plain v2</p>"},
+        headers=unique_ip(),
+    ).status_code == 200
+
+    with caplog.at_level(logging.INFO):
+        container, dek = make_container(canary=f"{PAGE_CANARY}-r5")
+        resp = _encrypt_slug(client, slug, container, dek)
+    assert resp.status_code == 200, resp.text
+
+    missing = [
+        r for r in caplog.records
+        if "page images" in r.getMessage() and "are missing" in r.getMessage()
+    ]
+    assert len(missing) == 1, [r.getMessage() for r in caplog.records]
+    assert missing[0].exc_info is None
+    assert missing[0].exc_text is None
+    # the warning names the slug and the missing keys
+    assert f"slug={slug}" in missing[0].getMessage()
+    # the page's own object was removed, so it is one of the named keys
+    assert "shares/" in missing[0].getMessage()
+
+
+def test_r6_an_encrypted_rows_removals_download_nothing(client, seed, monkeypatch):
+    """Mutation: the encrypted-row skip removed from collect_page_images →
+    fails (the delete, the burn or the expired read downloads the
+    container)."""
+    owner = seed.user()
+    act_as(owner)
+
+    downloads: list[str] = []
+    from core.db import StorageBucket
+
+    original_download = StorageBucket.download
+
+    def download_counting(self, path):
+        downloads.append(path)
+        return original_download(self, path)
+
+    monkeypatch.setattr(StorageBucket, "download", download_counting)
+
+    # delete of an encrypted share
+    container, dek = make_container(canary=f"{PAGE_CANARY}-r6a")
+    created = client.post(
+        "/api/encrypted",
+        files={"file": ("item.dxe", container, "application/octet-stream")},
+        data={"dek_wrapped_owner": dek, "delete_token": f"tok-{uuid.uuid4().hex}"},
+        headers=unique_ip(),
+    )
+    assert created.status_code == 200, created.text
+    enc1 = seed.adopt(created.json()["slug"])
+    deleted = client.request(
+        "DELETE",
+        f"/api/shares/{enc1['slug']}",
+        json={"delete_token": enc1["delete_token"]},
+        headers=unique_ip(),
+    )
+    assert deleted.status_code in (200, 204), deleted.text
+    assert seed.db.table("shares").select("id").eq("id", enc1["id"]).execute().data == []
+    assert downloads == [], downloads
+
+    # burn of an encrypted share
+    container, dek = make_container(canary=f"{PAGE_CANARY}-r6b")
+    created = client.post(
+        "/api/encrypted",
+        files={"file": ("item.dxe", container, "application/octet-stream")},
+        data={"dek_wrapped_owner": dek, "delete_token": f"tok-{uuid.uuid4().hex}"},
+        headers=unique_ip(),
+    )
+    enc2 = seed.adopt(created.json()["slug"])
+    burned = client.post(
+        f"/api/shares/{enc2['slug']}/burn",
+        json={"delete_token": enc2["delete_token"]},
+        headers=unique_ip(),
+    )
+    assert burned.status_code == 200, burned.text
+    assert row_of(seed, enc2["slug"])["burned"] is True
+    assert downloads == [], downloads
+
+    # expired read of an encrypted share
+    container, dek = make_container(canary=f"{PAGE_CANARY}-r6c")
+    created = client.post(
+        "/api/encrypted",
+        files={"file": ("item.dxe", container, "application/octet-stream")},
+        data={"dek_wrapped_owner": dek, "expires_in": "1h"},
+        headers=unique_ip(),
+    )
+    enc3 = seed.adopt(created.json()["slug"])
+    seed.db.table("shares").update(
+        {"expires_at": "2000-01-01T00:00:00+00:00"}
+    ).eq("id", enc3["id"]).execute()
+    act_as(None)
+    read = client.get(f"/api/shares/{enc3['slug']}/content", headers=unique_ip())
+    assert read.status_code == 410, read.text
+    assert seed.db.table("shares").select("id").eq("id", enc3["id"]).execute().data == []
+    assert downloads == [], downloads
+
+
+def test_r8_shares_sharing_one_timestamp_keep_the_image(client, seed, caplog):
+    """Mutation: the strict timestamp cut put back → fails (the image that
+    only share 120 names is retired)."""
+    owner = seed.user()
+    img = upload_image(client, seed, owner)
+
+    # 120 live plain shares that share one updated_at; the row with the
+    # smallest id (position 120 of the page order) is the only one naming the
+    # image — explicit ids make that order deterministic.
+    import uuid as uuidlib
+
+    rows = []
+    for i in range(120):
+        body = "<p>filler</p>"
+        rows.append({
+            "id": str(uuidlib.UUID(int=uuidlib.uuid4().int)),
+            "slug": f"left-{uuid.uuid4().hex[:12]}",
+            "title": "leftover ts filler",
+            "filename": f"t{i}.html",
+            "storage_path": None,
+            "mime_type": "text/html",
+            "source": "upload",
+            "content": body,
+            "content_text": body,
+            "user_id": owner.id,
+            "delete_token": f"tok-{uuid.uuid4().hex}",
+            "updated_at": _SHARED_TS,
+        })
+    ref_row = min(rows, key=lambda r: uuidlib.UUID(r["id"]).int)
+    ref_body = img_reference(img["url"])
+    ref_row["content"] = ref_body
+    ref_row["content_text"] = ref_body
+    created = seed.db.table("shares").insert(rows).execute().data
+    for r in created:
+        seed.shares.append(r["id"])
+
+    # the transitioning page names the image too: its key is what the retire
+    # decides, and share 120 (past the first page, sharing the timestamp) is
+    # the only other live plain share naming it
+    slug = publish_page(client, seed, owner, img_reference(img["url"]))
+    with caplog.at_level(logging.INFO):
+        container, dek = make_container(canary=f"{PAGE_CANARY}-r8")
+        resp = _encrypt_slug(client, slug, container, dek)
+    assert resp.status_code == 200, resp.text
+
+    # the image only share 120 names stays, and the line says why
+    assert object_bytes(html_files(seed), img["key"]) is not None
+    assert "share one" in caplog.text
+    assert "every undecided key is kept" in caplog.text
+
+
+def test_r9_the_restores_strict_read_failure_answers_the_retryable_detail(
+    client, seed, monkeypatch
+):
+    """Mutation: the handler removed from the restore's strict collect →
+    fails (the answer is the bare 500, not the retryable JSON detail)."""
+    owner = seed.user()
+    act_as(owner)
+    slug = publish_page(client, seed, owner, "<p>plain v1</p>")
+    container, dek = make_container(canary=f"{PAGE_CANARY}-r9")
+    assert _encrypt_slug(client, slug, container, dek).status_code == 200
+    assert client.put(
+        f"/api/publish/{slug}",
+        json={"content": "<p>turned off</p>", "encrypted": False},
+        headers=unique_ip(),
+    ).status_code == 200
+
+    versions_before = (
+        seed.db.table("share_versions").select("id")
+        .eq("share_slug", slug).execute().data
+    )
+    row_before = row_of(seed, slug)
+    page_object = row_before["storage_path"]
+
+    original_download = StorageBucket.download
+
+    def download_boom_for_page(self, path):
+        if path == page_object:
+            raise RuntimeError("storage exploded")
+        return original_download(self, path)
+
+    monkeypatch.setattr(StorageBucket, "download", download_boom_for_page)
+    enc_versions = (
+        seed.db.table("share_versions").select("version_num")
+        .eq("share_slug", slug)
+        .not_.is_("enc_version", "null")
+        .execute().data
+    )
+    restored = client.post(
+        f"/api/shares/{slug}/versions/{enc_versions[0]['version_num']}/restore",
+        headers=unique_ip(),
+    )
+    monkeypatch.undo()
+
+    assert restored.status_code == 500, restored.text
+    assert restored.json()["detail"] == (
+        "Failed to read the page before encrypting it; retry the request"
+    )
+    # nothing saved, nothing removed, the row unchanged
+    assert (
+        seed.db.table("share_versions").select("id")
+        .eq("share_slug", slug).execute().data == versions_before
+    )
+    assert object_bytes(html_files(seed), page_object) is not None
+    row_now = row_of(seed, slug)
+    assert row_now["enc_version"] is None
+    assert row_now["storage_path"] == row_before["storage_path"]

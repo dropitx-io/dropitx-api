@@ -199,6 +199,13 @@ async def encrypt_share(
     6. Also sets the share as password-protected
 
     Returns the share URL — caller should append the encryption key fragment.
+
+    The row is read again right before the upload and the row write requires
+    the `updated_at` the handler read to be unchanged, so an owner write that
+    ran in between answers 409 `share_state_conflict`. What that 409 path
+    cannot undo: the object was already overwritten in place at the row's own
+    key, so a lost race leaves the winner's row pointing at this request's
+    ciphertext until the owner writes again.
     """
     if user is None and not body.delete_token:
         raise HTTPException(status_code=401, detail="Authentication required")
@@ -319,10 +326,8 @@ async def encrypt_share(
     # And it requires the row's updated_at to still be the value the handler
     # read: the trigger stamps every update, so any owner write that ran since
     # — including one during this request's own upload — moves it, the update
-    # matches nothing and the answer is 409 share_state_conflict. What that
-    # 409 path cannot undo: the object was already overwritten in place at the
-    # row's own key, so a lost race leaves the winner's row pointing at this
-    # request's ciphertext until the owner writes again.
+    # matches nothing and the answer is 409 share_state_conflict (the
+    # docstring records what that 409 path cannot undo).
     cond = client.table("shares").update(update_data).eq("id", row["id"])
     cond = guard_content_not_gone(cond)
     cond = cond.eq("updated_at", expected_updated_at)
@@ -380,6 +385,13 @@ async def reencrypt_share(
     Decrypts with old password, re-encrypts with new password.
     Useful for password rotation or adding double protection.
     Auth: share owner OR delete_token.
+
+    The row is read again right before the upload and the row write requires
+    the `updated_at` the handler read to be unchanged, so an owner write that
+    ran in between answers 409 `share_state_conflict`. What that 409 path
+    cannot undo: the object was already overwritten in place at the row's own
+    key, so a lost race leaves the winner's row pointing at this request's
+    ciphertext until the owner writes again.
     """
     if user is None and not body.delete_token:
         raise HTTPException(status_code=401, detail="Authentication required")
@@ -417,7 +429,7 @@ async def reencrypt_share(
             status_code=409,
             detail={
                 "code": "multipart_share_unsupported",
-                "message": "A share with multiple files cannot be encrypted in Stage 1",
+                "message": "A share with multiple files cannot be re-encrypted in Stage 1",
             },
         )
 
@@ -516,10 +528,8 @@ async def reencrypt_share(
     # And it requires the row's updated_at to still be the value the handler
     # read: any owner write that ran since — including one during this
     # request's own upload — moves it, the update matches nothing and the
-    # answer is 409 share_state_conflict. What that 409 path cannot undo: the
-    # object was already overwritten in place at the row's own key, so a lost
-    # race leaves the winner's row pointing at this request's ciphertext until
-    # the owner writes again.
+    # answer is 409 share_state_conflict (the docstring records what that 409
+    # path cannot undo).
     cond = client.table("shares").update(update_data).eq("id", row["id"])
     cond = guard_content_not_gone(cond)
     cond = cond.eq("updated_at", expected_updated_at)

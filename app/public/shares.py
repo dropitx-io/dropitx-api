@@ -28,6 +28,7 @@ from core.rate_limit import (
     rate_limit_exceeded,
 )
 from core.security import hash_password, verify_password
+from core.db import db_error
 from core.supabase import get_admin_client
 from core.thumbnail import remove_thumbnail
 from models.share import GroupFile, ShareMeta
@@ -623,12 +624,21 @@ async def set_password(
     client = get_admin_client()
     if password_hash and row.get("storage_path"):
         await remove_thumbnail(row["storage_path"])
-    await asyncio.to_thread(
-        lambda: client.table("shares")
-        .update({"password_hash": password_hash})
-        .eq("id", row["id"])
-        .execute()
-    )
+    # A failed write's database error carries the password hash in its row: it
+    # is logged as class name and SQLSTATE only, and answers the JSON 500 the
+    # sibling writers answer.
+    try:
+        await asyncio.to_thread(
+            lambda: client.table("shares")
+            .update({"password_hash": password_hash})
+            .eq("id", row["id"])
+            .execute()
+        )
+    except Exception as exc:
+        logger.error(
+            "Password update failed for slug=%s: %s", slug, db_error(exc),
+        )
+        raise HTTPException(status_code=500, detail="Failed to update share") from exc
 
     return {"detail": "Password updated"}
 
