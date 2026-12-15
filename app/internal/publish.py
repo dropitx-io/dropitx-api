@@ -120,7 +120,9 @@ async def publish(
         raise HTTPException(status_code=500, detail="Failed to upload content") from exc
 
     # Insert into shares table
-    plain_text = _plain_text(body.content, mime_type)
+    # No text extraction for any encrypted row (design §4): legacy server-side
+    # encryption and DXE1 rows both store ciphertext only.
+    plain_text = None if body.encrypted else _plain_text(body.content, mime_type)
     share_url = share_page_url(slug)
 
     # Compute expiration (A4)
@@ -159,7 +161,7 @@ async def publish(
             "title": body.title,
             "is_private": body.is_private,
             "delete_token": delete_token,
-            "content_text": plain_text[:5000],
+            "content_text": None if plain_text is None else plain_text[:5000],
             "file_size": len(body.content.encode("utf-8")),
             "mime_type": mime_type,
             "source": "editor",
@@ -292,17 +294,35 @@ async def update_publish(
     if existing.get("user_id") != user.id:
         raise HTTPException(status_code=403, detail="Not authorized to update this share")
 
-    # Save old version (A8)
+    # A DXE1-encrypted row is refused here unless the owner is turning
+    # encryption off on purpose (design §4): the body must say encrypted=false.
+    was_encrypted = existing.get("enc_version") is not None
+    if was_encrypted and ("encrypted" not in body.model_fields_set or body.encrypted):
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "encrypted_conflict",
+                "message": "This share is encrypted; pass encrypted=false to turn encryption off",
+            },
+        )
+
+    # Save old version (A8); an encrypted current state keeps its own wrapped DEK.
     from app.public.versions import save_version
     await save_version(
         slug=slug,
         content_text=existing.get("content_text"),
         storage_path=existing.get("storage_path"),
+        enc_version=existing.get("enc_version"),
+        dek_wrapped_owner=existing.get("dek_wrapped_owner"),
+        file_size=existing.get("file_size"),
     )
 
     # Upload new content; the share keeps the content type it was published with
     storage_path = f"shares/{slug}.html"
     mime_type = existing.get("mime_type") or "text/html"
+    if was_encrypted:
+        # Plain again: the content type is the editor's, not the container's.
+        mime_type = "text/html"
     try:
         await asyncio.to_thread(
             lambda: client.storage.from_("html-files").upload(
@@ -320,15 +340,21 @@ async def update_publish(
         from core.thumbnail import remove_thumbnail
         await remove_thumbnail(storage_path)
 
-    # Build update data
-    plain_text = _plain_text(body.content, mime_type)
+    # Build update data. No text extraction for any encrypted row (design §4).
+    plain_text = None if body.encrypted else _plain_text(body.content, mime_type)
     update_data: dict = {
-        "content_text": plain_text[:5000],
+        "content_text": None if plain_text is None else plain_text[:5000],
         "file_size": len(body.content.encode("utf-8")),
         "encrypted": body.encrypted,
         "encryption_iv": body.encryption_iv,
         "encryption_salt": body.encryption_salt,
     }
+    if was_encrypted:
+        # Turning encryption off on purpose: the row becomes a plain row again.
+        update_data["enc_version"] = None
+        update_data["dek_wrapped_owner"] = None
+        update_data["mime_type"] = mime_type
+        update_data["filename"] = f"{slug}.html"
     if body.title is not None:
         update_data["title"] = body.title
     if body.is_private is not None:
@@ -356,6 +382,20 @@ async def update_publish(
     except Exception as exc:
         logger.error("DB update failed for slug=%s: %s", slug, exc)
         raise HTTPException(status_code=500, detail="Failed to update share") from exc
+
+    if was_encrypted:
+        # The old container survives only in the version snapshot saved above;
+        # the live object the row pointed at is gone.
+        try:
+            await asyncio.to_thread(
+                lambda: client.storage.from_("html-files").remove(
+                    [existing.get("storage_path")]
+                )
+            )
+        except Exception:
+            logger.warning(
+                "Failed to remove the retired container of slug=%s", slug, exc_info=True
+            )
 
     share_url = share_page_url(slug)
 

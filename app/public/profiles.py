@@ -109,6 +109,8 @@ async def _open_shares(user_id: str) -> list[dict]:
         .eq("is_private", False)
         .eq("burned", False)
         .is_("password_hash", None)
+        # Encrypted shares are left out of every public listing (design §4).
+        .is_("enc_version", None)
         .execute()
     )
     shares = [
