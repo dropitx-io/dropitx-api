@@ -345,7 +345,7 @@ Source: `app/internal/publish.py` (mounted under `/api`). Both routes require a 
 
 ## Internal — Account key (JWT session or API key; write scope for PUT)
 
-Source: `app/internal/e2ee.py` (mounted under `/api`). The server stores only the two wrapped copies of the account's master key plus public KDF parameters (DXE1 §1); it never sees the passphrase, the recovery code or any key. GET needs a session or a key with `read`; PUT needs a session or a key with `write`; both hit the upload rate-limit bucket. **Team keys (`sht_`) are refused with 403 `team_key_not_allowed`** — their `user_id` is the key creator's, so a holder could otherwise read the creator's key material, replace it, or encrypt the creator's shares. Errors carry a stable `code` in `detail`. Every response carries `Cache-Control: no-store`, and the data layer's DEBUG SQL log redacts this table's parameters.
+Source: `app/internal/e2ee.py` (mounted under `/api`). The server stores only the two wrapped copies of the account's master key plus public KDF parameters (DXE1 §1); it never sees the passphrase, the recovery code or any key. GET needs a session or a key with `read`; PUT needs a session or a key with `write`; both hit the upload rate-limit bucket. **Team keys (`sht_`) are refused with 403 `team_key_not_allowed`** — their `user_id` is the key creator's, so a holder could otherwise read the creator's key material, replace it, or encrypt the creator's shares. Errors carry a stable `code` in `detail`. **Every answer carries `Cache-Control: no-store` — every status, errors included** (401/403/404/400/409/422/429 as much as 200/201): set by the middleware in `app/main.py` for exactly these two paths, so no cache can ever hold key material or a cacheable "no key yet" 404. A response that already carries the header is left as it is, and the data layer's DEBUG SQL log redacts this table's parameters.
 
 | Method | Path | Description |
 |---|---|---|
@@ -354,7 +354,7 @@ Source: `app/internal/e2ee.py` (mounted under `/api`). The server stores only th
 
 ## Internal — Account (JWT session or personal API key with read)
 
-Source: `app/internal/account.py` (mounted under `/api`). The caller's plan, storage limit and usage, plus the per-request size caps the API enforces today (imported from the enforcing modules, never copied). **Team keys (`sht_`) are refused with 403 `team_key_not_allowed`**, as on `/api/account/key`; no credentials → 401; a key without `read` → 403 `insufficient_scope`. Every response carries `Cache-Control: no-store`.
+Source: `app/internal/account.py` (mounted under `/api`). The caller's plan, storage limit and usage, plus the per-request size caps the API enforces today (imported from the enforcing modules, never copied). **Team keys (`sht_`) are refused with 403 `team_key_not_allowed`**, as on `/api/account/key`; no credentials → 401; a key without `read` → 403 `insufficient_scope`. **Every answer carries `Cache-Control: no-store` — every status, errors included** (the same middleware in `app/main.py` as the account-key paths): the numbers are the account's billing surface, and an error answer must not become cacheable either.
 
 | Method | Path | Description |
 |---|---|---|
