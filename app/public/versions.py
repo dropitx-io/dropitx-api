@@ -75,7 +75,7 @@ async def list_versions(
     try:
         share_resp = await asyncio.to_thread(
             lambda: client.table("shares")
-            .select("user_id")
+            .select("user_id, enc_version")
             .eq("slug", slug)
             .execute()
         )
@@ -89,11 +89,19 @@ async def list_versions(
     if share_resp.data[0].get("user_id") != user.id:
         raise HTTPException(status_code=403, detail="Not authorized")
 
+    # A DXE1 row keeps no plain version history: the plain-past purge owns
+    # every plain version row, and a raced one survives only a failed
+    # best-effort sweep. A plain row's `content_text` must never be listed
+    # beside an encrypted share, so only encrypted versions are listed there.
+    encrypted_share = share_resp.data[0].get("enc_version") is not None
+
     # Fetch versions
     try:
+        query = client.table("share_versions")
+        if encrypted_share:
+            query = query.not_.is_("enc_version", "null")
         resp = await asyncio.to_thread(
-            lambda: client.table("share_versions")
-            .select("*", count="exact")
+            lambda: query.select("*", count="exact")
             .eq("share_slug", slug)
             .order("version_num", desc=True)
             .execute()
@@ -123,7 +131,7 @@ async def get_version(
     try:
         share_resp = await asyncio.to_thread(
             lambda: client.table("shares")
-            .select("user_id")
+            .select("user_id, enc_version")
             .eq("slug", slug)
             .execute()
         )
@@ -137,11 +145,17 @@ async def get_version(
     if share_resp.data[0].get("user_id") != user.id:
         raise HTTPException(status_code=403, detail="Not authorized")
 
+    # As in the listing: on a DXE1 row a plain version row (a raced leftover)
+    # is not part of the history and its `content_text` is never served.
+    encrypted_share = share_resp.data[0].get("enc_version") is not None
+
     # Fetch specific version
     try:
+        query = client.table("share_versions")
+        if encrypted_share:
+            query = query.not_.is_("enc_version", "null")
         resp = await asyncio.to_thread(
-            lambda: client.table("share_versions")
-            .select("*")
+            lambda: query.select("*")
             .eq("share_slug", slug)
             .eq("version_num", version_num)
             .execute()
@@ -400,6 +414,26 @@ async def restore_version(
         await _discard_saved_version(client, saved_version_row)
         await _remove_upload_if_unreferenced(client, slug, share_storage_path)
         raise _share_state_conflict()
+
+    if restored_enc is not None and expected_enc is None:
+        # The row was plain and is encrypted again: the plain history the
+        # turned-off period left beside it must go, exactly as the
+        # plain-to-encrypted transition removes it — the one purge helper, so
+        # the two paths cannot drift. Best effort after the row update: a
+        # failure logs a warning and never fails the request. Encrypted
+        # version rows and .dxe snapshots stay. A restore of an encrypted
+        # version onto an already-encrypted row has no plain past, and the
+        # key the row points at is a container key, not a plain one — the
+        # purge must not run there.
+        from app.internal.e2ee import _purge_plain_history
+        from app.v1.document_helpers import bucket_for
+        await _purge_plain_history(
+            client,
+            slug,
+            share_row["id"],
+            [expected_path] if expected_path else [],
+            bucket_for(share_row),
+        )
 
     # The restore won: drop the superseded live object. In both directions the
     # key the row pointed at differs from the target now (a container restored
