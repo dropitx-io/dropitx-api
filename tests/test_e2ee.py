@@ -661,3 +661,104 @@ def test_v1_document_read_of_an_encrypted_share_reports_encrypted_with_no_conten
     assert by_slug[slug]["encrypted"] is True
     assert by_slug[slug]["enc_version"] == 1
     assert by_slug[slug]["content"] == ""
+
+
+def test_v1_privacy_only_patch_of_an_encrypted_share_changes_is_private_alone(client, seed):
+    owner = seed.user()
+    act_as(owner)
+    slug = post_encrypted(client, is_private=False)["slug"]
+    seed.adopt(slug)
+    _v1_personal_key(seed, owner)
+
+    before = row_of(seed, slug)
+    assert before["is_private"] is False
+
+    resp = client.patch(f"/api/v1/documents/{slug}", json={"is_private": True})
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["is_private"] is True
+    assert body["encrypted"] is True
+    assert body["enc_version"] == 1
+    assert body["content"] == ""  # no content in the answer either
+
+    # Whole-row compare: is_private is the one column that moved — no revision
+    # claim, no authorship columns, no content column. (updated_at rides along:
+    # trigger_shares_updated_at stamps it on every UPDATE of the row, including
+    # a plain share's privacy toggle.)
+    after = row_of(seed, slug)
+    assert after["is_private"] is True
+    changed = {k for k in after if after[k] != before[k]}
+    assert changed - {"updated_at"} == {"is_private"}
+
+
+def test_v1_patch_with_title_on_an_encrypted_share_is_refused(client, seed):
+    owner = seed.user()
+    act_as(owner)
+    slug = post_encrypted(client)["slug"]
+    seed.adopt(slug)
+    _v1_personal_key(seed, owner)
+
+    before = row_of(seed, slug)
+
+    resp = client.patch(f"/api/v1/documents/{slug}", json={"title": f"leaky title {CANARY}"})
+    assert resp.status_code == 409
+    assert resp.json()["detail"]["code"] == "encrypted_conflict"
+    assert row_of(seed, slug) == before
+
+
+def test_v1_patch_with_content_and_privacy_on_an_encrypted_share_is_refused(client, seed):
+    """A privacy toggle mixed with a content field is still a content write."""
+    owner = seed.user()
+    act_as(owner)
+    slug = post_encrypted(client)["slug"]
+    seed.adopt(slug)
+    _v1_personal_key(seed, owner)
+
+    before = row_of(seed, slug)
+
+    resp = client.patch(
+        f"/api/v1/documents/{slug}",
+        json={"content": f"<p>plain {CANARY}</p>", "is_private": True},
+    )
+    assert resp.status_code == 409
+    assert resp.json()["detail"]["code"] == "encrypted_conflict"
+    assert row_of(seed, slug) == before
+
+
+def test_v1_privacy_patch_on_an_encrypted_share_requires_the_owner(client, seed):
+    owner = seed.user()
+    act_as(owner)
+    slug = post_encrypted(client)["slug"]
+    seed.adopt(slug)
+    _v1_personal_key(seed, seed.user())  # someone else's personal key
+
+    resp = client.patch(f"/api/v1/documents/{slug}", json={"is_private": True})
+    assert resp.status_code == 403
+
+
+def test_v1_access_grant_works_on_an_encrypted_private_share(client, seed):
+    owner = seed.user()
+    grantee = seed.user()
+    handle = seed.username(grantee, f"enc-viewer-{uuid.uuid4().hex[:8]}")
+    act_as(owner)
+    slug = post_encrypted(client, is_private=True)["slug"]
+    seed.adopt(slug)
+    _v1_personal_key(seed, owner)
+
+    before = row_of(seed, slug)
+
+    resp = client.put(
+        f"/api/v1/documents/{slug}/access",
+        json={"username": handle, "role": "viewer"},
+    )
+    assert resp.status_code == 200, resp.text
+    grant = resp.json()
+    assert "content" not in grant  # the grant carries no content
+    assert grant["role"] == "viewer"
+    assert grant["user_id"] == grantee.id
+
+    grants = seed.db.table("share_access").select("*").eq("share_id", before["id"]).execute().data
+    assert [g["user_id"] for g in grants] == [grantee.id]
+
+    # The grant writes share_access only: the encrypted row is untouched.
+    assert row_of(seed, slug) == before

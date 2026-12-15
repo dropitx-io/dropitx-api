@@ -44,6 +44,11 @@ router = APIRouter(prefix="/documents", tags=["Documents"])
 
 _STORAGE_BUCKET = "shares"
 
+# DocumentUpdate fields that carry or describe content. On a DXE1-encrypted row
+# any of these in the request is a 409 before any write (the row's CHECK
+# constraints refuse content columns); a privacy-only request is allowed.
+_CONTENT_BEARING_FIELDS = frozenset({"content", "filename", "title", "encryption_iv", "encryption_salt"})
+
 # ---------------------------------------------------------------------------
 # Request / Response DTOs
 # ---------------------------------------------------------------------------
@@ -378,6 +383,14 @@ async def update_document(
     and the document has moved on, nothing is written and the answer is 409
     `revision_conflict` with the `current_revision`. Without a precondition the update
     is last-writer-wins, as before.
+
+    On a DXE1-encrypted row (`enc_version` set) a request carrying any content-bearing
+    field (`content`, `filename`, `title`, `encryption_iv`, `encryption_salt`) is
+    refused with 409 `encrypted_conflict` before any write. A privacy-only request
+    (only `is_private`, optionally `expected_revision`) is allowed: `is_private` is
+    the one column written — no revision claim, no authorship columns, no content
+    column — so the row changes in that field alone and the container's revision
+    history stays coherent.
     """
     if not body.content and body.filename is None and body.title is None and body.is_private is None:
         raise HTTPException(status_code=400, detail="No fields to update")
@@ -392,7 +405,7 @@ async def update_document(
     attempts = 1 if expected is not None else 2
     for attempt in range(attempts):
         row = await find_document(client, slug, auth, for_content=True, need="editor")
-        if row.get("enc_version") is not None:
+        if row.get("enc_version") is not None and (_CONTENT_BEARING_FIELDS & body.model_fields_set):
             raise encrypted_conflict()
         if auth.team_id is not None and body.is_private is not None:
             raise HTTPException(status_code=403, detail="Team keys cannot change a document's privacy")
@@ -400,6 +413,26 @@ async def update_document(
             raise HTTPException(status_code=403, detail="Only the owner can change a document's privacy")
         if expected is not None and expected != row["revision"]:
             raise revision_conflict(row["revision"])
+
+        if row.get("enc_version") is not None:
+            # Privacy-only on an encrypted row (content fields refused above):
+            # `is_private` is the one column written — no revision claim, no
+            # authorship, no content column — and the answer carries no content.
+            try:
+                toggled = await asyncio.to_thread(
+                    lambda: client.table("shares")
+                    .update({"is_private": body.is_private})
+                    .eq("id", row["id"])
+                    .execute()
+                )
+            except Exception as exc:
+                logger.error("Privacy update failed for %s: %s", slug, exc)
+                raise HTTPException(status_code=500, detail="Failed to update document") from exc
+            new_row = (toggled.data or [None])[0]
+            if new_row is None:
+                raise HTTPException(status_code=500, detail="Failed to update document")
+            response.headers["ETag"] = etag_for(new_row)
+            return _to_response(new_row, "")
 
         # Save the content being replaced as a snapshot of its own revision number
         if body.content:
