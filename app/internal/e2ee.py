@@ -826,6 +826,12 @@ async def _transition_plain_to_encrypted(
     plain_bucket = bucket_for(existing)
     sweep_buckets = list(dict.fromkeys([plain_bucket, "html-files"]))
 
+    # The page's uploaded images are collected while the plain object can
+    # still be read — step 2 below removes it — and retired after the row
+    # update has been won (best effort, like the sweep).
+    from app.internal.page_images import collect_page_images
+    page_image_keys = await collect_page_images(client, existing)
+
     try:
         if removal:
             for bucket in sweep_buckets:
@@ -909,6 +915,8 @@ async def _transition_plain_to_encrypted(
     await _purge_plain_history(
         client, slug, share_id, plain_paths, plain_bucket,
     )
+    from app.internal.page_images import retire_page_images
+    await retire_page_images(client, existing, page_image_keys)
     return update
 
 
