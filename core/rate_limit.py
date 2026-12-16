@@ -138,3 +138,18 @@ def check_share_meta_rate_limit(ip: str) -> RateLimitResult:
     Generous because a server-rendered share page and its unfurlers look metadata up repeatedly.
     """
     return _check_rpc(f"share_meta:{ip}", max_attempts=300, window_secs=60, fail_open=True)
+
+
+# Vault writes (create / rename / delete a vault, push / delete an item) per user.
+VAULT_WRITES_PER_MINUTE = 120
+
+
+def check_vault_write_rate_limit(user_id: str) -> RateLimitResult:
+    """120 vault writes per minute per user (the bucket is the account, not the IP:
+    one account on many addresses is still one account). Fail-open."""
+    return _check_rpc(
+        f"vaultw:{user_id}",
+        max_attempts=VAULT_WRITES_PER_MINUTE,
+        window_secs=60,
+        fail_open=True,
+    )

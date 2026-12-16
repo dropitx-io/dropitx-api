@@ -128,10 +128,18 @@ $$ LANGUAGE sql STABLE;
 -- =========================================================================
 -- account_storage_used — 09's definition plus the account's vault items (g)
 -- =========================================================================
--- Rules a–f are 09's, unchanged. g: the bytes of the live vault items of the
--- account's vaults (a tombstone is 0). NULL sizes count as 0. STABLE.
+-- Rules a–f are 09's, unchanged. g: for every vault item row of the account's
+-- vaults, its live bytes (a tombstone is 0) PLUS a fixed per-row overhead
+-- (vault_row_overhead_bytes(), 512), tombstones included: a row costs the
+-- database something even when its blob is gone, so a million tiny items or
+-- tombstones cannot ride for free. NULL sizes count as 0. STABLE.
 -- This replaces 09's function: applying 09 again after this file would drop
 -- rule g, so a live database applies the files in order, once.
+CREATE OR REPLACE FUNCTION vault_row_overhead_bytes()
+RETURNS BIGINT AS $$
+    SELECT 512::BIGINT;
+$$ LANGUAGE sql IMMUTABLE;
+
 CREATE OR REPLACE FUNCTION account_storage_used(p_user_id TEXT)
 RETURNS BIGINT AS $$
     SELECT COALESCE((
@@ -167,12 +175,27 @@ RETURNS BIGINT AS $$
         JOIN file_requests fr ON fr.id = fru.file_request_id
         WHERE fr.user_id = p_user_id
     ) + (
-        SELECT COALESCE(SUM(vi.size_bytes), 0)::BIGINT
+        SELECT COALESCE(SUM(COALESCE(vi.size_bytes, 0) + vault_row_overhead_bytes()), 0)::BIGINT
         FROM vault_items vi
         JOIN vaults v ON v.id = vi.vault_id
         WHERE v.user_id = p_user_id
     ), 0);
 $$ LANGUAGE sql STABLE;
+
+
+-- The same number, read under the account's vault lock: the quota gate of every
+-- other storing path calls this one, so a check waits for a vault push that is
+-- in flight for the same account and then sees its committed bytes. The lock is
+-- the one vault_create / vault_put_item / vault_delete_item take. It lasts for
+-- this call's transaction only: it orders the check after a running push, it
+-- does not hold the account still until the caller's own write.
+CREATE OR REPLACE FUNCTION account_storage_used_locked(p_user_id TEXT)
+RETURNS BIGINT AS $$
+BEGIN
+    PERFORM pg_advisory_xact_lock(hashtextextended('vault-account:' || p_user_id, 0));
+    RETURN account_storage_used(p_user_id);
+END;
+$$ LANGUAGE plpgsql;
 
 -- =========================================================================
 -- Sync functions. Every one takes the caller (p_user_id) and finds the vault
@@ -229,7 +252,9 @@ $$ LANGUAGE plpgsql;
 --   p_expected_revision N  = replace revision N (also a tombstone's: restores it)
 -- Statuses: created | updated | conflict (item = the current metadata) |
 -- item_not_found (expected > 0 but the id does not exist) | vault_not_found |
--- storage_limit (used_bytes, limit_bytes; nothing is written).
+-- item_limit (item_limit, item_count: the vault already holds p_item_limit rows,
+-- tombstones included) | storage_limit (used_bytes, limit_bytes). A refusal
+-- writes nothing.
 -- Lock order: the account's advisory lock, then the vault row. The vault row's
 -- lock is what serialises the change numbers of one vault.
 CREATE OR REPLACE FUNCTION vault_put_item(
@@ -238,7 +263,8 @@ CREATE OR REPLACE FUNCTION vault_put_item(
     p_item_id UUID,
     p_expected_revision INTEGER,
     p_dek_wrapped TEXT,
-    p_blob BYTEA
+    p_blob BYTEA,
+    p_item_limit INTEGER DEFAULT 50000
 ) RETURNS JSONB AS $$
 DECLARE
     v_vault vaults%ROWTYPE;
@@ -246,6 +272,8 @@ DECLARE
     v_found BOOLEAN;
     v_old BIGINT := 0;
     v_new BIGINT := octet_length(p_blob);
+    v_grow BIGINT;
+    v_count INTEGER;
     v_used BIGINT;
     v_limit BIGINT;
     v_seq BIGINT;
@@ -268,12 +296,26 @@ BEGIN
         RETURN jsonb_build_object('status', 'item_not_found');
     END IF;
 
+    -- Row cap: a new row (live or tombstone, they are rows all the same) is
+    -- refused once the vault holds p_item_limit rows. Replacing or deleting an
+    -- existing row never adds one. Nothing is written, not even a change number.
+    IF NOT v_found THEN
+        SELECT count(*) INTO v_count FROM vault_items WHERE vault_id = p_vault_id;
+        IF v_count >= p_item_limit THEN
+            RETURN jsonb_build_object(
+                'status', 'item_limit', 'item_limit', p_item_limit, 'item_count', v_count
+            );
+        END IF;
+    END IF;
+
     -- Quota: only a write that grows the account is checked (a shrink never
-    -- fails). At the limit exactly is allowed.
-    IF v_new > v_old THEN
+    -- fails). A new row also costs the fixed row overhead; a replace keeps its
+    -- row. At the limit exactly is allowed.
+    v_grow := v_new - v_old + CASE WHEN v_found THEN 0 ELSE vault_row_overhead_bytes() END;
+    IF v_grow > 0 THEN
         v_used := account_storage_used(p_user_id);
         v_limit := account_storage_limit(p_user_id);
-        IF v_used - v_old + v_new > v_limit THEN
+        IF v_used + v_grow > v_limit THEN
             RETURN jsonb_build_object(
                 'status', 'storage_limit', 'used_bytes', v_used, 'limit_bytes', v_limit
             );
