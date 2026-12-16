@@ -35,6 +35,7 @@ ROOT = Path(__file__).resolve().parent.parent
 INIT_SQL = ROOT / "infra" / "init" / "10_vaults.sql"
 MIGRATION_SQL = ROOT / "migrations" / "012_vaults_sync.sql"
 
+ROW_OVERHEAD = 512  # bytes each vault item row costs on top of its blob (vault_row_overhead_bytes())
 CANARY = f"VAULTCANARY-{uuid.uuid4().hex}"
 
 
@@ -507,7 +508,7 @@ def test_stale_delete_is_409_and_a_delete_is_a_tombstone_in_pull(client, owner, 
     # The bytes are freed in the table.
     (row,) = vault_rows(seed, vault["id"])
     assert row["blob"] is None and row["size_bytes"] == 0 and row["deleted"] is True
-    assert used_of(seed.db, owner.id) == 0
+    assert used_of(seed.db, owner.id) == ROW_OVERHEAD  # the row stays, its bytes are freed
 
     # Deleting the tombstone again at its revision is a no-op, not a new change.
     again = delete_item(client, vault["id"], item_id, 3)
@@ -651,19 +652,20 @@ def test_item_bytes_count_toward_account_storage(client, owner, seed):
     assert used_of(seed.db, owner.id) == 0
     blob = container(size=1000)
     item = put_item(client, vault["id"], blob=blob).json()
-    assert used_of(seed.db, owner.id) == len(blob) == item["size_bytes"]
-    assert client.get("/api/account").json()["storage_used_bytes"] == len(blob)
+    assert item["size_bytes"] == len(blob)
+    assert used_of(seed.db, owner.id) == len(blob) + ROW_OVERHEAD
+    assert client.get("/api/account").json()["storage_used_bytes"] == len(blob) + ROW_OVERHEAD
 
     # Replacing counts the new size, not old + new.
     bigger = container(size=2000)
     put_item(client, vault["id"], item["id"], bigger, expected=1)
-    assert used_of(seed.db, owner.id) == len(bigger)
+    assert used_of(seed.db, owner.id) == len(bigger) + ROW_OVERHEAD  # a replace keeps its row
 
     # A tombstone frees the bytes; deleting the vault frees all of them.
     delete_item(client, vault["id"], item["id"], 2)
-    assert used_of(seed.db, owner.id) == 0
+    assert used_of(seed.db, owner.id) == ROW_OVERHEAD  # the tombstone row still costs its overhead
     put_item(client, vault["id"], blob=blob)
-    assert used_of(seed.db, owner.id) == len(blob)
+    assert used_of(seed.db, owner.id) == len(blob) + 2 * ROW_OVERHEAD
     assert client.delete(f"/api/vaults/{vault['id']}").status_code == 204
     assert used_of(seed.db, owner.id) == 0
     assert seed.db.table("vault_items").select("id").eq("vault_id", vault["id"]).execute().data == []
@@ -673,7 +675,7 @@ def test_push_over_the_limit_is_refused_and_writes_nothing(client, owner, seed):
     vault = create_vault(client)
     first = container(size=1000)
     second = container(size=1000)
-    limit = len(first) + len(second) - 1  # the second push is one byte over
+    limit = len(first) + len(second) + 2 * ROW_OVERHEAD - 1  # the second push is one byte over
 
     with free_plan_limit(seed.db, limit):
         item = put_item(client, vault["id"], blob=first)
@@ -686,13 +688,13 @@ def test_push_over_the_limit_is_refused_and_writes_nothing(client, owner, seed):
         assert detail(refused) == {
             "code": "storage_limit",
             "message": detail(refused)["message"],
-            "used_bytes": len(first),
+            "used_bytes": len(first) + ROW_OVERHEAD,
             "limit_bytes": limit,
         }
         # Nothing was written: same rows, same change number, same usage.
         assert vault_rows(seed, vault["id"]) == before_rows
         assert client.get(f"/api/vaults/{vault['id']}").json()["cursor"] == before_cursor
-        assert used_of(seed.db, owner.id) == len(first)
+        assert used_of(seed.db, owner.id) == len(first) + ROW_OVERHEAD
         assert pull(client, vault["id"])["cursor"] == before_cursor
 
         # Replacing the stored item with a bigger one that goes over is refused too.
@@ -716,9 +718,9 @@ def test_push_over_the_limit_is_refused_and_writes_nothing(client, owner, seed):
 def test_push_exactly_at_the_limit_is_allowed(client, owner, seed):
     vault = create_vault(client)
     blob = container(size=800)
-    with free_plan_limit(seed.db, len(blob)):
+    with free_plan_limit(seed.db, len(blob) + ROW_OVERHEAD):
         assert put_item(client, vault["id"], blob=blob).status_code == 201
-        assert used_of(seed.db, owner.id) == len(blob)
+        assert used_of(seed.db, owner.id) == len(blob) + ROW_OVERHEAD
         assert put_item(client, vault["id"], blob=blob).status_code == 413
 
 
@@ -728,18 +730,18 @@ def test_other_storage_counts_against_the_same_limit(client, owner, seed):
     vault = create_vault(client)
     blob = container(size=500)
     give_usage(seed, owner, 1000)
-    with free_plan_limit(seed.db, 1000 + len(blob) - 1):
+    with free_plan_limit(seed.db, 1000 + len(blob) + ROW_OVERHEAD - 1):
         refused = put_item(client, vault["id"], blob=blob)
         assert refused.status_code == 413
         assert detail(refused)["used_bytes"] == 1000
-    with free_plan_limit(seed.db, 1000 + len(blob)):
+    with free_plan_limit(seed.db, 1000 + len(blob) + ROW_OVERHEAD):
         assert put_item(client, vault["id"], blob=blob).status_code == 201
 
 
 def test_racing_pushes_cannot_jointly_exceed_the_limit(client, owner, seed):
     vault = create_vault(client)
     blob = container(size=1000)
-    limit = len(blob) * 3 + 10
+    limit = (len(blob) + ROW_OVERHEAD) * 3 + 10
 
     def push(_):
         return put_item(TestClient(app), vault["id"], blob=blob).status_code
@@ -748,7 +750,7 @@ def test_racing_pushes_cannot_jointly_exceed_the_limit(client, owner, seed):
         with ThreadPoolExecutor(max_workers=8) as pool:
             statuses = list(pool.map(push, range(8)))
     assert statuses.count(201) == 3 and statuses.count(413) == 5, statuses
-    assert used_of(seed.db, owner.id) == len(blob) * 3
+    assert used_of(seed.db, owner.id) == (len(blob) + ROW_OVERHEAD) * 3
 
 
 # ---------------------------------------------------------------------------
@@ -1033,3 +1035,582 @@ def test_vault_items_are_not_shares(client, owner, seed):
     put_item(client, vault["id"])
     assert seed.db.table("shares").select("id").eq("user_id", owner.id).execute().data == []
     assert used_of(seed.db, owner.id) > 0  # counted, but not a share
+
+
+# ===========================================================================
+# Fix round 1 (QA / security findings M1, M2, L1-L4)
+# ===========================================================================
+
+# ---------------------------------------------------------------------------
+# M1: the body is bounded, and a writer authenticated, BEFORE the body is read
+# ---------------------------------------------------------------------------
+
+def asgi_call(method, path, chunks, *, headers=(), declared=None, boundary="B"):
+    """Call the app as a server would, feeding `chunks` as the request body one
+    ASGI message at a time. Returns (status, json body, bytes the app took).
+    `declared` is the Content-Length header; None sends none (a chunked body)."""
+    queue = list(chunks)
+    taken = {"bytes": 0}
+    sent = {"status": None, "body": b""}
+    raw_headers = [
+        (b"host", b"testserver"),
+        (b"content-type", f"multipart/form-data; boundary={boundary}".encode()),
+        (b"cf-connecting-ip", unique_ip()["cf-connecting-ip"].encode()),
+    ]
+    if declared is not None:
+        raw_headers.append((b"content-length", str(declared).encode()))
+    raw_headers += [(k.lower().encode(), v.encode()) for k, v in headers]
+
+    async def receive():
+        if queue:
+            chunk = queue.pop(0)
+            taken["bytes"] += len(chunk)
+            return {"type": "http.request", "body": chunk, "more_body": bool(queue)}
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        if message["type"] == "http.response.start":
+            sent["status"] = message["status"]
+        elif message["type"] == "http.response.body":
+            sent["body"] += message.get("body", b"")
+
+    scope = {
+        "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1",
+        "method": method, "scheme": "http", "path": path, "raw_path": path.encode(),
+        "query_string": b"", "root_path": "", "headers": raw_headers,
+        "client": ("127.0.0.1", 50000), "server": ("testserver", 80), "state": {},
+    }
+    asyncio.run(app(scope, receive, send))
+    return sent["status"], json.loads(sent["body"] or b"null"), taken["bytes"]
+
+
+def _multipart_start(boundary="B"):
+    return (
+        f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"i.dxe\"\r\n"
+        "Content-Type: application/octet-stream\r\n\r\n"
+    ).encode()
+
+
+def _item_path(vault_id):
+    return f"/api/vaults/{vault_id}/items/{uuid.uuid4()}"
+
+
+def test_oversized_content_length_is_refused_without_reading_the_body(client, owner):
+    vault = create_vault(client)
+    import app.internal.vaults as vaults
+
+    limit = vaults.MAX_VAULT_ITEM_BYTES + vaults.MULTIPART_OVERHEAD_BYTES
+    # 300 MB offered, as the security report did; the declared length is already over the cap.
+    chunks = [_multipart_start()] + [b"\0" * (1024 * 1024)] * 300
+    status, body, taken = asgi_call(
+        "PUT", _item_path(vault["id"]), chunks, declared=300 * 1024 * 1024
+    )
+    assert status == 413 and body["detail"] == {"code": "item_too_large", "max_bytes": limit}
+    assert taken == 0  # not one byte of the body was received
+
+
+def test_chunked_oversized_body_is_aborted_at_the_cap(client, owner, monkeypatch):
+    import app.internal.vaults as vaults
+
+    monkeypatch.setattr(vaults, "MAX_VAULT_ITEM_BYTES", 256 * 1024)
+    monkeypatch.setattr(vaults, "MULTIPART_OVERHEAD_BYTES", 4 * 1024)
+    cap = 256 * 1024 + 4 * 1024
+    vault = create_vault(client)
+    piece = 64 * 1024
+    chunks = [_multipart_start()] + [b"\0" * piece] * 400  # 25 MB offered, no Content-Length
+    status, body, taken = asgi_call("PUT", _item_path(vault["id"]), chunks, declared=None)
+    assert status == 413 and body["detail"]["code"] == "item_too_large"
+    assert cap < taken <= cap + piece + len(_multipart_start())  # stopped one chunk past the cap
+    assert taken < 400 * piece / 10
+    assert vault_rows_count(vault["id"]) == 0
+
+
+def vault_rows_count(vault_id) -> int:
+    return run_sql("SELECT count(*) AS n FROM vault_items WHERE vault_id = $1::uuid", vault_id)[0]["n"]
+
+
+def test_unauthenticated_upload_is_refused_before_the_body_is_read(client, owner):
+    vault = create_vault(client)
+    act_as(None)
+    chunks = [_multipart_start()] + [b"\0" * (1024 * 1024)] * 5
+    # A body inside the cap, sent with a Content-Length and without one.
+    for declared in (sum(len(c) for c in chunks), None):
+        status, body, taken = asgi_call("PUT", _item_path(vault["id"]), chunks, declared=declared)
+        assert status == 401, body
+        assert taken == 0  # the 401 came before any of the 5 MiB was received
+
+
+def test_read_only_key_is_refused_before_the_body_is_read(client, seed):
+    owner = seed.user()
+    act_as(None)
+    reader = seed.api_key(owner, "r", scopes=["read"])
+    writer = seed.api_key(owner, "w", scopes=["write"])
+    vault = client.post(
+        "/api/vaults", json={}, headers={"Authorization": f"Bearer {writer}", **unique_ip()}
+    ).json()
+    chunks = [_multipart_start()] + [b"\0" * (1024 * 1024)] * 3
+    status, body, taken = asgi_call(
+        "PUT", _item_path(vault["id"]), chunks, declared=None,
+        headers=[("Authorization", f"Bearer {reader}")],
+    )
+    assert status == 403 and body["detail"] == {"code": "insufficient_scope", "required": "write"}
+    assert taken == 0
+
+
+def test_a_json_body_over_the_small_cap_is_refused(client, owner):
+    import app.internal.vaults as vaults
+
+    big = {"name": "A" * (vaults.MAX_JSON_BODY_BYTES + 10), "name_dek_wrapped": wrapped()}
+    resp = client.post("/api/vaults", json=big, headers=unique_ip())
+    assert resp.status_code == 413
+    assert detail(resp) == {"code": "body_too_large", "max_bytes": vaults.MAX_JSON_BODY_BYTES}
+    assert client.get("/api/vaults").json()["vaults"] == []
+
+
+def test_an_item_exactly_at_the_cap_still_goes_through(client, owner, monkeypatch):
+    """The early bound leaves room for the container, the key and the boundaries."""
+    import app.internal.vaults as vaults
+
+    blob = container(size=50_000)
+    monkeypatch.setattr(vaults, "MAX_VAULT_ITEM_BYTES", len(blob))
+    vault = create_vault(client)
+    assert put_item(client, vault["id"], blob=blob).status_code == 201
+    assert put_item(client, vault["id"], blob=blob + b"x").status_code == 413
+
+
+# ---------------------------------------------------------------------------
+# M2a: a vault holds at most MAX_VAULT_ITEMS rows, tombstones included
+# ---------------------------------------------------------------------------
+
+def test_item_row_cap_counts_tombstones_and_writes_nothing(client, owner, seed, monkeypatch):
+    import app.internal.vaults as vaults
+
+    monkeypatch.setattr(vaults, "MAX_VAULT_ITEMS", 3)
+    vault = create_vault(client)
+    ids = [put_item(client, vault["id"]).json()["id"] for _ in range(3)]
+    assert delete_item(client, vault["id"], ids[0], 1).status_code == 200  # a tombstone is a row
+
+    before_rows = vault_rows(seed, vault["id"])
+    before_cursor = client.get(f"/api/vaults/{vault['id']}").json()["cursor"]
+    refused = put_item(client, vault["id"])
+    assert refused.status_code == 403
+    assert detail(refused) == {
+        "code": "item_limit_reached",
+        "message": detail(refused)["message"],
+        "item_limit": 3,
+        "item_count": 3,
+    }
+    assert vault_rows(seed, vault["id"]) == before_rows
+    assert client.get(f"/api/vaults/{vault['id']}").json()["cursor"] == before_cursor
+
+    # Existing rows can still change: replace, restore a tombstone, delete.
+    assert put_item(client, vault["id"], ids[1], expected=1).status_code == 200
+    assert put_item(client, vault["id"], ids[0], expected=2).status_code == 200
+    assert delete_item(client, vault["id"], ids[2], 1).status_code == 200
+
+
+def test_item_row_cap_is_per_vault(client, pro_owner, monkeypatch):
+    import app.internal.vaults as vaults
+
+    monkeypatch.setattr(vaults, "MAX_VAULT_ITEMS", 1)
+    first, second = create_vault(client), create_vault(client)
+    assert put_item(client, first["id"]).status_code == 201
+    assert put_item(client, first["id"]).status_code == 403
+    assert put_item(client, second["id"]).status_code == 201
+
+
+def test_default_item_cap_is_50000():
+    import app.internal.vaults as vaults
+
+    assert vaults.MAX_VAULT_ITEMS == 50_000
+
+
+# ---------------------------------------------------------------------------
+# M2b: every row costs a fixed overhead in the account's storage
+# ---------------------------------------------------------------------------
+
+def test_row_overhead_is_512_bytes_per_row_tombstones_included(client, owner, seed):
+    assert run_sql("SELECT vault_row_overhead_bytes() AS n")[0]["n"] == ROW_OVERHEAD == 512
+    vault = create_vault(client)
+    assert used_of(seed.db, owner.id) == 0  # an empty vault has no rows
+    blob = container()
+    ids = [put_item(client, vault["id"], blob=blob).json()["id"] for _ in range(3)]
+    assert used_of(seed.db, owner.id) == 3 * (len(blob) + ROW_OVERHEAD)
+    for item_id in ids:
+        assert delete_item(client, vault["id"], item_id, 1).status_code == 200
+    assert used_of(seed.db, owner.id) == 3 * ROW_OVERHEAD  # bytes freed, rows kept
+    assert client.get("/api/account").json()["storage_used_bytes"] == 3 * ROW_OVERHEAD
+
+
+def test_many_tiny_rows_are_metered_by_the_overhead(client, owner, seed):
+    """Rows with almost no bytes still fill the quota: the limit here fits three
+    rows of overhead and three small blobs, not a fourth row."""
+    vault = create_vault(client)
+    blob = container()
+    limit = 3 * (len(blob) + ROW_OVERHEAD) + ROW_OVERHEAD  # room for the overhead of a 4th, not its bytes
+    with free_plan_limit(seed.db, limit):
+        for _ in range(3):
+            assert put_item(client, vault["id"], blob=blob).status_code == 201
+        refused = put_item(client, vault["id"], blob=blob)
+        assert refused.status_code == 413
+        assert detail(refused)["used_bytes"] == 3 * (len(blob) + ROW_OVERHEAD)
+    assert vault_rows_count(vault["id"]) == 3
+
+
+def test_replacing_an_item_does_not_pay_the_overhead_twice(client, owner, seed):
+    vault = create_vault(client)
+    blob = container(size=500)
+    with free_plan_limit(seed.db, len(blob) + ROW_OVERHEAD):  # exactly one row of this size
+        item = put_item(client, vault["id"], blob=blob).json()
+        assert used_of(seed.db, owner.id) == len(blob) + ROW_OVERHEAD  # the account is exactly full
+        # A same-size replace does not grow the account (the row is already paid for).
+        same = put_item(client, vault["id"], item["id"], container(size=500), expected=1)
+        assert same.status_code == 200, same.text
+        assert used_of(seed.db, owner.id) == len(blob) + ROW_OVERHEAD
+        # A new row, however small, would pay a second overhead: refused.
+        assert put_item(client, vault["id"]).status_code == 413
+
+
+# ---------------------------------------------------------------------------
+# M2c: the export holds one page, not the vault
+# ---------------------------------------------------------------------------
+
+def test_export_streams_the_manifest_instead_of_holding_every_entry(client, pro_owner, monkeypatch):
+    import app.internal.vaults as vaults
+
+    monkeypatch.setattr(vaults, "EXPORT_PAGE_LIMIT", 2)
+    vault = create_vault(client)
+    ids = {put_item(client, vault["id"]).json()["id"] for _ in range(8)}
+
+    writes: list[int] = []
+    original_open = zipfile.ZipFile.open
+
+    class Spy:
+        def __init__(self, handle):
+            self._handle = handle
+
+        def __enter__(self):
+            self._handle.__enter__()
+            return self
+
+        def __exit__(self, *exc):
+            return self._handle.__exit__(*exc)
+
+        def write(self, data):
+            writes.append(len(data))
+            return self._handle.write(data)
+
+    def spy_open(self, name, mode="r", *args, **kwargs):
+        handle = original_open(self, name, mode, *args, **kwargs)
+        if mode == "w" and getattr(name, "filename", name) == "manifest.json":
+            return Spy(handle)
+        return handle
+
+    monkeypatch.setattr(zipfile.ZipFile, "open", spy_open)
+    resp = client.get(f"/api/vaults/{vault['id']}/export", headers=unique_ip())
+    assert resp.status_code == 200
+    with zipfile.ZipFile(io.BytesIO(resp.content)) as archive:
+        manifest = json.loads(archive.read("manifest.json"))
+        manifest_size = archive.getinfo("manifest.json").file_size
+    assert {e["id"] for e in manifest["items"]} == ids
+    assert manifest["vault"]["cursor"] == 8
+    # The manifest was written in pieces (header, one write per entry, closing
+    # bracket), never as one document built from a list of every entry.
+    assert len(writes) >= len(ids) + 2, writes
+    assert max(writes) < manifest_size / 2, (max(writes), manifest_size)
+
+
+def test_export_builder_keeps_no_list_of_entries():
+    import inspect
+
+    import app.internal.vaults as vaults
+
+    source = inspect.getsource(vaults._build_export)
+    assert "entries" not in source
+    assert ".append(" not in source
+
+
+# ---------------------------------------------------------------------------
+# M2d: vault writes are rate-limited per user
+# ---------------------------------------------------------------------------
+
+def test_vault_writes_are_rate_limited_per_user(client, seed, monkeypatch):
+    import core.rate_limit as rate_limit
+
+    monkeypatch.setattr(rate_limit, "VAULT_WRITES_PER_MINUTE", 4)
+    alice, bob = seed.user(), seed.user()
+    act_as(alice)
+    vault = create_vault(client)  # write 1
+    for _ in range(3):  # writes 2-4
+        assert put_item(client, vault["id"]).status_code == 201
+    over = put_item(client, vault["id"])  # write 5
+    assert over.status_code == 429
+    assert int(over.headers["retry-after"]) >= 1
+    assert vault_rows_count(vault["id"]) == 3  # the refused push wrote nothing
+    # Other write routes share the bucket; reads are not limited.
+    assert client.patch(f"/api/vaults/{vault['id']}", json={}).status_code == 429
+    assert client.delete(f"/api/vaults/{vault['id']}").status_code == 429
+    assert client.get(f"/api/vaults/{vault['id']}").status_code == 200
+    assert client.get(f"/api/vaults/{vault['id']}/changes").status_code == 200
+    # Another account has its own bucket.
+    act_as(bob)
+    assert create_vault(client)["id"]
+
+
+def test_default_vault_write_limit_is_120_a_minute():
+    import core.rate_limit as rate_limit
+
+    assert rate_limit.VAULT_WRITES_PER_MINUTE == 120
+
+
+# ---------------------------------------------------------------------------
+# L1: the quota gate of every other storing path takes the vault lock
+# ---------------------------------------------------------------------------
+
+def _hold_vault_lock_while(user_id, probe):
+    """Hold the account's vault advisory lock on another connection (as a vault
+    push in flight would) and run `probe()` (a coroutine function). Returns
+    (finished while the lock was held, result after release)."""
+
+    async def go():
+        conn = await asyncpg.connect(os.environ["DATABASE_URL"])
+        tx = conn.transaction()
+        await tx.start()
+        await conn.execute(
+            "SELECT pg_advisory_xact_lock(hashtextextended('vault-account:' || $1::text, 0))", user_id
+        )
+        task = asyncio.ensure_future(probe())
+        try:
+            done, _ = await asyncio.wait({task}, timeout=1.0)
+            finished_early = bool(done)
+        finally:
+            await tx.commit()
+            await conn.close()
+        result = await asyncio.wait_for(task, timeout=10)
+        return finished_early, result
+
+    return asyncio.run(go())
+
+
+def test_storage_gate_waits_for_a_vault_push_in_flight(seed):
+    from app.internal.storage import ensure_storage_capacity
+    from core.supabase import get_admin_client
+
+    owner = seed.user()
+    client = get_admin_client()
+    early, usage = _hold_vault_lock_while(
+        owner.id, lambda: ensure_storage_capacity(client, owner.id, 10)
+    )
+    assert early is False  # the check was waiting on the lock ...
+    assert usage["storage_used_bytes"] == 0  # ... and then ran
+
+
+def test_account_usage_read_does_not_take_the_lock(seed):
+    from app.internal.storage import read_account_usage
+    from core.supabase import get_admin_client
+
+    owner = seed.user()
+    client = get_admin_client()
+    early, _ = _hold_vault_lock_while(
+        owner.id, lambda: read_account_usage(client, owner.id)
+    )
+    assert early is True  # GET /api/account never waits on a push
+
+
+def test_locked_usage_function_is_the_plain_usage_under_the_lock(client, owner, seed):
+    vault = create_vault(client)
+    put_item(client, vault["id"], blob=container(size=700))
+    plain = run_sql("SELECT account_storage_used($1) AS n", owner.id)[0]["n"]
+    locked = run_sql("SELECT account_storage_used_locked($1) AS n", owner.id)[0]["n"]
+    assert locked == plain > 0
+    definition = run_sql(
+        "SELECT pg_get_functiondef('account_storage_used_locked(text)'::regprocedure) AS def"
+    )[0]["def"]
+    assert "pg_advisory_xact_lock" in definition and "vault-account:" in definition
+
+
+def test_storage_gate_reads_usage_through_the_locked_function(monkeypatch):
+    """ensure_storage_capacity is the one gate; it must ask for the locked read."""
+    import app.internal.storage as storage
+
+    asked = {}
+
+    async def fake_read(client, user_id, *, locked=False):
+        asked["locked"] = locked
+        return {"storage_used_bytes": 0, "storage_limit_bytes": 10}
+
+    monkeypatch.setattr(storage, "read_account_usage", fake_read)
+    asyncio.run(storage.ensure_storage_capacity(object(), "u", 1))
+    assert asked == {"locked": True}
+
+
+# ---------------------------------------------------------------------------
+# L2: exports have their own small pool
+# ---------------------------------------------------------------------------
+
+def test_export_runs_on_its_own_pool_not_the_default_one(client, pro_owner, monkeypatch):
+    import threading
+
+    import app.internal.vaults as vaults
+
+    seen = []
+    real = vaults._build_export
+
+    def spy(*args):
+        seen.append(threading.current_thread().name)
+        return real(*args)
+
+    monkeypatch.setattr(vaults, "_build_export", spy)
+    vault = create_vault(client)
+    put_item(client, vault["id"])
+    assert client.get(f"/api/vaults/{vault['id']}/export", headers=unique_ip()).status_code == 200
+    assert seen and all(name.startswith("vault-export") for name in seen), seen
+    assert vaults._export_pending == 0
+
+
+def test_no_more_than_two_exports_build_at_once(client, pro_owner, monkeypatch):
+    import threading
+    import time
+
+    import app.internal.vaults as vaults
+
+    assert vaults.EXPORT_WORKERS == 2
+    state = {"now": 0, "peak": 0}
+    lock = threading.Lock()
+    real = vaults._build_export
+
+    def slow(*args):
+        with lock:
+            state["now"] += 1
+            state["peak"] = max(state["peak"], state["now"])
+        time.sleep(0.3)
+        try:
+            return real(*args)
+        finally:
+            with lock:
+                state["now"] -= 1
+
+    monkeypatch.setattr(vaults, "_build_export", slow)
+    vault = create_vault(client)
+    put_item(client, vault["id"])
+
+    def fetch(_):
+        return TestClient(app).get(f"/api/vaults/{vault['id']}/export", headers=unique_ip()).status_code
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        statuses = list(pool.map(fetch, range(6)))
+    assert statuses == [200] * 6
+    assert state["peak"] == 2
+    assert vaults._export_pending == 0
+
+
+def test_export_answers_503_when_too_many_are_waiting(client, pro_owner, monkeypatch):
+    import app.internal.vaults as vaults
+
+    vault = create_vault(client)
+    monkeypatch.setattr(vaults, "_export_pending", vaults.EXPORT_WORKERS + vaults.EXPORT_MAX_PENDING)
+    resp = client.get(f"/api/vaults/{vault['id']}/export", headers=unique_ip())
+    assert resp.status_code == 503
+    assert detail(resp)["code"] == "export_busy"
+    assert resp.headers["retry-after"] == "5"
+    # The refused request did not take a place in the line.
+    assert vaults._export_pending == vaults.EXPORT_WORKERS + vaults.EXPORT_MAX_PENDING
+
+
+# ---------------------------------------------------------------------------
+# L3: numbers are ASCII digits only
+# ---------------------------------------------------------------------------
+
+BAD_NUMBERS = ["+1", "1_0", " 5 ", "5 ", " 5", "-1", "٣", "１", "1.0", "0x10", "1e2", "١٢", "5\n", "--1"]
+
+
+@pytest.mark.parametrize("value", BAD_NUMBERS)
+def test_expected_revision_takes_ascii_digits_only(client, owner, value):
+    vault = create_vault(client)
+    item = put_item(client, vault["id"]).json()
+    pushed = client.put(
+        f"/api/vaults/{vault['id']}/items/{item['id']}",
+        files={"file": ("i.dxe", container(), "application/octet-stream")},
+        data={"dek_wrapped": wrapped(), "expected_revision": value},
+    )
+    assert pushed.status_code == 400 and detail(pushed)["code"] == "invalid_expected_revision"
+    deleted = client.delete(
+        f"/api/vaults/{vault['id']}/items/{item['id']}", params={"expected_revision": value}
+    )
+    assert deleted.status_code == 400 and detail(deleted)["code"] == "invalid_expected_revision"
+    # Nothing changed: the item is still revision 1.
+    assert client.get(f"/api/vaults/{vault['id']}/items/{item['id']}").json()["revision"] == 1
+
+
+@pytest.mark.parametrize("value", BAD_NUMBERS)
+def test_since_takes_ascii_digits_only(client, owner, value):
+    vault = create_vault(client)
+    resp = client.get(f"/api/vaults/{vault['id']}/changes", params={"since": value})
+    assert resp.status_code == 400 and detail(resp)["code"] == "invalid_cursor"
+
+
+@pytest.mark.parametrize("value", [v for v in BAD_NUMBERS if v != "-1"] + ["-1", "0", "201"])
+def test_limit_takes_ascii_digits_only(client, owner, value):
+    vault = create_vault(client)
+    resp = client.get(f"/api/vaults/{vault['id']}/changes", params={"limit": value})
+    assert resp.status_code == 400 and detail(resp)["code"] == "invalid_limit"
+
+
+def test_plain_ascii_numbers_still_work(client, owner):
+    vault = create_vault(client)
+    item = put_item(client, vault["id"]).json()
+    assert put_item(client, vault["id"], item["id"], expected="1").status_code == 200
+    assert client.get(f"/api/vaults/{vault['id']}/changes", params={"since": "0", "limit": "5"}).status_code == 200
+    assert client.get(f"/api/vaults/{vault['id']}/changes", params={"since": "00", "limit": "05"}).status_code == 200
+
+
+# ---------------------------------------------------------------------------
+# L4: a database built from infra/init, in order, ends with the vault rule
+# ---------------------------------------------------------------------------
+
+def test_infra_init_in_order_ends_with_the_vault_rule_in_account_storage_used():
+    """Build a scratch database from every infra/init/*.sql in lexical order, as the
+    compose initdb mount and CI do, and check the usage function that ends up in
+    force counts vault item rows: a later file redefining account_storage_used
+    without rule g would fail here."""
+    init_dir = ROOT / "infra" / "init"
+    files = sorted(init_dir.glob("*.sql"))
+    assert files and files[-1].name >= "10_vaults.sql"
+    dsn = os.environ["DATABASE_URL"]
+    scratch = f"l4_{uuid.uuid4().hex[:10]}"
+    admin_dsn = dsn.rsplit("/", 1)[0] + "/postgres"
+    scratch_dsn = dsn.rsplit("/", 1)[0] + "/" + scratch
+
+    async def go():
+        admin = await asyncpg.connect(admin_dsn)
+        try:
+            try:
+                await admin.execute(f'CREATE DATABASE "{scratch}"')
+            except asyncpg.InsufficientPrivilegeError:
+                pytest.skip("this database role cannot CREATE DATABASE")
+            conn = await asyncpg.connect(scratch_dsn)
+            try:
+                for path in files:
+                    await conn.execute(path.read_text())
+                definition = await conn.fetchval(
+                    "SELECT pg_get_functiondef('account_storage_used(text)'::regprocedure)"
+                )
+                assert "vault_items" in definition, "account_storage_used lost the vault rule"
+                # And it behaves: one row of 100 bytes counts 100 + the row overhead.
+                await conn.execute("INSERT INTO auth.users (id, email) VALUES ('l4-user', 'l4@example.com')")
+                vault_id = await conn.fetchval("INSERT INTO vaults (user_id) VALUES ('l4-user') RETURNING id")
+                blob = b"DXE1" + b"\0" * 96
+                await conn.execute(
+                    "INSERT INTO vault_items (vault_id, id, revision, seq, dek_wrapped, blob, size_bytes) "
+                    "VALUES ($1, gen_random_uuid(), 1, 1, $2, $3, 100)",
+                    vault_id, "A" * 80, blob,
+                )
+                used = await conn.fetchval("SELECT account_storage_used('l4-user')")
+                assert used == 100 + 512
+            finally:
+                await conn.close()
+        finally:
+            await admin.execute(f'DROP DATABASE IF EXISTS "{scratch}" WITH (FORCE)')
+            await admin.close()
+
+    asyncio.run(go())
