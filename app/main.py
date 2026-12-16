@@ -161,6 +161,18 @@ app.add_middleware(
 # header is written unconditionally: a value another component set on these
 # two paths cannot win silently.
 _ACCOUNT_NO_STORE_PATHS = frozenset({"/api/account", "/api/account/key"})
+# Stage 2: the vault endpoints answer ciphertext and wrapped keys; no cache may
+# hold any of them either (the whole /api/vaults tree).
+_VAULT_NO_STORE_PREFIX = "/api/vaults"
+
+
+def _is_no_store_path(path: str) -> bool:
+    path = path.rstrip("/")
+    return (
+        path in _ACCOUNT_NO_STORE_PATHS
+        or path == _VAULT_NO_STORE_PREFIX
+        or path.startswith(_VAULT_NO_STORE_PREFIX + "/")
+    )
 
 
 @app.middleware("http")
@@ -168,7 +180,7 @@ async def no_store_on_account_answers(
     request: Request, call_next: Callable[[Request], Awaitable[Response]]
 ) -> Response:
     response = await call_next(request)
-    if request.url.path.rstrip("/") in _ACCOUNT_NO_STORE_PATHS:
+    if _is_no_store_path(request.url.path):
         response.headers["cache-control"] = "no-store"
     return response
 
@@ -186,7 +198,7 @@ async def unhandled_error_with_no_store(request: Request, exc: Exception) -> Res
     header is set here.
     """
     response = PlainTextResponse("Internal Server Error", status_code=500)
-    if request.url.path.rstrip("/") in _ACCOUNT_NO_STORE_PATHS:
+    if _is_no_store_path(request.url.path):
         response.headers["cache-control"] = "no-store"
     return response
 
