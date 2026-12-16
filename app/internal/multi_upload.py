@@ -16,6 +16,7 @@ from core.nanoid import generate_delete_token, generate_slug
 from core.rate_limit import check_upload_rate_limit, rate_limit_exceeded
 from core.security import hash_password
 from core.share_urls import share_page_url
+from core.db import db_error
 from core.supabase import get_admin_client
 
 logger = logging.getLogger(__name__)
@@ -213,7 +214,7 @@ async def multi_upload(
             await _cleanup_storage(path)
         raise
     except Exception as exc:
-        logger.error("Multi-upload failed for slug=%s: %s", slug, exc)
+        logger.error("Multi-upload failed for slug=%s: %s", slug, db_error(exc))
         for path in uploaded_paths:
             await _cleanup_storage(path)
         raise HTTPException(status_code=500, detail="Failed to upload files") from exc

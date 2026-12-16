@@ -40,6 +40,7 @@ from core.rate_limit import (
     check_public_read_rate_limit,
     rate_limit_exceeded,
 )
+from core.db import db_error
 from core.supabase import get_admin_client
 from core.thumbnail import remove_thumbnail
 
@@ -198,6 +199,13 @@ async def encrypt_share(
     6. Also sets the share as password-protected
 
     Returns the share URL — caller should append the encryption key fragment.
+
+    The row is read again right before the upload and the row write requires
+    the `updated_at` the handler read to be unchanged, so an owner write that
+    ran in between answers 409 `share_state_conflict`. What that 409 path
+    cannot undo: the object was already overwritten in place at the row's own
+    key, so a lost race leaves the winner's row pointing at this request's
+    ciphertext until the owner writes again.
     """
     if user is None and not body.delete_token:
         raise HTTPException(status_code=401, detail="Authentication required")
@@ -213,13 +221,37 @@ async def encrypt_share(
     if content_is_gone(row):
         raise HTTPException(status_code=410, detail="This share's content is gone")
 
+    # A share with member rows in share_files is not a single page: encrypting
+    # it would overwrite the first member's object and row while the account
+    # is counted by the members' sizes. Refused before anything is read,
+    # uploaded or written, with the same shape as PUT /api/encrypted/{slug}.
+    client = get_admin_client()
+    member_files = await asyncio.to_thread(
+        lambda: client.table("share_files")
+        .select("id")
+        .eq("share_id", row["id"])
+        .limit(1)
+        .execute()
+    )
+    if member_files.data:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "multipart_share_unsupported",
+                "message": "A share with multiple files cannot be encrypted in Stage 1",
+            },
+        )
+
     if row.get("encrypted"):
         raise HTTPException(
             status_code=400,
             detail="Share is already encrypted. Use /reencrypt to change password.",
         )
 
-    client = get_admin_client()
+    # The state this request read: the row write below requires the row's
+    # updated_at to still be this value (the trigger stamps every update, so
+    # any owner write in between moves it).
+    expected_updated_at = row.get("updated_at")
 
     # Fetch current plaintext content from storage
     storage_path = row["storage_path"]
@@ -237,6 +269,24 @@ async def encrypt_share(
 
     # Encrypt with password
     result = encrypt_with_password(plaintext, body.password)
+
+    # The row is read again right before the upload: an owner write that
+    # landed since the handler's read (a plain publish, a turn-off) moves
+    # updated_at, and this request refuses before anything is stored.
+    try:
+        fresh_resp = await asyncio.to_thread(
+            lambda: client.table("shares")
+            .select("updated_at")
+            .eq("id", row["id"])
+            .execute()
+        )
+    except Exception as exc:
+        logger.error("Failed to re-read the row of slug=%s: %s", slug, db_error(exc))
+        raise HTTPException(status_code=500, detail="Failed to update share") from exc
+    fresh_updated_at = (fresh_resp.data or [{}])[0].get("updated_at")
+    if fresh_updated_at != expected_updated_at:
+        from app.public.versions import _share_state_conflict
+        raise _share_state_conflict()
 
     # Storage capacity (PR 3), before anything is stored: the ciphertext
     # replaces the plaintext object, so its bytes are replaced.
@@ -273,12 +323,18 @@ async def encrypt_share(
     # The write also requires the row not gone: the object write above races
     # the retire like every other writer's (security review finding 2) — on a
     # tombstone the update matches nothing and the ciphertext comes back down.
+    # And it requires the row's updated_at to still be the value the handler
+    # read: the trigger stamps every update, so any owner write that ran since
+    # — including one during this request's own upload — moves it, the update
+    # matches nothing and the answer is 409 share_state_conflict (the
+    # docstring records what that 409 path cannot undo).
     cond = client.table("shares").update(update_data).eq("id", row["id"])
     cond = guard_content_not_gone(cond)
+    cond = cond.eq("updated_at", expected_updated_at)
     try:
         updated = await asyncio.to_thread(cond.execute)
     except Exception as exc:
-        logger.error("Failed to update share slug=%s: %s", slug, exc)
+        logger.error("Failed to update share slug=%s: %s", slug, db_error(exc))
         raise HTTPException(status_code=500, detail="Failed to update share") from exc
     if not (updated.data or []):
         if await share_gone_now(client, slug):
@@ -329,6 +385,13 @@ async def reencrypt_share(
     Decrypts with old password, re-encrypts with new password.
     Useful for password rotation or adding double protection.
     Auth: share owner OR delete_token.
+
+    The row is read again right before the upload and the row write requires
+    the `updated_at` the handler read to be unchanged, so an owner write that
+    ran in between answers 409 `share_state_conflict`. What that 409 path
+    cannot undo: the object was already overwritten in place at the row's own
+    key, so a lost race leaves the winner's row pointing at this request's
+    ciphertext until the owner writes again.
     """
     if user is None and not body.delete_token:
         raise HTTPException(status_code=401, detail="Authentication required")
@@ -349,11 +412,37 @@ async def reencrypt_share(
     if content_is_gone(row):
         raise HTTPException(status_code=410, detail="This share's content is gone")
 
+    # A share with member rows in share_files is not a single page: re-encrypting
+    # it would overwrite the first member's object and row while the account is
+    # counted by the members' sizes. Refused before anything is read, uploaded
+    # or written, with the same shape as PUT /api/encrypted/{slug}.
+    member_files = await asyncio.to_thread(
+        lambda: get_admin_client()
+        .table("share_files")
+        .select("id")
+        .eq("share_id", row["id"])
+        .limit(1)
+        .execute()
+    )
+    if member_files.data:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "multipart_share_unsupported",
+                "message": "A share with multiple files cannot be re-encrypted in Stage 1",
+            },
+        )
+
     if not row.get("encrypted"):
         raise HTTPException(
             status_code=400,
             detail="Share is not encrypted. Use /encrypt first.",
         )
+
+    # The state this request read: the row write below requires the row's
+    # updated_at to still be this value (the trigger stamps every update, so
+    # any owner write in between moves it).
+    expected_updated_at = row.get("updated_at")
 
     client = get_admin_client()
     storage_path = row["storage_path"]
@@ -384,6 +473,24 @@ async def reencrypt_share(
 
     # Re-encrypt with new password
     result = encrypt_with_password(plaintext, body.new_password)
+
+    # The row is read again right before the upload: an owner write that
+    # landed since the handler's read moves updated_at, and this request
+    # refuses before anything is stored.
+    try:
+        fresh_resp = await asyncio.to_thread(
+            lambda: client.table("shares")
+            .select("updated_at")
+            .eq("id", row["id"])
+            .execute()
+        )
+    except Exception as exc:
+        logger.error("Failed to re-read the row of slug=%s: %s", slug, db_error(exc))
+        raise HTTPException(status_code=500, detail="Failed to update share") from exc
+    fresh_updated_at = (fresh_resp.data or [{}])[0].get("updated_at")
+    if fresh_updated_at != expected_updated_at:
+        from app.public.versions import _share_state_conflict
+        raise _share_state_conflict()
 
     # Storage capacity (PR 3), before anything is stored: the new ciphertext
     # replaces the old one on the same key.
@@ -418,12 +525,18 @@ async def reencrypt_share(
     # The write also requires the row not gone: the object write above races
     # the retire like every other writer's (security review finding 2) — on a
     # tombstone the update matches nothing and the ciphertext comes back down.
+    # And it requires the row's updated_at to still be the value the handler
+    # read: any owner write that ran since — including one during this
+    # request's own upload — moves it, the update matches nothing and the
+    # answer is 409 share_state_conflict (the docstring records what that 409
+    # path cannot undo).
     cond = client.table("shares").update(update_data).eq("id", row["id"])
     cond = guard_content_not_gone(cond)
+    cond = cond.eq("updated_at", expected_updated_at)
     try:
         updated = await asyncio.to_thread(cond.execute)
     except Exception as exc:
-        logger.error("Failed to update share slug=%s: %s", slug, exc)
+        logger.error("Failed to update share slug=%s: %s", slug, db_error(exc))
         raise HTTPException(status_code=500, detail="Failed to update share") from exc
     if not (updated.data or []):
         if await share_gone_now(client, slug):

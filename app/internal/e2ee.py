@@ -38,6 +38,7 @@ from core.nanoid import generate_delete_token, generate_slug
 from core.rate_limit import check_upload_rate_limit, rate_limit_exceeded
 from core.security import hash_password
 from core.share_urls import share_page_url
+from core.db import db_error
 from core.supabase import get_admin_client
 
 logger = logging.getLogger(__name__)
@@ -247,6 +248,10 @@ async def put_account_key(
     }
 
     if existing is None:
+        # A replace that finds no row means the record the caller saw is gone;
+        # it is refused, never created.
+        if body.get("prev_updated_at") is not None:
+            raise HTTPException(status_code=409, detail={"code": "account_key_conflict"})
         # Create (S5: setup runs only on a 404). A concurrent create loses the
         # race and answers 409.
         insert_row: dict = {"user_id": identity.user_id}
@@ -274,13 +279,23 @@ async def put_account_key(
 
     # Compare-and-swap on updated_at: the guard re-checks the value the caller
     # saw, so a concurrent replace answers 409 instead of overwriting blindly.
-    swapped = await asyncio.to_thread(
-        lambda: client.table("account_keys")
-        .update(update_values)
-        .eq("user_id", identity.user_id)
-        .eq("updated_at", existing["updated_at"])
-        .execute()
-    )
+    # A failed write's database error carries both wraps in its message: it is
+    # logged as class name and SQLSTATE only, and answers the JSON 500 the
+    # sibling writers answer.
+    try:
+        swapped = await asyncio.to_thread(
+            lambda: client.table("account_keys")
+            .update(update_values)
+            .eq("user_id", identity.user_id)
+            .eq("updated_at", existing["updated_at"])
+            .execute()
+        )
+    except Exception as exc:
+        logger.error(
+            "Account key update failed for user_id=%s: %s",
+            identity.user_id, db_error(exc),
+        )
+        raise HTTPException(status_code=500, detail="Failed to update account key") from exc
     if not swapped.data:
         raise HTTPException(status_code=409, detail={"code": "account_key_conflict"})
 
@@ -517,7 +532,7 @@ async def create_encrypted_share(
             lambda: client.table("shares").insert(row).execute()
         )
     except Exception as exc:
-        logger.error("DB insert failed for slug=%s: %s", slug, exc)
+        logger.error("DB insert failed for slug=%s: %s", slug, db_error(exc))
         raise HTTPException(status_code=500, detail="Failed to save share") from exc
 
     try:
@@ -695,7 +710,7 @@ async def update_encrypted_share(
             # old key, so take the container back down unless the row names
             # it, keep the snapshot row (the owner can restore it), and
             # answer the JSON 500 the other two writers answer.
-            logger.error("DB update failed for slug=%s: %s", slug, exc)
+            logger.error("DB update failed for slug=%s: %s", slug, db_error(exc))
             await _remove_upload_if_unreferenced(client, slug, container_path)
             raise HTTPException(status_code=500, detail="Failed to update share") from exc
         if not (updated.data or []):
@@ -793,6 +808,19 @@ async def _transition_plain_to_encrypted(
     it was too, but when the sweep removed a share's plain keys from one
     bucket and failed on the other, that first bucket's copies are already
     gone until the retry's sweep runs there as well.
+
+    The page's uploaded images: collected before step 2, while the plain page
+    can still be read (strict — an unexpected read failure fails the request
+    before anything is removed) and retired right after step 2, whatever its
+    outcome — after a failed step 2 as well, so the retry of a failed step 3
+    leaves no image behind. A second collect runs after the version and
+    revision deletes of step 3, before the row write, from the row's text
+    columns as they are then and from every plain key of `plain_paths` (a
+    plain publish racing the transition re-creates the page's object with a
+    new image); its keys are retired on the won path, after the purge. A plain
+    publish landing between that second collect and the row write can still
+    leave its images: they are collected by no step of this request, and only
+    the next writer of the row sees them.
     """
     slug = existing["slug"]
     container_path = _new_container_path(slug)
@@ -827,10 +855,28 @@ async def _transition_plain_to_encrypted(
     sweep_buckets = list(dict.fromkeys([plain_bucket, "html-files"]))
 
     # The page's uploaded images are collected while the plain object can
-    # still be read — step 2 below removes it — and retired after the row
-    # update has been won (best effort, like the sweep).
-    from app.internal.page_images import collect_page_images
-    page_image_keys = await collect_page_images(client, existing)
+    # still be read — step 2 below removes it. The collect is strict: an
+    # unexpected failure of that read fails the request here, before anything
+    # is removed (the just-uploaded container is dropped, the row and every
+    # plain object stay exactly as they were).
+    from app.internal.page_images import collect_page_images, retire_page_images
+    try:
+        page_image_keys = await collect_page_images(client, existing, strict=True)
+    except Exception as read_exc:
+        logger.warning(
+            "Failed to read the page of slug=%s before encrypting it; "
+            "nothing has been removed", slug, exc_info=True,
+        )
+        try:
+            await asyncio.to_thread(
+                lambda: client.storage.from_("html-files").remove([container_path])
+            )
+        except Exception:
+            logger.warning("Failed to cleanup new container of slug=%s", slug, exc_info=True)
+        raise HTTPException(
+            status_code=500,
+            detail="Failed to read the page before encrypting it; retry the request",
+        ) from read_exc
 
     try:
         if removal:
@@ -840,6 +886,10 @@ async def _transition_plain_to_encrypted(
                 )
     except Exception as exc:
         logger.error("Failed to retire plain objects of slug=%s: %s", slug, exc)
+        # The plain page can no longer be read after the removals that did
+        # land, so its images go on this path too: a retry of this request
+        # would find nothing to collect and could leave them behind for good.
+        await retire_page_images(client, existing, page_image_keys)
         # Leave the share exactly as it was: drop the container we just uploaded.
         try:
             await asyncio.to_thread(
@@ -849,6 +899,12 @@ async def _transition_plain_to_encrypted(
             logger.warning("Failed to cleanup new container of slug=%s", slug, exc_info=True)
         raise HTTPException(status_code=500, detail="Failed to retire plain content") from exc
 
+    # Step 2 is done either way: the page can no longer be read, so its
+    # images go now, before the row write. A failed step 3 leaves a plain row
+    # whose retry collects nothing (the image_uploads rows are gone) — these
+    # keys are what stands between a failed attempt and a permanent image.
+    await retire_page_images(client, existing, page_image_keys)
+
     share_id = existing["id"]
     try:
         await asyncio.to_thread(
@@ -857,6 +913,58 @@ async def _transition_plain_to_encrypted(
         await asyncio.to_thread(
             lambda: client.table("share_revisions").delete().eq("share_id", share_id).execute()
         )
+    except Exception as exc:
+        logger.error("Failed to switch share slug=%s to encrypted: %s", slug, db_error(exc))
+        # The row stays plain; a retry re-runs the whole sequence and completes it.
+        raise HTTPException(
+            status_code=500,
+            detail="Failed to switch the share to encrypted; retry the request",
+        ) from exc
+
+    # A plain publish racing this transition re-creates the page's object and
+    # updates the row's text columns; both are read again here — after the
+    # version and revision deletes, before the row write — so the re-created
+    # references are collected too. The collect is strict like the first one:
+    # an unexpected failure answers the same retryable 500 (the container is
+    # dropped; the version and revision rows are already deleted and the
+    # retry re-runs the whole sequence). The keys this second collect finds
+    # are retired on the won path, after the purge below. A plain publish
+    # landing between this collect and the row write can still leave its
+    # images (see the docstring).
+    try:
+        fresh_resp = await asyncio.to_thread(
+            lambda: client.table("shares")
+            .select(
+                "id, user_id, slug, source, storage_path, content, "
+                "content_html, content_text"
+            )
+            .eq("id", share_id)
+            .execute()
+        )
+        fresh_row = (fresh_resp.data or [existing])[0]
+        page_image_keys_after = await collect_page_images(
+            client, fresh_row, strict=True, extra_paths=tuple(plain_paths),
+        )
+    except HTTPException:
+        raise
+    except Exception as read_exc:
+        logger.warning(
+            "Failed to re-read the page of slug=%s before its row write; the "
+            "plain objects are already removed and the first collect's images "
+            "retired, the container just uploaded is dropped", slug, exc_info=True,
+        )
+        try:
+            await asyncio.to_thread(
+                lambda: client.storage.from_("html-files").remove([container_path])
+            )
+        except Exception:
+            logger.warning("Failed to cleanup new container of slug=%s", slug, exc_info=True)
+        raise HTTPException(
+            status_code=500,
+            detail="Failed to read the page before encrypting it; retry the request",
+        ) from read_exc
+
+    try:
         # The last write is what turns the share encrypted (and points its
         # readers at html-files via `source`) — and like every other writer,
         # it is conditional on the plain state this request read: a competing
@@ -879,7 +987,7 @@ async def _transition_plain_to_encrypted(
         cond = guard_content_not_gone(cond)
         switched = await asyncio.to_thread(cond.execute)
     except Exception as exc:
-        logger.error("Failed to switch share slug=%s to encrypted: %s", slug, exc)
+        logger.error("Failed to switch share slug=%s to encrypted: %s", slug, db_error(exc))
         # The row stays plain; a retry re-runs the whole sequence and completes it.
         raise HTTPException(
             status_code=500,
@@ -915,8 +1023,7 @@ async def _transition_plain_to_encrypted(
     await _purge_plain_history(
         client, slug, share_id, plain_paths, plain_bucket,
     )
-    from app.internal.page_images import retire_page_images
-    await retire_page_images(client, existing, page_image_keys)
+    await retire_page_images(client, fresh_row, page_image_keys_after)
     return update
 
 

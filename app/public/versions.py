@@ -16,6 +16,7 @@ from app.v1.document_helpers import (
     guard_content_not_gone,
     share_gone_now,
 )
+from core.db import db_error
 from core.supabase import get_admin_client
 
 logger = logging.getLogger(__name__)
@@ -205,9 +206,14 @@ async def _discard_saved_version(client, saved_version_row: dict | None) -> None
     when no share_versions row names its key any more: every writer inserts its
     version row before its row write, so the race winner's row exists and
     names the same key the loser's snapshot was saved under — the winner's
-    snapshot must survive. The plain case keeps today's remove behaviour, now
-    behind the same re-read; a failed re-read keeps the object (when in
-    doubt, keep), a failed removal is a warning."""
+    snapshot must survive. The re-read runs twice when it fails: a transient
+    failure of one read must not leave the object uncounted. After the object
+    is removed, one more re-read: a row that landed on the now-removed key in
+    between has its `storage_path` set to NULL — a plain row keeps its text
+    column, so the account is still counted, and no row points at a gone
+    object. The plain case keeps today's remove behaviour, now behind the same
+    re-read; a failed re-read keeps the object (when in doubt, keep), a failed
+    removal is a warning."""
     if not saved_version_row:
         return
     try:
@@ -225,21 +231,28 @@ async def _discard_saved_version(client, saved_version_row: dict | None) -> None
     path = saved_version_row.get("storage_path")
     if not path:
         return
-    try:
-        resp = await asyncio.to_thread(
-            lambda: client.table("share_versions")
-            .select("id")
-            .eq("storage_path", path)
-            .limit(1)
-            .execute()
-        )
-    except Exception:
-        logger.warning(
-            "Failed to re-read the version rows for the snapshot %s", path,
-            exc_info=True,
-        )
-        return
-    if resp.data:
+    named = None
+    for attempt in range(2):
+        try:
+            resp = await asyncio.to_thread(
+                lambda: client.table("share_versions")
+                .select("id")
+                .eq("storage_path", path)
+                .limit(1)
+                .execute()
+            )
+        except Exception:
+            logger.warning(
+                "Failed to re-read the version rows for the snapshot %s (read %d)",
+                path, attempt + 1,
+                exc_info=True,
+            )
+            continue
+        named = resp.data
+        break
+    if named is None:
+        return  # both re-reads failed: when in doubt, keep
+    if named:
         return
     try:
         await asyncio.to_thread(
@@ -247,25 +260,65 @@ async def _discard_saved_version(client, saved_version_row: dict | None) -> None
         )
     except Exception:
         logger.warning("Failed to remove the superseded snapshot %s", path, exc_info=True)
+        return
+    # One more read: a row that landed on the removed key while the removal
+    # was in flight must stop pointing at it — the object is gone.
+    try:
+        resp = await asyncio.to_thread(
+            lambda: client.table("share_versions")
+            .select("id")
+            .eq("storage_path", path)
+            .execute()
+        )
+        for landed in resp.data or []:
+            await asyncio.to_thread(
+                lambda lid=landed["id"]: client.table("share_versions")
+                .update({"storage_path": None})
+                .eq("id", lid)
+                .execute()
+            )
+            logger.info(
+                "snapshot row id=%s pointed at the removed key %s; its "
+                "storage_path was set to NULL", landed["id"], path,
+            )
+    except Exception:
+        logger.warning(
+            "Failed to re-read the version rows landing on the removed snapshot %s",
+            path, exc_info=True,
+        )
 
 
 async def _remove_upload_if_unreferenced(client, slug: str, uploaded_path: str | None) -> None:
     """Remove the object this request uploaded, unless the row points at that
     key now (the write may have landed after all). A gone row means remove.
-    Keys are per write, so the row names this key only if this request won."""
+    Keys are per write, so the row names this key only if this request won.
+    The deciding re-read runs twice when it fails (a transient failure must
+    not leave an uncounted object behind), and after the object is removed
+    one more re-read sets `storage_path` to NULL on a row that landed on the
+    now-removed key in between — a plain row keeps its text column, so the
+    account is still counted."""
     if not uploaded_path:
         return
-    try:
-        resp = await asyncio.to_thread(
-            lambda: client.table("shares")
-            .select("storage_path")
-            .eq("slug", slug)
-            .execute()
-        )
-    except Exception:
-        logger.warning("Failed to re-read the row of slug=%s", slug, exc_info=True)
-        return
-    current = (resp.data or [{}])[0].get("storage_path")
+    _UNSET = object()
+    current: object = _UNSET
+    for attempt in range(2):
+        try:
+            resp = await asyncio.to_thread(
+                lambda: client.table("shares")
+                .select("storage_path")
+                .eq("slug", slug)
+                .execute()
+            )
+        except Exception:
+            logger.warning(
+                "Failed to re-read the row of slug=%s (read %d)", slug, attempt + 1,
+                exc_info=True,
+            )
+            continue
+        current = (resp.data or [{}])[0].get("storage_path")
+        break
+    if current is _UNSET:
+        return  # both re-reads failed: when in doubt, keep
     if current == uploaded_path:
         return
     try:
@@ -274,6 +327,35 @@ async def _remove_upload_if_unreferenced(client, slug: str, uploaded_path: str |
         )
     except Exception:
         logger.warning("Failed to remove the raced upload %s", uploaded_path, exc_info=True)
+        return
+    # One more read: a row that landed on the removed key while the removal
+    # was in flight must stop pointing at it — the object is gone.
+    try:
+        resp = await asyncio.to_thread(
+            lambda: client.table("shares")
+            .select("id, storage_path")
+            .eq("slug", slug)
+            .execute()
+        )
+        for landed in resp.data or []:
+            if landed.get("storage_path") != uploaded_path:
+                continue
+            await asyncio.to_thread(
+                lambda lid=landed["id"]: client.table("shares")
+                .update({"storage_path": None})
+                .eq("id", lid)
+                .execute()
+            )
+            logger.info(
+                "share row id=%s pointed at the removed upload %s of "
+                "slug=%s; its storage_path was set to NULL",
+                landed["id"], uploaded_path, slug,
+            )
+    except Exception:
+        logger.warning(
+            "Failed to re-read the row landing on the removed upload of slug=%s",
+            slug, exc_info=True,
+        )
 
 
 @router.post("/shares/{slug}/versions/{version_num}/restore", response_model=RestoreResponse, tags=["Shares"])
@@ -385,8 +467,22 @@ async def restore_version(
     # been won, like the plain-history purge.
     restore_page_image_keys: list[str] = []
     if restored_enc is not None and expected_enc is None:
+        # Strict, like the transition's collect: an unexpected failure of the
+        # page read fails the restore with the same retryable JSON detail.
+        # Nothing has been saved or removed at this point — the snapshot, the
+        # upload and the row write are all still ahead.
         from app.internal.page_images import collect_page_images
-        restore_page_image_keys = await collect_page_images(client, share_row)
+        try:
+            restore_page_image_keys = await collect_page_images(client, share_row, strict=True)
+        except Exception as read_exc:
+            logger.warning(
+                "Failed to read the page of slug=%s before its restore; "
+                "nothing has been saved or removed", slug, exc_info=True,
+            )
+            raise HTTPException(
+                status_code=500,
+                detail="Failed to read the page before encrypting it; retry the request",
+            ) from read_exc
     saved_version_row = await save_version(
         slug=slug,
         content_text=share_row.get("content_text"),
@@ -450,7 +546,7 @@ async def restore_version(
     try:
         updated = await asyncio.to_thread(cond.execute)
     except Exception as exc:
-        logger.error("DB update failed during restore: %s", exc)
+        logger.error("DB update failed during restore: %s", db_error(exc))
         raise HTTPException(status_code=500, detail="Failed to update share") from exc
 
     if not (updated.data or []):

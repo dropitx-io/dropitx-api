@@ -17,6 +17,7 @@ from core.nanoid import generate_delete_token, generate_slug
 from core.rate_limit import check_upload_rate_limit, rate_limit_exceeded
 from core.security import hash_password
 from core.share_urls import share_page_url
+from core.db import db_error
 from core.supabase import get_admin_client
 
 logger = logging.getLogger(__name__)
@@ -313,7 +314,7 @@ async def upload(
             lambda: client.table("shares").insert(row_data).execute(),
         )
     except Exception as exc:
-        logger.error("DB insert failed for slug=%s: %s", slug, exc)
+        logger.error("DB insert failed for slug=%s: %s", slug, db_error(exc))
         await _cleanup_storage(storage_path)
         raise HTTPException(status_code=500, detail="Failed to save share") from exc
 
@@ -486,7 +487,7 @@ async def upload_batch(
                 lambda rd=row_data: client.table("shares").insert(rd).execute(),
             )
         except Exception as exc:
-            logger.error("DB insert failed for slug=%s: %s", slug, exc)
+            logger.error("DB insert failed for slug=%s: %s", slug, db_error(exc))
             await _cleanup_batch(uploaded_paths, group_slug, client)
             raise HTTPException(status_code=500, detail=f"Failed to save {file.filename}") from exc
 
