@@ -18,7 +18,16 @@ vault is found only through its owner: another account's vault, or an id that
 does not exist, answers the same 404.
 
 Log rule (design §12): no handler here logs a body, a header value, a query
-string or any request field other than ids, sizes, revisions and status.
+string or any request field other than ids, sizes, revisions and status. The
+server's own access log (uvicorn) does write each request's path and query
+string; on the vault routes those hold only ids, revisions and cursors (never
+a name, a title or ciphertext, which travel in bodies), so the access log
+carries nothing a handler would be forbidden to log.
+
+Limits: a vault item is capped at 10 MiB, a vault at 50,000 item rows
+(tombstones included), and every row costs a fixed 512 bytes of the account's
+storage on top of its bytes. The body of a vault request is bounded before it
+is read (VaultRoute below). Vault writes are rate-limited per user.
 """
 
 from __future__ import annotations
@@ -26,16 +35,21 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import inspect
 import logging
+import re
 import tempfile
+import threading
 import uuid
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from typing import Any
 
 from fastapi import APIRouter, Body, Depends, File, Form, Query, Request, UploadFile
 from fastapi.exceptions import HTTPException
 from fastapi.responses import JSONResponse, Response, StreamingResponse
+from fastapi.routing import APIRoute
 
 from app.internal.e2ee import (
     DXE1_MAGIC,
@@ -44,20 +58,107 @@ from app.internal.e2ee import (
     decode_b64url,
     identity_reader,
     identity_writer,
+    resolve_identity,
 )
 from app.internal.storage import StorageLimitExceeded
 from core.db import db_error
 from core.rate_limit import (
     check_bulk_download_rate_limit,
     check_upload_rate_limit,
+    check_vault_write_rate_limit,
     rate_limit_exceeded,
 )
 from core.supabase import get_admin_client
-from app.dependencies import get_client_ip
+from app.dependencies import get_client_ip, get_optional_user
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/vaults", tags=["Vaults"])
+
+# ---------------------------------------------------------------------------
+# Bounded request bodies (before the body is read)
+# ---------------------------------------------------------------------------
+# FastAPI parses a body BEFORE it solves dependencies, so a size check or an auth
+# check inside a handler or a Depends only runs once the whole body has been
+# received. VaultRoute runs first, around the framework's handler: it refuses a
+# declared Content-Length over the cap, authenticates a writing request before
+# reading its body, and counts the bytes of a streamed (chunked) body and aborts
+# at the cap. Only the vault routes use it.
+
+# A vault item is one multipart part plus two short fields and the boundaries.
+MULTIPART_OVERHEAD_BYTES = 64 * 1024
+# Every other vault request body is a small JSON object (a ciphertext name).
+MAX_JSON_BODY_BYTES = 64 * 1024
+_BODY_METHODS = frozenset({"POST", "PUT", "PATCH"})
+
+
+def _body_too_large(code: str, limit: int) -> HTTPException:
+    return HTTPException(status_code=413, detail={"code": code, "max_bytes": limit})
+
+
+async def _call_dependency(request: Request, dependency):
+    """Call a dependency the way FastAPI would for this app, honouring
+    `app.dependency_overrides` (the test and the embedding app's hook)."""
+    target = request.app.dependency_overrides.get(dependency, dependency)
+    result = target(request) if inspect.signature(target).parameters else target()
+    return await result if inspect.isawaitable(result) else result
+
+
+class _CappedReceive:
+    """An ASGI `receive` that aborts the request once more than `limit` body
+    bytes have arrived: a chunked body has no Content-Length to refuse up front."""
+
+    def __init__(self, receive, limit: int, code: str):
+        self._receive = receive
+        self._limit = limit
+        self._code = code
+        self.seen = 0
+
+    async def __call__(self):
+        message = await self._receive()
+        if message["type"] == "http.request":
+            self.seen += len(message.get("body", b""))
+            if self.seen > self._limit:
+                raise _body_too_large(self._code, self._limit)
+        return message
+
+
+class VaultRoute(APIRoute):
+    """A route whose request body is bounded, and a writer authenticated, before
+    the framework reads the body."""
+
+    def get_route_handler(self):
+        downstream = super().get_route_handler()
+        has_body = bool(self.methods & _BODY_METHODS)
+        is_item_push = "PUT" in self.methods
+
+        async def handler(request: Request) -> Response:
+            # Looked up per request so a configured cap is always the live one.
+            if is_item_push:
+                limit, code = MAX_VAULT_ITEM_BYTES + MULTIPART_OVERHEAD_BYTES, "item_too_large"
+            else:
+                limit, code = MAX_JSON_BODY_BYTES, "body_too_large"
+
+            declared = request.headers.get("content-length")
+            if declared is not None:
+                if not re.fullmatch(r"[0-9]{1,18}", declared):
+                    raise _bad("invalid_content_length", "Content-Length must be a number")
+                if int(declared) > limit:
+                    raise _body_too_large(code, limit)
+
+            if not has_body:
+                return await downstream(request)
+
+            # Cheap checks first, then the account lookup, then the body.
+            user = await _call_dependency(request, get_optional_user)
+            await resolve_identity(request, user, "write")
+
+            capped = _CappedReceive(request.receive, limit, code)
+            return await downstream(Request(request.scope, capped))
+
+        return handler
+
+
+router = APIRouter(prefix="/vaults", tags=["Vaults"], route_class=VaultRoute)
 
 # One vault item (a DXE1 container) is capped here. Items are notes, not
 # attachments: the blob lives in the row, and a larger file belongs in a share.
@@ -71,6 +172,8 @@ PULL_DEFAULT_LIMIT = 100
 PULL_MAX_LIMIT = 200
 PULL_BYTE_BUDGET = 8 * 1024 * 1024
 MAX_CURSOR = 2**62
+# A vault holds at most this many item rows, tombstones included.
+MAX_VAULT_ITEMS = 50_000
 
 _NO_STORE = {"Cache-Control": "no-store"}
 
@@ -262,18 +365,29 @@ async def _read_container(file: UploadFile) -> bytes:
     return blob
 
 
+_ASCII_DIGITS = re.compile(r"[0-9]{1,19}")
+
+
+def _ascii_int(value: Any) -> int | None:
+    """The number written by `value` when it is nothing but ASCII digits, else None.
+    `int()` alone also takes '+1', '1_0', ' 5 ', '-3' and digits of other scripts
+    (Arabic-Indic, fullwidth): a cursor or a revision is none of those."""
+    if isinstance(value, str) and _ASCII_DIGITS.fullmatch(value):
+        return int(value)
+    return None
+
+
 def _parse_expected_revision(value: Any, *, allow_zero: bool) -> int:
     """0 (or absent) means create, N means "I based this on revision N"."""
     if value is None or value == "":
         if allow_zero:
             return 0
         raise _bad("invalid_expected_revision", "expected_revision is required")
-    try:
-        number = int(str(value))
-    except ValueError:
+    number = _ascii_int(value)
+    if number is None:
         raise _bad(
-            "invalid_expected_revision", "expected_revision must be an integer"
-        ) from None
+            "invalid_expected_revision", "expected_revision must be an integer (digits only)"
+        )
     if number < (0 if allow_zero else 1) or number > 2_147_483_647:
         raise _bad("invalid_expected_revision", "expected_revision is out of range")
     return number
@@ -282,11 +396,8 @@ def _parse_expected_revision(value: Any, *, allow_zero: bool) -> int:
 def _parse_cursor(value: str | None) -> int:
     if value is None or value == "":
         return 0
-    try:
-        number = int(value)
-    except ValueError:
-        raise _bad("invalid_cursor", "since must be a cursor from an earlier answer, or 0") from None
-    if number < 0 or number > MAX_CURSOR:
+    number = _ascii_int(value)
+    if number is None or number > MAX_CURSOR:
         raise _bad("invalid_cursor", "since must be a cursor from an earlier answer, or 0")
     return number
 
@@ -294,13 +405,19 @@ def _parse_cursor(value: str | None) -> int:
 def _parse_limit(value: str | None) -> int:
     if value is None or value == "":
         return PULL_DEFAULT_LIMIT
-    try:
-        number = int(value)
-    except ValueError:
-        raise _bad("invalid_limit", f"limit must be an integer from 1 to {PULL_MAX_LIMIT}") from None
-    if not 1 <= number <= PULL_MAX_LIMIT:
+    number = _ascii_int(value)
+    if number is None or not 1 <= number <= PULL_MAX_LIMIT:
         raise _bad("invalid_limit", f"limit must be an integer from 1 to {PULL_MAX_LIMIT}")
     return number
+
+
+async def vault_writer(identity: AccountIdentity = Depends(identity_writer)) -> AccountIdentity:
+    """`identity_writer` plus the per-user write limit (120 a minute): a vault
+    write is a database write under locks, so one account may not flood them."""
+    rate = await asyncio.to_thread(check_vault_write_rate_limit, identity.user_id)
+    if not rate.success:
+        raise rate_limit_exceeded(rate)
+    return identity
 
 
 # ---------------------------------------------------------------------------
@@ -311,7 +428,7 @@ def _parse_limit(value: str | None) -> int:
 async def create_vault(
     request: Request,
     body: Any = Body(default=None),
-    identity: AccountIdentity = Depends(identity_writer),
+    identity: AccountIdentity = Depends(vault_writer),
 ):
     """Create a vault. 403 `vault_limit_reached` once the plan's count is used."""
     rate = await asyncio.to_thread(check_upload_rate_limit, get_client_ip(request))
@@ -377,7 +494,7 @@ async def get_vault(vault_id: str, identity: AccountIdentity = Depends(identity_
 async def update_vault(
     vault_id: str,
     body: Any = Body(...),
-    identity: AccountIdentity = Depends(identity_writer),
+    identity: AccountIdentity = Depends(vault_writer),
 ):
     """Set or clear the vault's (ciphertext) name: `{"name": ..., "name_dek_wrapped": ...}`,
     or both null to remove it. Last writer wins; no item changes."""
@@ -401,7 +518,7 @@ async def update_vault(
 
 
 @router.delete("/{vault_id}", status_code=204)
-async def delete_vault(vault_id: str, identity: AccountIdentity = Depends(identity_writer)):
+async def delete_vault(vault_id: str, identity: AccountIdentity = Depends(vault_writer)):
     """Delete the vault and all its items for good (their bytes are freed)."""
     vault = await _find_vault(identity.user_id, vault_id)
     resp = await _run(
@@ -493,7 +610,7 @@ async def put_item(
     file: UploadFile = File(...),
     dek_wrapped: str = Form(...),
     expected_revision: str | None = Form(None),
-    identity: AccountIdentity = Depends(identity_writer),
+    identity: AccountIdentity = Depends(vault_writer),
 ):
     """Create or replace an item (multipart: `file` = the DXE1 container,
     `dek_wrapped`, `expected_revision`).
@@ -519,6 +636,7 @@ async def put_item(
                 "p_expected_revision": expected,
                 "p_dek_wrapped": wrapped,
                 "p_blob": blob,
+                "p_item_limit": MAX_VAULT_ITEMS,
             },
         ).execute()
     )
@@ -542,7 +660,7 @@ async def delete_item(
     vault_id: str,
     item_id: str,
     expected_revision: str | None = Query(default=None),
-    identity: AccountIdentity = Depends(identity_writer),
+    identity: AccountIdentity = Depends(vault_writer),
 ):
     """Delete an item: it becomes a tombstone (bytes freed, revision and change
     number kept so other devices learn of it). `expected_revision` (query) is
@@ -582,6 +700,16 @@ async def _refusal(status: str | None, result: dict, vault_id: str, item_id: str
         return _revision_conflict(current, result.get("item"))
     if status == "storage_limit":
         return StorageLimitExceeded(int(result["used_bytes"]), int(result["limit_bytes"]))
+    if status == "item_limit":
+        return HTTPException(
+            status_code=403,
+            detail={
+                "code": "item_limit_reached",
+                "message": f"A vault holds at most {result['item_limit']} items (deleted ones included)",
+                "item_limit": result["item_limit"],
+                "item_count": result["item_count"],
+            },
+        )
     if status == "item_not_found":
         return _not_found("item_not_found")
     if status == "vault_not_found":
@@ -595,6 +723,31 @@ async def _refusal(status: str | None, result: dict, vault_id: str, item_id: str
 # ---------------------------------------------------------------------------
 
 EXPORT_PAGE_LIMIT = PULL_MAX_LIMIT
+# Exports run on their own small pool, never on the default thread pool that
+# every other request's database work shares: a burst of exports cannot starve
+# the API. At most EXPORT_WORKERS build at once; up to EXPORT_MAX_PENDING more
+# wait their turn; past that the answer is 503 `export_busy`.
+EXPORT_WORKERS = 2
+EXPORT_MAX_PENDING = 8
+_EXPORT_POOL = ThreadPoolExecutor(max_workers=EXPORT_WORKERS, thread_name_prefix="vault-export")
+_export_pending = 0
+_export_pending_lock = threading.Lock()
+# The manifest's items are copied from the scratch file in pieces this big.
+_MANIFEST_COPY_CHUNK = 64 * 1024
+
+
+def _manifest_entry(row: dict, path: str | None) -> dict:
+    return {
+        "id": str(row["id"]),
+        "revision": row["revision"],
+        "seq": row["seq"],
+        "deleted": row["deleted"],
+        "size_bytes": row["size_bytes"],
+        "updated_at": _iso(row["updated_at"]),
+        "enc_version": row["enc_version"],
+        "dek_wrapped": row["dek_wrapped"],
+        "path": path,
+    }
 
 
 def _build_export(user_id: str, vault: dict, upto: int) -> tempfile.SpooledTemporaryFile:
@@ -603,58 +756,71 @@ def _build_export(user_id: str, vault: dict, upto: int) -> tempfile.SpooledTempo
     The export ends at `upto`, the vault's change number when it started: an item
     changed after that point is not in the zip (its newer revision has a number
     above `upto`; a client that wants it pulls since the manifest's cursor).
+
+    Memory is one page of rows, never the whole vault: each blob goes straight
+    into the zip, and each manifest entry goes to a scratch file (one JSON line)
+    that is copied into `manifest.json` in pieces once the last page is in.
     """
     out = tempfile.SpooledTemporaryFile(max_size=32 * 1024 * 1024)
-    entries: list[dict] = []
-    with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_STORED, allowZip64=True) as archive:
-        since = 0
-        while True:
-            client = get_admin_client()
-            resp = client.rpc(
-                "vault_changes",
-                {
-                    "p_user_id": user_id,
-                    "p_vault_id": vault["id"],
-                    "p_since": since,
-                    "p_limit": EXPORT_PAGE_LIMIT,
-                    "p_byte_budget": PULL_BYTE_BUDGET,
-                    "p_upto": upto,
+    scratch = tempfile.SpooledTemporaryFile(max_size=4 * 1024 * 1024)
+    try:
+        with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_STORED, allowZip64=True) as archive:
+            since = 0
+            count = 0
+            while True:
+                client = get_admin_client()
+                resp = client.rpc(
+                    "vault_changes",
+                    {
+                        "p_user_id": user_id,
+                        "p_vault_id": vault["id"],
+                        "p_since": since,
+                        "p_limit": EXPORT_PAGE_LIMIT,
+                        "p_byte_budget": PULL_BYTE_BUDGET,
+                        "p_upto": upto,
+                    },
+                ).execute()
+                rows = resp.data or []
+                kept = [r for r in rows if r["kept"]]
+                for r in kept:
+                    path = None if r["deleted"] else f"items/{r['id']}.dxe"
+                    if path is not None:
+                        archive.writestr(path, bytes(r["blob"]))
+                    scratch.write(
+                        json.dumps(_manifest_entry(r, path), separators=(",", ":")).encode()
+                        + b"\n"
+                    )
+                    count += 1
+                if kept:
+                    since = kept[-1]["seq"]
+                if len(kept) == len(rows):
+                    break
+
+            header = {
+                "format": "dropitx-vault-export",
+                "version": 1,
+                "vault": {
+                    "id": vault["id"],
+                    "name": _b64(vault.get("name_ciphertext")),
+                    "name_dek_wrapped": vault.get("name_dek_wrapped"),
+                    "cursor": upto,
                 },
-            ).execute()
-            rows = resp.data or []
-            kept = [r for r in rows if r["kept"]]
-            for r in kept:
-                path = None if r["deleted"] else f"items/{r['id']}.dxe"
-                if path is not None:
-                    archive.writestr(path, bytes(r["blob"]))
-                entries.append({
-                    "id": str(r["id"]),
-                    "revision": r["revision"],
-                    "seq": r["seq"],
-                    "deleted": r["deleted"],
-                    "size_bytes": r["size_bytes"],
-                    "updated_at": _iso(r["updated_at"]),
-                    "enc_version": r["enc_version"],
-                    "dek_wrapped": r["dek_wrapped"],
-                    "path": path,
-                })
-            if kept:
-                since = kept[-1]["seq"]
-            if len(kept) == len(rows):
-                break
-        manifest = {
-            "format": "dropitx-vault-export",
-            "version": 1,
-            "vault": {
-                "id": vault["id"],
-                "name": _b64(vault.get("name_ciphertext")),
-                "name_dek_wrapped": vault.get("name_dek_wrapped"),
-                "cursor": upto,
-            },
-            "exported_at": datetime.now(timezone.utc).isoformat(),
-            "items": entries,
-        }
-        archive.writestr("manifest.json", json.dumps(manifest, separators=(",", ":")))
+                "exported_at": datetime.now(timezone.utc).isoformat(),
+            }
+            head = json.dumps(header, separators=(",", ":")).encode()
+            with archive.open("manifest.json", "w", force_zip64=True) as manifest:
+                manifest.write(head[:-1] + b',"items":[')
+                scratch.seek(0)
+                first = True
+                for line in scratch:
+                    manifest.write((b"" if first else b",") + line.rstrip(b"\n"))
+                    first = False
+                manifest.write(b"]}")
+    except BaseException:
+        out.close()
+        raise
+    finally:
+        scratch.close()
     out.seek(0)
     return out
 
@@ -686,13 +852,29 @@ async def export_vault(
         raise rate_limit_exceeded(rate)
 
     vault = await _find_vault(identity.user_id, vault_id)
+    global _export_pending
+    with _export_pending_lock:
+        if _export_pending >= EXPORT_WORKERS + EXPORT_MAX_PENDING:
+            busy = True
+        else:
+            busy = False
+            _export_pending += 1
+    if busy:
+        raise HTTPException(
+            status_code=503,
+            detail={"code": "export_busy", "message": "Too many exports are running; try again shortly"},
+            headers={"Retry-After": "5"},
+        )
     try:
-        handle = await asyncio.to_thread(
-            _build_export, identity.user_id, vault, int(vault["change_seq"])
+        handle = await asyncio.get_running_loop().run_in_executor(
+            _EXPORT_POOL, _build_export, identity.user_id, vault, int(vault["change_seq"])
         )
     except Exception as exc:
         logger.error("vault export failed: %s", db_error(exc))
         raise HTTPException(status_code=500, detail="Vault export failed") from exc
+    finally:
+        with _export_pending_lock:
+            _export_pending -= 1
     logger.info("vault exported user_id=%s vault=%s", identity.user_id, vault["id"])
     return StreamingResponse(
         _iter_file(handle),
