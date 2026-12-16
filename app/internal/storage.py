@@ -56,14 +56,25 @@ def sanitized_storage_limit(message: str | None = None) -> dict:
     }
 
 
-async def read_account_usage(client, user_id: str) -> dict:
+async def read_account_usage(client, user_id: str, *, locked: bool = False) -> dict:
     """The account's plan, limit and usage — the body of GET /api/account and
     the numbers `ensure_storage_capacity` enforces against. A failing read is
-    an error, never an empty answer: enforcement fails closed."""
+    an error, never an empty answer: enforcement fails closed.
+
+    `locked=True` reads the usage under the account's vault lock (the one a
+    vault push holds), so the read waits for a push in flight and then sees its
+    committed bytes. GET /api/account reads unlocked: it never waits."""
     try:
-        used = await asyncio.to_thread(
-            lambda: client.rpc("account_storage_used", {"p_user_id": user_id}).execute()
-        )
+        if locked:
+            used = await asyncio.to_thread(
+                lambda: client.rpc(
+                    "account_storage_used_locked", {"p_user_id": user_id}
+                ).execute()
+            )
+        else:
+            used = await asyncio.to_thread(
+                lambda: client.rpc("account_storage_used", {"p_user_id": user_id}).execute()
+            )
 
         assigned = await asyncio.to_thread(
             lambda: client.table("account_plans")
@@ -118,11 +129,17 @@ async def ensure_storage_capacity(
     `incoming_bytes` is what this request stores; `replaced_bytes` is what it
     frees again (an object it overwrites or retires). `user_id` None means an
     anonymous upload: no check, `{}`. At the limit exactly is allowed.
+
+    The usage is read under the account's vault lock (`account_storage_used_locked`),
+    so a share, image or file-request upload and a vault push of the same account
+    do not read the usage while the other is mid-flight. The lock lasts for that
+    read only: the caller's own write follows it, so two storing requests can
+    still pass the check together and overshoot by at most their own sizes.
     """
     if user_id is None:
         return {}
 
-    usage = await read_account_usage(client, user_id)
+    usage = await read_account_usage(client, user_id, locked=True)
     used = usage["storage_used_bytes"]
     limit = usage["storage_limit_bytes"]
     if used - replaced_bytes + incoming_bytes > limit:

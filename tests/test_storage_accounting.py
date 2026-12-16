@@ -167,11 +167,22 @@ async def _apply_sql_file(path: Path) -> None:
         await conn.close()
 
 
+# 10_vaults.sql (Stage 2) replaces account_storage_used with 09's rules plus the
+# vault items (rule g), so on a database built from infra/init the function in
+# force is 10's. Re-applying 09 puts 09's definition back; these two tests
+# therefore re-apply 10 after 09, the order infra/init applies them in, and leave
+# the database as they found it.
+_VAULTS_FILE = Path(__file__).resolve().parent.parent / "infra" / "init" / "10_vaults.sql"
+
+
 def test_09_plans_storage_sql_applied_twice_changes_nothing():
-    asyncio.run(_apply_sql_file(_PLANS_FILE))
-    first = _plans_schema_state()
-    asyncio.run(_apply_sql_file(_PLANS_FILE))
-    second = _plans_schema_state()
+    try:
+        asyncio.run(_apply_sql_file(_PLANS_FILE))
+        first = _plans_schema_state()
+        asyncio.run(_apply_sql_file(_PLANS_FILE))
+        second = _plans_schema_state()
+    finally:
+        asyncio.run(_apply_sql_file(_VAULTS_FILE))
 
     assert first == second
     # And the state is the intended one: both plans seeded with their decimal
@@ -197,10 +208,12 @@ def test_011_is_the_same_sql_as_09_apart_from_its_header():
 
 
 def test_011_and_09_converge_on_a_live_database_in_either_order():
-    baseline = _plans_schema_state()                 # 09 alone: infra/init applied it
-    asyncio.run(_apply_sql_file(_MIGRATIONS_011))    # … then 011
+    baseline = _plans_schema_state()                 # 09, 10 as infra/init applied them
+    asyncio.run(_apply_sql_file(_MIGRATIONS_011))    # … then 011 (and 10, which follows it)
+    asyncio.run(_apply_sql_file(_VAULTS_FILE))
     after_09_then_011 = _plans_schema_state()
-    asyncio.run(_apply_sql_file(_PLANS_FILE))        # … then 09 again
+    asyncio.run(_apply_sql_file(_PLANS_FILE))        # … then 09 again (and 10)
+    asyncio.run(_apply_sql_file(_VAULTS_FILE))
     after_011_then_09 = _plans_schema_state()
 
     assert after_09_then_011 == baseline

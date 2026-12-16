@@ -68,30 +68,37 @@ class AccountIdentity:
         self.key = key
 
 
+async def resolve_identity(request: Request, user: User | None, scope: str) -> AccountIdentity:
+    """The caller of an account-key or encrypted-item endpoint, given the result
+    of the optional session check: the session's user, else a personal API key
+    that holds `scope`. A team key is refused: its `user_id` is the key creator's,
+    so a holder could otherwise read the creator's salt and wraps, replace the
+    creator's account key, or encrypt (and so wipe the history of) the creator's
+    shares. 401 with neither."""
+    if user is not None:
+        return AccountIdentity(user.id, None)
+    auth = await get_api_key(request)
+    if auth.team_id is not None:
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "code": "team_key_not_allowed",
+                "message": "Team keys cannot use the account-key or encrypted-item endpoints; use a personal key or a session",
+            },
+        )
+    ensure_scope(auth, scope)
+    return AccountIdentity(auth.user_id, auth)
+
+
 def _identity_dependency(scope: str):
     """JWT session first; a personal API key with `scope` otherwise; 401 with
-    neither. A team key is refused: its `user_id` is the key creator's, so a
-    holder could otherwise read the creator's salt and wraps, replace the
-    creator's account key, or encrypt (and so wipe the history of) the
-    creator's shares."""
+    neither (see `resolve_identity`)."""
 
     async def dependency(
         request: Request,
         user: User | None = Depends(get_optional_user),
     ) -> AccountIdentity:
-        if user is not None:
-            return AccountIdentity(user.id, None)
-        auth = await get_api_key(request)
-        if auth.team_id is not None:
-            raise HTTPException(
-                status_code=403,
-                detail={
-                    "code": "team_key_not_allowed",
-                    "message": "Team keys cannot use the account-key or encrypted-item endpoints; use a personal key or a session",
-                },
-            )
-        ensure_scope(auth, scope)
-        return AccountIdentity(auth.user_id, auth)
+        return await resolve_identity(request, user, scope)
 
     return dependency
 
