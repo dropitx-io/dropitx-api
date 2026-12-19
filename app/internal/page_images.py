@@ -111,11 +111,12 @@ def _keys_from_chunks(chunks: Iterable[bytes], owner_id: str | None) -> list[str
     _TooManyCandidateKeys — nothing more is pulled from the stream.
 
     A match that ends exactly at a non-final window's end is not taken
-    there — the key may go on in the next chunk — and the next window
-    settles it: if the object's next byte continues the run, the whole run
-    is longer than _MAX_KEY_BYTES and no candidate comes out of it; if it
-    does not, the held match was a complete key and is recorded. Only a
-    match ending at the end of the object is complete right away.
+    there, because the key may go on in the next chunk. If the object's
+    next byte continues the run, the next window finds the whole key
+    through the carry (a whole run longer than _MAX_KEY_BYTES gives no
+    candidate); if it does not, the held match was a complete key and is
+    recorded. Only a match ending at the end of the object is complete
+    right away.
     """
     # utf-8, not ascii: a non-ASCII id can never equal the pattern's ASCII-only uid group, so it finds nothing, as before — ascii would raise
     owner = owner_id.encode("utf-8") if owner_id is not None else None
@@ -138,8 +139,9 @@ def _keys_from_chunks(chunks: Iterable[bytes], owner_id: str | None) -> list[str
             continue
         if pending is not None:
             if chunk[0] in _KEY_CHARSET:
-                # the key goes on into this chunk: the whole run is longer
-                # than _MAX_KEY_BYTES, so no candidate comes out of it
+                # the key goes on into this chunk: the window below finds
+                # the whole key through the carry; a run longer than
+                # _MAX_KEY_BYTES gives nothing
                 pending = None
             else:
                 # nothing follows: the held match was a complete key
@@ -168,7 +170,9 @@ def _stream_object_keys(
     client, bucket: str, path: str, owner_id: str | None
 ) -> list[str]:
     """The keys of one stored object, read in bounded windows — never the
-    whole object in memory. Raises what the storage read raises."""
+    whole object in memory. Raises what the storage read raises. Also
+    raises _TooManyCandidateKeys when the object names more than
+    _MAX_CANDIDATES distinct keys of the owner."""
     gen = client.storage.from_(bucket).iter_chunks(path, _SCAN_CHUNK)
     with contextlib.closing(gen):
         return _keys_from_chunks(gen, owner_id)
@@ -182,7 +186,10 @@ def _bounded_object_keys(
     chunk that passes the cap is the last one pulled. An object past the
     cap reports oversized with no keys (the caller keeps every undecided
     key, as before); one of the cap or below is scanned in bounded windows.
-    Raises what the storage read raises, including a mid-stream failure."""
+    Raises what the storage read raises, including a mid-stream failure.
+    Also raises _TooManyCandidateKeys when the object names more than
+    _MAX_CANDIDATES distinct keys of the owner — such an object is not
+    oversized."""
     gen = client.storage.from_(bucket).iter_chunks(path, _SCAN_CHUNK)
     with contextlib.closing(gen):
         total = 0
