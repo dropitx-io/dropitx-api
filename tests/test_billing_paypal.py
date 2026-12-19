@@ -1833,11 +1833,23 @@ def test_r8_activated_first_then_a_sale_with_an_earlier_create_time_is_stale_and
     assert datetime.fromisoformat(str(sales[0]["sale_at"])) == datetime(2026, 12, 19, 9, 43, 1, tzinfo=timezone.utc)
 
 
-@pytest.mark.parametrize("value, ends", [("true", True), ("True", False), ("1", False), ("", False), ("yes", False)])
-def test_the_refund_setting_counts_only_the_exact_string_true(monkeypatch, value, ends):
+@pytest.mark.parametrize("value, ends", [("true", True), ("false", False), ("", True)])
+def test_the_refund_setting_is_true_or_false_and_unset_is_the_default(monkeypatch, value, ends):
+    """Security review L-4. A typo, or `True`, `1`, `yes`, used to start the app with the rule off and nobody learned of it. Now the app starts only with the setting unset, `true` or `false`; unset is the default, on."""
     monkeypatch.setattr(settings, "paypal_full_refund_ends_pro", value)
 
     assert settings.full_refund_ends_pro is ends
+    assert Settings(paypal_full_refund_ends_pro=value).full_refund_ends_pro is ends
+
+
+@pytest.mark.parametrize("value", ["True", "TRUE", "1", "yes", "on", "ture", "flase", "false "])
+def test_any_other_refund_setting_refuses_to_start_and_names_the_setting_and_its_value(value):
+    with pytest.raises(ValidationError) as refused:
+        Settings(paypal_full_refund_ends_pro=value)
+
+    errors = refused.value.errors()
+    assert len(errors) == 1
+    assert "PAYPAL_FULL_REFUND_ENDS_PRO" in errors[0]["msg"] and repr(value) in errors[0]["msg"]
 
 
 # --- R1 to R3: a partial refund changes nothing; a full refund ends Pro ---

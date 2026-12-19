@@ -1,4 +1,4 @@
-from pydantic import model_validator
+from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings
 
 
@@ -33,8 +33,8 @@ class Settings(BaseSettings):
     paypal_plan_yearly_id: str = ""
     # The live lock: PAYPAL_ENV=live starts only when this is exactly `true`.
     paypal_allow_live: str = ""
-    # A full refund, or a reversal, of the current period ends Pro. Only the
-    # exact string `true` counts: anything else leaves those events without effect.
+    # A full refund, or a reversal, of the current period ends Pro. `true` or
+    # `false` only, and unset is `true`: any other value refuses to start.
     paypal_full_refund_ends_pro: str = "true"
 
     model_config = {"env_file": ".env", "env_file_encoding": "utf-8", "extra": "ignore"}
@@ -50,10 +50,26 @@ class Settings(BaseSettings):
             raise ValueError("PAYPAL_ENV=live needs PAYPAL_ALLOW_LIVE=true")
         return self
 
+    # The refund rule is checked like the live lock, and on its field alone: an empty
+    # variable (a manifest's placeholder) means the default, and anything else used to
+    # start the app with the rule off, and nobody learned of it. A check on the field
+    # makes the start-up error show that value only, never the other settings.
+    @field_validator("paypal_full_refund_ends_pro", mode="before")
+    @classmethod
+    def _refund_rule_unset_is_on(cls, value):
+        return "true" if value == "" else value
+
+    @field_validator("paypal_full_refund_ends_pro")
+    @classmethod
+    def _refund_rule_is_true_or_false(cls, value):
+        if value not in ("true", "false"):
+            raise ValueError(f"PAYPAL_FULL_REFUND_ENDS_PRO must be 'true' or 'false', not {value!r}")
+        return value
+
     @property
     def full_refund_ends_pro(self) -> bool:
-        """PAYPAL_FULL_REFUND_ENDS_PRO, which counts only as the exact string `true`."""
-        return self.paypal_full_refund_ends_pro == "true"
+        """PAYPAL_FULL_REFUND_ENDS_PRO: on, unless it is exactly `false` (an empty value is unset, and unset is on)."""
+        return self.paypal_full_refund_ends_pro != "false"
 
     @property
     def cors_origins(self) -> list[str]:

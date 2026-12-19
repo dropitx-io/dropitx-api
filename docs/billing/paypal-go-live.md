@@ -105,9 +105,10 @@ refunded from here: the API only reads what PayPal then sends.
 - No data is ever deleted. An account over the Free limit stays readable and
   is read-only for new uploads, as after any downgrade.
 
-The setting is `PAYPAL_FULL_REFUND_ENDS_PRO`, default `true`. Only the exact
-string `true` counts. With any other value, refund and reversal events are
-answered `ignored` and nothing changes.
+The setting is `PAYPAL_FULL_REFUND_ENDS_PRO`, default `true`. It takes `true`
+or `false`; left empty it is `true`. With `false`, refund and reversal events
+are answered `ignored` and nothing changes. With any other value, such as
+`True` or a typo, the app refuses to start and names the setting and its value.
 
 After this deploy, run the setup command again (step 3): the webhook must
 get `PAYMENT.SALE.REFUNDED`, and the command corrects a webhook that lacks it.
