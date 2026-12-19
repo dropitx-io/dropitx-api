@@ -271,9 +271,10 @@ async def paypal_webhook(request: Request):
             raise _error(413, "body_too_large", "Webhook body is too large")
     raw = bytes(body)
 
+    # Deep nesting makes json.loads raise RecursionError, which is no ValueError: it is a body that is not a JSON object, like any other.
     try:
         event = json.loads(raw)
-    except ValueError:
+    except (ValueError, RecursionError):
         event = None
     if not isinstance(event, dict):
         raise _error(400, "invalid_json", "Body is not a JSON object")

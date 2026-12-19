@@ -2184,3 +2184,37 @@ def test_r15_a_new_webhook_is_subscribed_to_the_reversal_and_the_refund_events(c
     names = [e["name"] for e in next(iter(fake_paypal.webhooks.values()))["event_types"]]
     assert "PAYMENT.SALE.REFUNDED" in names
     assert "PAYMENT.SALE.REVERSED" in names
+
+
+# ---------------------------------------------------------------------------
+# Hardening round (19 Dec 2026): what the security review and the QA report of
+# PR #41 left open. H1 and H2: a bad body is a 400, never a crash. H3: a full
+# refund or a reversal is never refused for the order of events. H6: the plan
+# is not written from rows another event is changing. H7: the webhook has one
+# ceiling over all addresses together.
+# ---------------------------------------------------------------------------
+
+NESTED = b"[" * 50_000 + b"]" * 50_000
+VERIFY_PATH = "/v1/notifications/verify-webhook-signature"
+
+
+def verify_calls(fake) -> int:
+    return sum(1 for r in fake.requests if r.url.path == VERIFY_PATH)
+
+
+# --- H1, H2: a bad body is a 400, never a crash ---
+
+def test_h1_webhook_body_nested_too_deeply_is_400_and_nothing_reaches_paypal(client, seed, configured, fake_paypal, caplog):
+    """Security review L-1. json.loads raises RecursionError on deep nesting, and only ValueError was caught: the anonymous route crashed, the caller got no clean answer, and a long traceback went to the log."""
+    db = seed.db
+    owner = seed.user()
+    with caplog.at_level("DEBUG"):
+        resp = post_webhook(client, NESTED, WH_HEADERS)
+
+    assert resp.status_code == 400, resp.text
+    assert resp.json()["detail"]["code"] == "invalid_json"
+    assert fake_paypal.requests == []
+    assert event_ids(db) == [] and plan_of(db, owner.id) == "free"
+    assert [r.getMessage() for r in caplog.records if r.exc_info] == []
+
+
