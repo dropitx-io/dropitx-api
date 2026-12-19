@@ -174,7 +174,10 @@ def post_webhook(client, content, headers: dict | None = None):
 
 
 def post_event(client, event: dict, headers: dict | None = None):
-    return post_webhook(client, json.dumps(event), {**WH_HEADERS, **(headers or {})})
+    """Post one event from an address of its own. The webhook is rate limited
+    per address (120 a minute), and one run of this file posts 66 events
+    through this helper: from one address, two runs inside a minute answer 429."""
+    return post_webhook(client, json.dumps(event), {**WH_HEADERS, **unique_ip(), **(headers or {})})
 
 
 def writes(fake) -> list[httpx.Request]:
