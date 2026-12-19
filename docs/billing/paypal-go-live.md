@@ -41,6 +41,10 @@ PAYPAL_WEBHOOK_ID=...
 
 Running it again with those ids set changes nothing.
 
+When a call fails, the command prints the ids it obtained before, then a
+line that names the step that stopped. Set those ids in the environment and
+run it again: it goes on from there.
+
 `PAYPAL_ALLOW_LIVE=true` is the live lock. Without it, the API and this
 command refuse to start when `PAYPAL_ENV=live`.
 
