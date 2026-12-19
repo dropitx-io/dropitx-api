@@ -158,6 +158,14 @@ class PayPalClient:
         )
         return response.json()
 
+    async def get_subscription(self, subscription_id: str) -> dict:
+        """The subscription as PayPal holds it: its status and its links. PayPal
+        gives an approve link while it is waiting for approval."""
+        response = await self._request(
+            "GET", f"/v1/billing/subscriptions/{quote(subscription_id, safe='')}",
+        )
+        return response.json()
+
     async def cancel_subscription(self, subscription_id: str) -> None:
         path = f"/v1/billing/subscriptions/{quote(subscription_id, safe='')}/cancel"
         await self._request("POST", path, json_body={"reason": "OTHER"})

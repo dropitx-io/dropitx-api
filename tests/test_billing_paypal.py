@@ -209,6 +209,7 @@ class FakePayPal:
         self.fetched: list[str] = []
         self.get_status = 200
         self.get_approve_host: str | None = "www.sandbox.paypal.com"
+        self.held_status = "APPROVAL_PENDING"
         # The plans PayPal refuses, by billing cycle ("MONTH", "YEAR"); and a create whose answer has no id.
         self.fail_plan_periods: set[str] = set()
         self.answer_without_id = False
@@ -265,13 +266,14 @@ class FakePayPal:
                 return httpx.Response(self.get_status, json={"name": "NOT_FOUND", "debug_id": "DEBUG-FAKE-GET"})
             links = [{"href": f"https://{SANDBOX_HOST}/v1/billing/subscriptions/{fetched_id}",
                       "rel": "self", "method": "GET"}]
-            if self.get_approve_host:
+            # PayPal gives an approve link while the subscription is pending only.
+            if self.get_approve_host and self.held_status == "APPROVAL_PENDING":
                 links.insert(0, {
                     "href": f"https://{self.get_approve_host}/webapps/billing/subscriptions?ba_token=BA-{fetched_id}",
                     "rel": "approve", "method": "GET",
                 })
             return httpx.Response(200, json={
-                "id": fetched_id, "status": "APPROVAL_PENDING", "plan_id": "P-TESTPLAN", "links": links,
+                "id": fetched_id, "status": self.held_status, "plan_id": "P-TESTPLAN", "links": links,
             })
 
         if path.endswith("/cancel"):
@@ -1052,13 +1054,14 @@ def test_create_subscription_is_502_when_paypal_fails_and_leaves_no_row(
     assert "buyer-personal@example.com" not in log_text
 
 
-def test_create_subscription_cancels_the_pending_one_first(client, seed, configured, fake_paypal):
+def test_create_subscription_for_another_period_cancels_the_pending_one_first(client, seed, configured, fake_paypal):
     db = seed.db
     owner = seed.user()
     old = sub_row(db, owner.id)
     act_as(owner)
 
-    resp = create(client)
+    # The second checkout asks for another period: for the same period the pending one is answered again.
+    resp = create(client, "yearly")
 
     assert resp.status_code == 201, resp.text
     assert resp.json()["subscription_id"] != old
@@ -1075,7 +1078,8 @@ def test_create_subscription_marks_the_pending_row_cancelled_when_paypal_refuses
     act_as(owner)
     fake_paypal.cancel_status = 422
 
-    resp = create(client)
+    # Another period: for the same one the pending subscription is answered again, with no cancel.
+    resp = create(client, "yearly")
 
     assert resp.status_code == 201, resp.text
     assert sub_status(db, old) == "CANCELLED"
@@ -1120,7 +1124,8 @@ def test_checkout_does_not_overwrite_a_subscription_activated_meanwhile(client, 
 
     monkeypatch.setattr(paypal_client, "cancel_subscription", cancel_while_the_webhook_lands)
 
-    resp = create(client)
+    # The second checkout asks for another period: for the same period the pending one is answered again.
+    resp = create(client, "yearly")
 
     # The status the webhook wrote is still there.
     assert sub_status(db, old) == "ACTIVE", resp.text
@@ -1140,7 +1145,8 @@ def test_activated_event_created_before_the_checkout_closed_the_row_is_stale(cli
     act_as(owner)
     before_checkout = (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()
 
-    resp = create(client)
+    # The second checkout asks for another period: for the same period the pending one is answered again.
+    resp = create(client, "yearly")
 
     assert resp.status_code == 201, resp.text
     landed = post_event(client, billing_event("BILLING.SUBSCRIPTION.ACTIVATED", old, "ACTIVE",
@@ -1369,7 +1375,8 @@ def test_event_for_the_pending_subscription_a_checkout_closed_keeps_the_account_
     act_as(owner)
 
     # A second checkout closes the pending first subscription and starts the second.
-    created = create(client)
+    # The second checkout asks for another period: for the same one the pending subscription is answered again.
+    created = create(client, "yearly")
     assert created.status_code == 201, created.text
     new = created.json()["subscription_id"]
     assert sub_status(db, old) == "CANCELLED"
@@ -1454,3 +1461,105 @@ def test_blocked_event_still_answers_200_when_the_cancel_at_paypal_fails(
     assert resp.json()["result"] == "blocked"
     assert fake_paypal.cancelled == [f"/v1/billing/subscriptions/{old}/cancel"]
     assert plan_of(db, owner.id) == "pro"
+
+
+# --- 4. The checkout reuses a pending subscription of the same period ---
+
+PENDING_APPROVE = "https://www.sandbox.paypal.com/webapps/billing/subscriptions?ba_token=BA-"
+
+
+def test_checkout_answers_with_the_pending_subscription_of_the_same_period_and_creates_nothing(
+    client, seed, configured, fake_paypal,
+):
+    db = seed.db
+    owner = seed.user()
+    pending = sub_row(db, owner.id, period="monthly")
+    act_as(owner)
+
+    resp = create(client, "monthly")
+
+    assert resp.status_code == 201, resp.text
+    assert resp.json() == {
+        "subscription_id": pending, "period": "monthly", "status": "APPROVAL_PENDING",
+        "approve_url": PENDING_APPROVE + pending,
+    }
+    assert fake_paypal.fetched == [pending]
+    assert fake_paypal.created == []
+    assert fake_paypal.cancelled == []
+    assert sub_status(db, pending) == "APPROVAL_PENDING"
+
+
+def test_checkout_for_another_period_retires_the_pending_one_and_creates_a_new_one(
+    client, seed, configured, fake_paypal,
+):
+    db = seed.db
+    owner = seed.user()
+    pending = sub_row(db, owner.id, period="monthly")
+    act_as(owner)
+
+    resp = create(client, "yearly")
+
+    assert resp.status_code == 201, resp.text
+    assert resp.json()["subscription_id"] != pending
+    assert resp.json()["period"] == "yearly"
+    assert fake_paypal.fetched == []
+    assert fake_paypal.cancelled == [f"/v1/billing/subscriptions/{pending}/cancel"]
+    assert len(fake_paypal.created) == 1
+    assert sub_status(db, pending) == "CANCELLED"
+
+
+def test_checkout_creates_a_new_one_when_paypal_gives_no_approve_link_for_the_pending_one(
+    client, seed, configured, fake_paypal,
+):
+    db = seed.db
+    owner = seed.user()
+    pending = sub_row(db, owner.id)
+    act_as(owner)
+    fake_paypal.get_approve_host = None
+
+    resp = create(client)
+
+    assert resp.status_code == 201, resp.text
+    assert resp.json()["subscription_id"] != pending
+    assert "approve_url" in resp.json()
+    assert fake_paypal.fetched == [pending]
+    assert fake_paypal.cancelled == [f"/v1/billing/subscriptions/{pending}/cancel"]
+    assert len(fake_paypal.created) == 1
+
+
+def test_checkout_creates_a_new_one_when_paypal_cannot_fetch_the_pending_one(
+    client, seed, configured, fake_paypal,
+):
+    db = seed.db
+    owner = seed.user()
+    pending = sub_row(db, owner.id)
+    act_as(owner)
+    fake_paypal.unreachable.add(f"/v1/billing/subscriptions/{pending}")
+
+    resp = create(client)
+
+    assert resp.status_code == 201, resp.text
+    assert resp.json()["subscription_id"] != pending
+    assert fake_paypal.cancelled == [f"/v1/billing/subscriptions/{pending}/cancel"]
+    assert len(fake_paypal.created) == 1
+
+
+def test_checkout_answers_409_when_paypal_already_holds_the_pending_one_as_paying(
+    client, seed, configured, fake_paypal,
+):
+    """The buyer approved, and the ACTIVATED event has not landed. PayPal holds the
+    subscription as ACTIVE and gives no approve link: the checkout must not cancel
+    a subscription that is already paying, and starts no second one."""
+    db = seed.db
+    owner = seed.user()
+    pending = sub_row(db, owner.id)
+    act_as(owner)
+    fake_paypal.held_status = "ACTIVE"
+
+    resp = create(client)
+
+    assert resp.status_code == 409, resp.text
+    assert resp.json()["detail"]["code"] == "already_subscribed"
+    assert fake_paypal.cancelled == []
+    assert fake_paypal.created == []
+    assert sub_status(db, pending) == "APPROVAL_PENDING"

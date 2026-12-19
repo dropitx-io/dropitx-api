@@ -98,7 +98,11 @@ async def get_plans():
 @router.post("/billing/subscriptions", status_code=201)
 async def create_subscription(request: Request, user: User = Depends(get_current_user)):
     """Start a Pro subscription: PayPal answers an approve link, the browser
-    goes there, and PayPal's webhook says when the subscription is active."""
+    goes there, and PayPal's webhook says when the subscription is active.
+
+    A subscription of this account that still waits for approval, for the
+    same period, is answered again with its approve link: nothing is retired
+    and nothing is created."""
     if not billing_configured():
         raise _error(503, "billing_not_configured", "Billing is not available yet")
     rate = await asyncio.to_thread(check_billing_create_rate_limit, user.id)
@@ -108,16 +112,23 @@ async def create_subscription(request: Request, user: User = Depends(get_current
     client = get_admin_client()
 
     live = await asyncio.to_thread(
-        lambda: client.table("paypal_subscriptions").select("id, status")
+        lambda: client.table("paypal_subscriptions").select("id, status, period")
         .eq("user_id", user.id)
         .in_("status", sorted(LIVE_STATUSES))
         .execute()
     )
     statuses = {row["status"]: row["id"] for row in live.data or []}
+    periods = {row["id"]: row["period"] for row in live.data or []}
     if PAYING_STATUSES & statuses.keys():
         raise _error(409, "already_subscribed", "This account already has a Pro subscription")
-    if "APPROVAL_PENDING" in statuses:
-        await _retire_pending(client, statuses["APPROVAL_PENDING"])
+    pending_id = statuses.get("APPROVAL_PENDING")
+    if pending_id is not None:
+        if periods.get(pending_id) == period:
+            # A checkout that was started and never finished, asked for again: answer with that subscription.
+            again = await _pending_again(pending_id, period)
+            if again is not None:
+                return again
+        await _retire_pending(client, pending_id)
 
     try:
         created = await paypal.create_subscription(plan_id_for(period), {
@@ -153,6 +164,29 @@ async def create_subscription(request: Request, user: User = Depends(get_current
         answer["approve_url"] = approve_url
     logger.info("Subscription %s created for user %s (%s)", subscription_id, user.id, period)
     return answer
+
+
+async def _pending_again(subscription_id: str, period: str) -> dict | None:
+    """The answer of a checkout that finds this account's own subscription still
+    waiting for approval, for the same period: that subscription again, with the
+    approve link PayPal still holds for it. Nothing is retired and nothing is
+    created.
+
+    PayPal already holds it as APPROVED or ACTIVE (the buyer approved, and
+    the event has not landed): 409, the same answer as a paying row here. None
+    when PayPal cannot be reached, answers an error, or gives no approve link
+    on the host of the configured environment: the checkout then takes its
+    usual path."""
+    try:
+        held = await paypal.get_subscription(subscription_id)
+    except PayPalError:
+        return None  # already logged with its status and debug id
+    if isinstance(held, dict) and held.get("status") in PAYING_STATUSES:
+        raise _error(409, "already_subscribed", "This account already has a Pro subscription")
+    approve_url = _approve_url(held.get("links") if isinstance(held, dict) else None, subscription_id)
+    if not approve_url:
+        return None
+    return {"subscription_id": subscription_id, "period": period, "status": "APPROVAL_PENDING", "approve_url": approve_url}
 
 
 async def _read_period(request: Request) -> str:
