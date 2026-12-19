@@ -18,10 +18,12 @@ import asyncio
 import base64
 import json
 import logging
+import os
 import uuid
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
+import asyncpg
 import httpx
 import pytest
 from fastapi import HTTPException
@@ -2370,5 +2372,52 @@ def test_h3d_a_full_refund_the_database_did_not_close_is_one_error_line(
     errors = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
     assert len(errors) == 1, caplog.text
     assert sale_id in errors[0] and sub_id in errors[0] and "unknown" in errors[0]
+
+
+# --- H6: the plan is not written from rows another event is changing ---
+
+async def _wait_until_waiting(conn, watcher):
+    """Return once a statement of `conn` waits for a lock. Raise after five seconds: it never waited."""
+    pid = conn.get_server_pid()
+    for _ in range(500):
+        if await watcher.fetchval("SELECT count(*) FROM pg_locks WHERE pid = $1 AND NOT granted", pid):
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("the second event never waited for the first")
+
+
+def test_h6_two_events_on_two_subscriptions_of_one_account_at_once_end_with_the_plan_following_the_rows(seed):
+    """QA report m3. Transaction A applies CANCELLED to one subscription of an account and stays open. B applies EXPIRED to another subscription of the same account: B read the first as still ACTIVE, decided on Pro, and wrote Pro after A had cancelled it."""
+    db = seed.db
+    owner = seed.user()
+    set_plan(db, owner.id, "pro")
+    first = sub_row(db, owner.id, status="ACTIVE")
+    second = sub_row(db, owner.id, status="EXPIRED")
+    when = datetime(2026, 12, 19, 11, 0, tzinfo=timezone.utc)
+    call = "SELECT apply_paypal_event($1, $2, $3, $4, $5)"
+
+    async def race():
+        url = os.environ["DATABASE_URL"]
+        a, b, watcher = await asyncpg.connect(url), await asyncpg.connect(url), await asyncpg.connect(url)
+        try:
+            await a.execute("BEGIN")
+            assert await a.fetchval(call, "WH-RACE-A", "BILLING.SUBSCRIPTION.CANCELLED", first, "CANCELLED", when) == "applied"
+            later = asyncio.create_task(
+                b.fetchval(call, "WH-RACE-B", "BILLING.SUBSCRIPTION.EXPIRED", second, "EXPIRED", when))
+            await _wait_until_waiting(b, watcher)
+            await a.execute("COMMIT")
+            return await asyncio.wait_for(later, timeout=5)
+        finally:
+            try:
+                await a.execute("ROLLBACK")
+            except asyncpg.PostgresError:
+                pass  # the transaction was committed, or never began
+            for conn in (a, b, watcher):
+                await conn.close()
+
+    assert asyncio.run(race()) == "applied"
+
+    assert sub_status(db, first) == "CANCELLED" and sub_status(db, second) == "EXPIRED"
+    assert plan_of(db, owner.id) == "free"
 
 

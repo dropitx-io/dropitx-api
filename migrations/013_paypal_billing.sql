@@ -88,7 +88,9 @@ CREATE INDEX IF NOT EXISTS idx_paypal_sales_subscription_id ON paypal_sales(subs
 --            Free while a newer subscription is still ACTIVE. APPROVAL_PENDING
 --            and APPROVED change no plan
 -- The whole change runs in the caller's transaction. The row is locked for it,
--- so two events on one subscription apply one after the other.
+-- so two events on one subscription apply one after the other. The account is
+-- locked too, from the moment its id is known: two events on two
+-- subscriptions of one account apply one after the other as well.
 CREATE OR REPLACE FUNCTION apply_paypal_event(
     p_event_id TEXT,
     p_event_type TEXT,
@@ -115,6 +117,12 @@ BEGIN
     IF NOT FOUND THEN
         RETURN 'unknown';
     END IF;
+
+    -- One event at a time for an account, whatever subscription it is about. The plan
+    -- below is written from the account's rows. Without this lock a second event for
+    -- another subscription of the same account read those rows before the first event
+    -- committed, decided on what it read, and wrote the plan after it.
+    PERFORM pg_advisory_xact_lock(hashtext(v_user_id));
 
     -- A full refund or a reversal closes the subscription whatever event was applied
     -- before it: the caller read the sale (the newest of a live subscription), so the
