@@ -50,11 +50,18 @@ def _debug_id(response: httpx.Response) -> str | None:
     return debug_id if isinstance(debug_id, str) else None
 
 
+class PayPalMissingId(PayPalError):
+    """PayPal answered, and its answer has no id: a call whose result cannot be used."""
+
+    def __init__(self) -> None:
+        super().__init__(None)
+
+
 def _id_of(document: dict) -> str:
-    """The `id` of a resource PayPal created, or a PayPalError when it is missing."""
+    """The `id` of a resource PayPal created, or a PayPalError (no status) when it is missing."""
     resource_id = document.get("id")
     if not isinstance(resource_id, str) or not resource_id:
-        raise PayPalError(201)
+        raise PayPalMissingId()
     return resource_id
 
 

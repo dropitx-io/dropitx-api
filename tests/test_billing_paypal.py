@@ -29,8 +29,9 @@ from pydantic import ValidationError
 from app.billing import setup
 from app.billing.config import PRO_PLANS, base_url, billing_configured, manage_url
 from app.billing.paypal import paypal as paypal_client
-from app.billing.router import _retire_pending
+from app.billing.router import _retire_pending, account_billing
 from app.main import app
+from core import rate_limit
 from core.config import Settings, settings
 from tests.conftest import act_as, unique_ip
 from tests.test_e2ee_log_rule import _all_log_text
@@ -1563,3 +1564,106 @@ def test_checkout_answers_409_when_paypal_already_holds_the_pending_one_as_payin
     assert fake_paypal.cancelled == []
     assert fake_paypal.created == []
     assert sub_status(db, pending) == "APPROVAL_PENDING"
+
+
+# ---------------------------------------------------------------------------
+# Fix round 2, the rest: the webhook log line and its limit, the billing object, the setup output
+# ---------------------------------------------------------------------------
+
+# --- 5. # --- 5. A rejected webhook logs the verification status only ---
+
+def test_rejected_webhook_logs_the_verification_status_and_never_the_event_id(
+    client, seed, configured, fake_paypal, caplog,
+):
+    db = seed.db
+    owner = seed.user()
+    sub_row(db, owner.id)
+    fake_paypal.verify_status = "FAILURE"
+
+    with caplog.at_level("WARNING"):
+        resp = post_event(client, billing_event("BILLING.SUBSCRIPTION.ACTIVATED", "I-UNKNOWN", "ACTIVE",
+                                                event_id="WH-UNVERIFIED-EVENT-ID"))
+
+    assert resp.status_code == 400
+    warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    assert any("verification_status=FAILURE" in line for line in warnings), warnings
+    assert not any("WH-UNVERIFIED-EVENT-ID" in line for line in warnings), warnings
+
+# --- 6. The webhook is rate limited per IP ---
+
+def test_webhook_is_limited_per_ip_and_paypal_is_not_asked_to_verify_over_the_limit(
+    client, seed, configured, fake_paypal, monkeypatch,
+):
+    monkeypatch.setattr(rate_limit, "WEBHOOK_POSTS_PER_MINUTE", 3)
+    db = seed.db
+    owner = seed.user()
+    sub_id = sub_row(db, owner.id)
+    headers = {**WH_HEADERS, **unique_ip()}
+    content = json.dumps(billing_event("BILLING.SUBSCRIPTION.ACTIVATED", sub_id, "ACTIVE"))
+
+    answers = [post_webhook(client, content, headers).status_code for _ in range(4)]
+
+    assert answers == [200, 200, 200, 429]
+    assert len(fake_paypal.postbacks) == 3
+    # Another address has a bucket of its own.
+    assert post_webhook(client, content, {**WH_HEADERS, **unique_ip()}).status_code == 200
+
+class _ClientThatRaisesWhenQueried:
+    """Stands for a database without the billing tables: any query raises."""
+
+    def table(self, *args, **kwargs):
+        raise RuntimeError("relation paypal_subscriptions does not exist")
+
+
+# --- 7. The billing object without a query when billing is not configured ---
+
+NONE_BILLING = {"available": False, "status": "none", "period": None, "since": None, "manage_url": None}
+
+
+def test_account_billing_without_billing_configured_answers_none_without_a_query(seed, monkeypatch):
+    for name in ("paypal_client_id", "paypal_client_secret"):
+        monkeypatch.setattr(settings, name, "")
+
+    assert asyncio.run(account_billing(_ClientThatRaisesWhenQueried(), "any-user")) == NONE_BILLING
+
+
+def test_account_of_a_database_without_the_billing_tables_still_answers_200(client, seed, monkeypatch):
+    """Billing is not configured and the query would raise: the account answers, and says none."""
+    for name in ("paypal_client_id", "paypal_client_secret"):
+        monkeypatch.setattr(settings, name, "")
+    owner = seed.user()
+    act_as(owner)
+
+    resp = client.get("/api/account")
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["billing"] == NONE_BILLING
+
+# --- 8. The setup command says what it obtained and where it stopped ---
+
+def test_setup_failure_prints_the_ids_obtained_so_far_and_names_the_step(configured, monkeypatch, fake_paypal, capsys):
+    for name in ("paypal_product_id", "paypal_plan_monthly_id", "paypal_plan_yearly_id", "paypal_webhook_id"):
+        monkeypatch.setattr(settings, name, "")
+    fake_paypal.fail_plan_periods = {"YEAR"}
+
+    code = run_setup("--webhook-url", SETUP_URL)
+
+    assert code == 1
+    out, err = capsys.readouterr()
+    assert out.splitlines() == ["PAYPAL_PRODUCT_ID=PROD-FAKE1", "PAYPAL_PLAN_MONTHLY_ID=P-FAKE-MONTHLY"]
+    assert "yearly plan" in err
+    assert "HTTP 422" in err and "DEBUG-FAKE-PLAN" in err
+    assert "Nothing else was changed" not in err
+
+
+def test_setup_prints_that_paypals_answer_had_no_id(configured, monkeypatch, fake_paypal, capsys):
+    for name in ("paypal_product_id", "paypal_plan_monthly_id", "paypal_plan_yearly_id", "paypal_webhook_id"):
+        monkeypatch.setattr(settings, name, "")
+    fake_paypal.answer_without_id = True
+
+    code = run_setup("--webhook-url", SETUP_URL)
+
+    assert code == 1
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert "no id" in err and "product" in err

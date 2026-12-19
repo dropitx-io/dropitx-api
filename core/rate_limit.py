@@ -158,6 +158,21 @@ def check_vault_write_rate_limit(user_id: str) -> RateLimitResult:
 # Subscription checkouts (POST /api/billing/subscriptions) per user.
 BILLING_CREATES_PER_MINUTE = 5
 
+# PayPal webhook posts (POST /api/webhooks/paypal) per IP.
+WEBHOOK_POSTS_PER_MINUTE = 120
+
+
+def check_webhook_rate_limit(ip: str) -> RateLimitResult:
+    """120 webhook posts a minute per IP. Each one costs a verify call at
+    PayPal, and the route is anonymous. Fail-open: when PayPal sends an event
+    again it must get through."""
+    return _check_rpc(
+        f"webhook:{ip}",
+        max_attempts=WEBHOOK_POSTS_PER_MINUTE,
+        window_secs=60,
+        fail_open=True,
+    )
+
 
 def check_billing_create_rate_limit(user_id: str) -> RateLimitResult:
     """5 subscription checkouts per minute per user (the bucket is the account:

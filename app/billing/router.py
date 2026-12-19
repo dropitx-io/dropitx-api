@@ -36,9 +36,9 @@ from app.billing.config import (
     plan_id_for,
 )
 from app.billing.paypal import PayPalError, paypal
-from app.dependencies import User, get_current_user
+from app.dependencies import User, get_client_ip, get_current_user
 from core.config import settings
-from core.rate_limit import check_billing_create_rate_limit, rate_limit_exceeded
+from core.rate_limit import check_billing_create_rate_limit, check_webhook_rate_limit, rate_limit_exceeded
 from core.supabase import get_admin_client
 
 logger = logging.getLogger(__name__)
@@ -255,6 +255,10 @@ async def paypal_webhook(request: Request):
     a 503 makes PayPal send it again (up to 25 times over 3 days)."""
     if not billing_configured() or not settings.paypal_webhook_id:
         raise _error(400, "webhook_not_configured", "PayPal webhook is not configured")
+    # Before anything is read: every post costs one verify call at PayPal.
+    rate = await asyncio.to_thread(check_webhook_rate_limit, get_client_ip(request))
+    if not rate.success:
+        raise rate_limit_exceeded(rate)
 
     declared = request.headers.get("content-length")
     if declared is not None and declared.isdigit() and int(declared) > MAX_WEBHOOK_BYTES:
@@ -285,8 +289,8 @@ async def paypal_webhook(request: Request):
     except PayPalError:
         raise _error(503, "paypal_unavailable", "PayPal could not verify this event. Send it again.") from None
     if verified != "SUCCESS":
-        logger.warning("PayPal webhook event %s rejected: verification_status=%s",
-                       _event_id_of(event), verified)
+        # The event id comes from a body nobody verified: it is not logged.
+        logger.warning("PayPal webhook rejected: verification_status=%s", verified)
         raise _error(400, "invalid_signature", "PayPal could not verify this event")
 
     return {"result": await _process_event(event)}
@@ -369,7 +373,12 @@ def _event_time(value) -> datetime | None:
 async def account_billing(client, user_id: str) -> dict:
     """The account's latest subscription, as GET /api/account reports it.
     `status` is PayPal's status in lower case, or "none" without a subscription.
-    `manage_url` is where the buyer cancels on PayPal, with a live subscription only."""
+    `manage_url` is where the buyer cancels on PayPal, with a live subscription only.
+
+    With billing not configured nothing is read: a database that predates
+    the billing tables answers, with "none"."""
+    if not billing_configured():
+        return {"available": False, "status": "none", "period": None, "since": None, "manage_url": None}
     latest = await asyncio.to_thread(
         lambda: client.table("paypal_subscriptions").select("status, period, created_at")
         .eq("user_id", user_id)
