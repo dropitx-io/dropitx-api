@@ -19,9 +19,12 @@ import base64
 import json
 import logging
 import os
+import subprocess
+import sys
 import uuid
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from pathlib import Path
 
 import asyncpg
 import httpx
@@ -1854,6 +1857,52 @@ def test_any_other_refund_setting_refuses_to_start_and_names_the_setting_and_its
     errors = refused.value.errors()
     assert len(errors) == 1
     assert "PAYPAL_FULL_REFUND_ENDS_PRO" in errors[0]["msg"] and repr(value) in errors[0]["msg"]
+
+
+@pytest.mark.parametrize("value", ["0", "-5", 0, -5])
+def test_a_webhook_ceiling_below_one_refuses_to_start(value):
+    """Security review Low-2. A ceiling of 0 or less started the app and then answered `503 webhook_busy` to almost every webhook. The app refuses to start on a value below 1, like the refund setting does."""
+    with pytest.raises(ValidationError) as refused:
+        Settings(paypal_webhook_posts_per_minute=value)
+
+    errors = refused.value.errors()
+    assert len(errors) == 1
+    assert "PAYPAL_WEBHOOK_POSTS_PER_MINUTE" in errors[0]["msg"]
+
+
+@pytest.mark.parametrize("value", ["1", 600])
+def test_a_webhook_ceiling_of_one_or_more_starts(value):
+    assert Settings(paypal_webhook_posts_per_minute=value).paypal_webhook_posts_per_minute == int(value)
+
+
+CANARY_SECRET = "CANARY-SECRET-" + "ab12cd34" * 6 + "-TAIL-7c1b9e2d4f6a8b0c"
+
+
+@pytest.mark.parametrize("name, command", [
+    ("setup-command", [sys.executable, "-m", "app.billing.setup",
+                       "--webhook-url", "https://example.com/api/webhooks/paypal"]),
+    ("api-start", [sys.executable, "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", "0"]),
+])
+def test_a_live_lock_refusal_prints_no_part_of_the_secret(name, command):
+    """QA m2 and security review Low-4. The live lock and the PAYPAL_ENV check sat on the whole settings object, so pydantic's own output printed the end of its input dict, and with live keys the client secret is the last setting given: its last characters reached the console. The refusal prints the messages only."""
+    env = dict(os.environ)
+    env.pop("PAYPAL_ALLOW_LIVE", None)  # the lock missing
+    env.update({
+        "PAYPAL_ENV": "live",
+        "PAYPAL_CLIENT_ID": "CANARY-CLIENT-ID",
+        "PAYPAL_CLIENT_SECRET": CANARY_SECRET,
+    })
+    run = subprocess.run(command, capture_output=True, text=True,
+                         cwd=Path(__file__).resolve().parents[1], env=env, timeout=120)
+    out = run.stdout + run.stderr
+
+    assert run.returncode != 0, out
+    # The refusal happened, and says why.
+    assert "PAYPAL_ENV=live needs PAYPAL_ALLOW_LIVE=true" in out, out
+    # No part of the secret is in the output, and none of pydantic's input is either.
+    assert CANARY_SECRET not in out, out
+    assert CANARY_SECRET[-18:] not in out, out
+    assert "input_value" not in out, out
 
 
 # --- R1 to R3: a partial refund changes nothing; a full refund ends Pro ---

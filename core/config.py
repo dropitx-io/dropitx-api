@@ -1,4 +1,6 @@
-from pydantic import field_validator, model_validator
+import sys
+
+from pydantic import ValidationError, field_validator, model_validator
 from pydantic_settings import BaseSettings
 
 
@@ -70,6 +72,16 @@ class Settings(BaseSettings):
             raise ValueError(f"PAYPAL_FULL_REFUND_ENDS_PRO must be 'true' or 'false', not {value!r}")
         return value
 
+    # The webhook ceiling has the same guard: a value below 1 started the app and
+    # then answered 503 webhook_busy to almost every webhook, with nothing in the
+    # log but access lines (security review Low-2).
+    @field_validator("paypal_webhook_posts_per_minute")
+    @classmethod
+    def _webhook_ceiling_is_at_least_one(cls, value):
+        if value < 1:
+            raise ValueError(f"PAYPAL_WEBHOOK_POSTS_PER_MINUTE must be 1 or more, not {value}")
+        return value
+
     @property
     def full_refund_ends_pro(self) -> bool:
         """PAYPAL_FULL_REFUND_ENDS_PRO: on, unless it is exactly `false` (an empty value is unset, and unset is on)."""
@@ -82,4 +94,15 @@ class Settings(BaseSettings):
         return [o.strip() for o in self.allowed_origins.split(",") if o.strip()]
 
 
-settings = Settings()
+try:
+    settings = Settings()
+except ValidationError as refused:
+    # A refusal prints the messages only. Pydantic's own output shows part of its
+    # input, and for a check on the whole settings object that is every setting
+    # given: with live keys the client secret is the last one, and its last
+    # characters reached the console, here and in the setup command (QA m2,
+    # security review Low-4).
+    for error in refused.errors():
+        name = ".".join(str(part) for part in error["loc"])
+        print(f"{name}: {error['msg']}" if name else error["msg"], file=sys.stderr)
+    raise SystemExit(1) from None

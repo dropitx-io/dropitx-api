@@ -27,7 +27,7 @@ All runtime configuration for the DropItX API is supplied via environment variab
 | `PAYPAL_PLAN_YEARLY_ID` | No | empty | The PayPal plan for the yearly Pro price. |
 | `PAYPAL_ALLOW_LIVE` | No | empty | The live lock. `PAYPAL_ENV=live` starts only when this is exactly `true`. |
 | `PAYPAL_FULL_REFUND_ENDS_PRO` | No | `true` | A full refund, or a reversal, of the current period ends Pro: the subscription is closed and cancelled at PayPal, and no data is deleted. `true` or `false` only. Unset is `true`. Any other value (`True`, `1`, a typo) refuses to start the app, naming the setting and its value. |
-| `PAYPAL_WEBHOOK_POSTS_PER_MINUTE` | No | `600` | PayPal webhook posts from all addresses together in a minute. The address of a post can be picked by a caller that reaches the origin without the proxy, so the limit per address (120) is no ceiling. Over it a post is not verified and answers 503 with `Retry-After`, so PayPal sends the event again. |
+| `PAYPAL_WEBHOOK_POSTS_PER_MINUTE` | No | `600` | PayPal webhook posts from all addresses together in a minute. The address of a post can be picked by a caller that reaches the origin without the proxy, so the limit per address (120) is no ceiling. Over it a post is not verified and answers 503 with `Retry-After`, so PayPal sends the event again. A value below 1 refuses to start the app. |
 
 The container image listens on port `8000` (hardcoded in the `Dockerfile` start command); it does not read a `PORT` variable. Production values for these settings live in `vps192-k8s-config`, not in this repository.
 
