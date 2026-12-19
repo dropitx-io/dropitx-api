@@ -4,6 +4,19 @@ This is the checklist for turning Pro subscriptions on with real money. Do the
 [sandbox test](sandbox-test.md) first. Until step 6 is done, nothing changes
 for users: without the live keys the API answers "billing not available".
 
+## Before live keys
+
+- The cluster answers the origin only from Cloudflare. The API trusts the
+  `CF-Connecting-IP` header for its rate limits, so a caller that reaches the
+  origin directly can pick the address of each request. The router in
+  `phuongddx/vps192-k8s-config` must allow `api.dropitx.site` from
+  Cloudflare's IP ranges only.
+- The billing hardening that follows PR #41 is merged and deployed.
+- `infra/init/11_paypal_billing.sql` is applied again by hand to the live
+  database after that (step 5). The file now takes the right of PUBLIC to
+  execute `apply_paypal_event` away, locks the account inside the function,
+  and lets a full refund close a subscription whatever event came before it.
+
 ## 1. PayPal Business account
 
 1. Create a PayPal Business account, or use the one you have.
@@ -22,13 +35,38 @@ These are live keys. Keep them out of chat, tickets and git.
 
 ## 3. Create the product, the plans and the webhook
 
-Run this from a checkout of the API, with its Python environment active:
+Run this from a checkout of the API, with its Python environment active.
+A command line is saved in the shell history, so the live keys do not go on
+one. There are two ways to keep them out.
+
+With 1Password. Put the keys in an item, and give `op run` a file that holds
+references to them, so the file holds no secret either:
 
 ```bash
-PAYPAL_ENV=live PAYPAL_ALLOW_LIVE=true \
-PAYPAL_CLIENT_ID=<live client id> PAYPAL_CLIENT_SECRET=<live secret> \
+cat > paypal-live.env <<'EOF'
+PAYPAL_ENV=live
+PAYPAL_ALLOW_LIVE=true
+PAYPAL_CLIENT_ID=op://<vault>/<item>/<field of the client id>
+PAYPAL_CLIENT_SECRET=op://<vault>/<item>/<field of the secret>
+EOF
+op run --env-file=./paypal-live.env -- \
 python -m app.billing.setup --webhook-url https://api.dropitx.site/api/webhooks/paypal
 ```
+
+Without 1Password. Write the same lines, with the real values, into a file
+that only you can read. Load it into a shell you close afterwards, and
+remove the file before you go on:
+
+```bash
+(umask 077; cat > paypal-live.env)    # paste the lines, then press Ctrl-D
+set -a; . ./paypal-live.env; set +a
+rm paypal-live.env
+python -m app.billing.setup --webhook-url https://api.dropitx.site/api/webhooks/paypal
+```
+
+The command registers the webhook at the URL exactly as it is given. Read it
+once more before you run: a mistyped host would send every event, with the
+buyer's data in it, to another server.
 
 It prints four lines:
 
@@ -75,7 +113,9 @@ Before the first deploy that carries this code, apply
 `infra/init/11_paypal_billing.sql` to the live database by hand. The live
 database is not rebuilt from `infra/init`. `migrations/013_paypal_billing.sql`
 is only a copy kept beside the other patches, so use the `infra/init` file.
-It is safe to run more than once. It adds three tables and one function, and
+It is safe to run more than once. It adds three tables and one function.
+On a database that has them already, it replaces the function with the
+file's version and takes the right of PUBLIC to execute it away, and
 changes nothing else.
 
 ## 6. Merge the promotion PR
@@ -112,6 +152,21 @@ are answered `ignored` and nothing changes. With any other value, such as
 
 After this deploy, run the setup command again (step 3): the webhook must
 get `PAYMENT.SALE.REFUNDED`, and the command corrects a webhook that lacks it.
+
+### When the log asks for a refund by hand
+
+The line names a subscription and says its first payment needs a refund by
+hand. It means PayPal made a subscription live that could not go live here,
+because its account already has a live one, and the API already cancelled it
+at PayPal. The line can appear twice for one subscription.
+
+What to do: open PayPal, find the sale of the subscription the line names,
+and refund that sale once. Nothing else is needed.
+
+A warning that a refund "names sale ..., which is not on record" means the
+refund arrived before PayPal's event for its sale. Find that sale in PayPal.
+If the refund was full, cancel its subscription by hand in PayPal: the
+`CANCELLED` event then ends Pro.
 
 **Reversals.** PayPal can take a sale back (a chargeback is one reason):
 `PAYMENT.SALE.REVERSED` is handled like a full refund of that sale, under

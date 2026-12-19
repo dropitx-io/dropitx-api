@@ -93,10 +93,31 @@ automatic payment at <https://www.sandbox.paypal.com/myaccount/autopay/connect/>
 - **Before approving.** Call `POST /api/billing/subscriptions` again with
   the same period: the answer carries the same subscription and its
   `approve_url` again, and nothing is cancelled or created. With another
-  period, the pending subscription is cancelled at PayPal and the answer
-  carries a new `approve_url`.
+  period, our row of the pending subscription is closed here, and the
+  answer carries a new `approve_url`. PayPal does not cancel a subscription
+  that nobody has approved yet: at PayPal the first one stays pending and
+  its link stays usable. When a buyer approves that link while the account
+  already has a live subscription, the API blocks it, cancels it at PayPal,
+  and logs that its first payment needs a refund by hand.
 
-## 6. When something does not arrive
+## 6. Refund
+
+As the sandbox business account, find the sale of the subscription and
+refund 1.00 of it. (This guide does not name the pages or the buttons of
+the sandbox dashboard: do the action wherever yours shows it.)
+
+The log then says the sale "was paid back in part only; nothing changes",
+and `GET /api/account` still says `plan: "pro"`.
+
+Refund the rest of the sale. The log then says the subscription is closed
+after the refund event, because its newest sale "was paid back whole".
+`GET /api/account` says `plan: "free"`, and PayPal shows the subscription
+as cancelled.
+
+The sandbox has no button and no API call that sends
+`PAYMENT.SALE.REVERSED`.
+
+## 7. When something does not arrive
 
 - PayPal retries a failed delivery up to 25 times over 3 days. The webhook
   answers `503` when PayPal cannot be reached, and `400` when the signature
@@ -105,3 +126,6 @@ automatic payment at <https://www.sandbox.paypal.com/myaccount/autopay/connect/>
 - Events sent from the Dashboard's simulator cannot pass the signature check.
   PayPal documents that the postback check is not supported for mock events.
   Test with a real sandbox payment.
+- When the test is done, stop ngrok and the servers. ngrok exposes the whole
+  local API to the internet while it runs. Never run this test with real user
+  data in the local database.
