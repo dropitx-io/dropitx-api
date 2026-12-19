@@ -166,23 +166,26 @@ async def _read_period(request: Request) -> str:
 
 
 async def _retire_pending(client, subscription_id: str) -> None:
-    """A subscription still waiting for approval is cancelled at PayPal (best
-    effort) and its row marked CANCELLED either way, so the account can start
-    a new one."""
-    fresh = await asyncio.to_thread(
-        lambda: client.table("paypal_subscriptions").select("status").eq("id", subscription_id).execute()
+    """Close a subscription still waiting for approval, so the account can
+    start a new one.
+
+    One conditional update claims the row: it changes the status only while it
+    is still APPROVAL_PENDING. A webhook that changed it meanwhile (the buyer
+    approved, so it is APPROVED or ACTIVE) keeps what it wrote, and this
+    answers 409 without calling PayPal. After the claim, the cancel at PayPal
+    is best effort: its failure is logged and the row stays closed."""
+    claimed = await asyncio.to_thread(
+        lambda: client.table("paypal_subscriptions").update({"status": "CANCELLED"})
+        .eq("id", subscription_id)
+        .eq("status", "APPROVAL_PENDING")
+        .execute()
     )
-    # The buyer may have approved it since the first read: then it stays.
-    if (fresh.data or [{}])[0].get("status") in PAYING_STATUSES:
+    if not claimed.data:
         raise _error(409, "already_subscribed", "This account already has a Pro subscription")
     try:
         await paypal.cancel_subscription(subscription_id)
     except PayPalError:
         pass  # already logged with its status and debug id; the row is closed anyway
-    await asyncio.to_thread(
-        lambda: client.table("paypal_subscriptions").update({"status": "CANCELLED"})
-        .eq("id", subscription_id).execute()
-    )
     logger.info("Pending subscription %s cancelled", subscription_id)
 
 

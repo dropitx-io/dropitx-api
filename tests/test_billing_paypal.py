@@ -23,11 +23,13 @@ from datetime import datetime, timezone
 
 import httpx
 import pytest
+from fastapi import HTTPException
 from pydantic import ValidationError
 
 from app.billing import setup
 from app.billing.config import PRO_PLANS, base_url, billing_configured, manage_url
 from app.billing.paypal import paypal as paypal_client
+from app.billing.router import _retire_pending
 from app.main import app
 from core.config import Settings, settings
 from tests.conftest import act_as, unique_ip
@@ -1050,6 +1052,54 @@ def test_create_subscription_marks_the_pending_row_cancelled_when_paypal_refuses
 
     assert resp.status_code == 201, resp.text
     assert sub_status(db, old) == "CANCELLED"
+
+
+def test_retire_pending_answers_409_for_an_active_row_without_calling_paypal(seed, configured, fake_paypal):
+    """A subscription that is no longer waiting for approval stays as it is.
+    The conditional update changes no row, and PayPal is not called."""
+    db = seed.db
+    owner = seed.user()
+    sub_id = sub_row(db, owner.id, status="ACTIVE")
+    set_plan(db, owner.id, "pro")
+
+    with pytest.raises(HTTPException) as refusal:
+        asyncio.run(_retire_pending(db, sub_id))
+
+    assert refusal.value.status_code == 409
+    assert refusal.value.detail["code"] == "already_subscribed"
+    assert fake_paypal.cancelled == []
+    assert sub_status(db, sub_id) == "ACTIVE"
+    assert plan_of(db, owner.id) == "pro"
+
+
+def test_checkout_does_not_overwrite_a_subscription_activated_meanwhile(client, seed, configured,
+                                                                         fake_paypal, monkeypatch):
+    """The buyer's ACTIVATED event lands while the checkout runs, after it
+    decided to close the pending row. The status the webhook wrote must
+    survive, and no second subscription may start."""
+    db = seed.db
+    owner = seed.user()
+    old = sub_row(db, owner.id)
+    act_as(owner)
+    activated = billing_event("BILLING.SUBSCRIPTION.ACTIVATED", old, "ACTIVE")
+    cancel_at_paypal = paypal_client.cancel_subscription
+
+    async def cancel_while_the_webhook_lands(subscription_id):
+        assert apply(db, activated["id"], activated["event_type"], old, "ACTIVE",
+                     activated["create_time"]) == "applied"
+        await cancel_at_paypal(subscription_id)
+
+    monkeypatch.setattr(paypal_client, "cancel_subscription", cancel_while_the_webhook_lands)
+
+    resp = create(client)
+
+    # The status the webhook wrote is still there.
+    assert sub_status(db, old) == "ACTIVE", resp.text
+    assert plan_of(db, owner.id) == "pro"
+    # And the checkout refused to start a second subscription.
+    assert resp.status_code == 409, resp.text
+    assert resp.json()["detail"]["code"] == "already_subscribed"
+    assert len(db.table("paypal_subscriptions").select("id").eq("user_id", owner.id).execute().data) == 1
 
 
 def test_create_subscription_omits_the_approve_url_off_the_trusted_host(
