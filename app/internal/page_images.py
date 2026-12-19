@@ -75,16 +75,24 @@ def page_image_keys(text: str | None, owner_id: str | None) -> list[str]:
 # the last _SCAN_CARRY bytes of one chunk kept in front of the next, so one
 # regex scan never sees more than _SCAN_CHUNK + _SCAN_CARRY bytes whatever
 # the object's size. The carry lets a key that straddles a chunk boundary be
-# found whole in the next window: every key of up to _SCAN_CARRY + 1 bytes
-# is found wherever the boundary falls. A longer run is not guaranteed: when
-# a chunk boundary falls more than _SCAN_CARRY bytes after a longer key's
-# start, the next window holds no "public/uploads/" and that key is missed —
-# nothing beyond _SCAN_CARRY bytes is ever carried. Real keys are about 80
-# bytes ("public/uploads/" + user id + "/" + 22 url-safe characters +
-# extension, built at app/internal/images.py upload_image), far below the
-# covered length.
+# found whole in the next window: every key of up to _MAX_KEY_BYTES bytes is
+# found wherever the boundary falls, and a longer run is never a candidate.
+# Real keys are about 80 bytes ("public/uploads/" + user id + "/" + 22
+# url-safe characters + extension, built at app/internal/images.py
+# upload_image; 171 for a 128-character user id). One object may name at
+# most _MAX_CANDIDATES distinct keys of its owner: the windows, the key
+# length and this cap together bound the scan's memory whatever the object
+# holds.
 _SCAN_CHUNK = 1024 * 1024
 _SCAN_CARRY = 512
+_MAX_CANDIDATES = 10000
+_MAX_KEY_BYTES = _SCAN_CARRY
+
+
+class _TooManyCandidateKeys(Exception):
+    """One object named more than _MAX_CANDIDATES distinct keys of its
+    owner; the scan stopped at the cap and pulled nothing more."""
+
 
 # The key charset of the pattern above, as bytes: the scan decides with it
 # whether a match that ends at a window's end goes on in the next chunk.
@@ -95,21 +103,33 @@ _KEY_CHARSET = frozenset(
 
 def _keys_from_chunks(chunks: Iterable[bytes], owner_id: str | None) -> list[str]:
     """The ordered, de-duplicated keys of `owner_id` in an object handed over
-    as byte chunks — the streaming form of page_image_keys.
+    as byte chunks — the streaming form of page_image_keys, bounded three
+    ways: one regex scan never sees more than _SCAN_CHUNK + _SCAN_CARRY
+    bytes whatever the object's size, no candidate is longer than
+    _MAX_KEY_BYTES bytes, and an object naming more than _MAX_CANDIDATES
+    distinct keys of the owner stops the scan at once with
+    _TooManyCandidateKeys — nothing more is pulled from the stream.
 
-    The object is scanned in windows of carry + chunk, so no regex scan ever
-    sees more than _SCAN_CHUNK + _SCAN_CARRY bytes whatever the object's
-    size, and memory never depends on the object size. A match that ends
-    exactly at a non-final window's end is not taken there — the key may go
-    on in the next chunk — and the next window settles it: if the object's
-    next byte continues the key, the whole key is found in that window
-    through the carry; if it does not, the held match was a complete key and
-    is recorded. Only a match ending at the end of the object is complete
-    right away.
+    A match that ends exactly at a non-final window's end is not taken
+    there — the key may go on in the next chunk — and the next window
+    settles it: if the object's next byte continues the run, the whole run
+    is longer than _MAX_KEY_BYTES and no candidate comes out of it; if it
+    does not, the held match was a complete key and is recorded. Only a
+    match ending at the end of the object is complete right away.
     """
     # utf-8, not ascii: a non-ASCII id can never equal the pattern's ASCII-only uid group, so it finds nothing, as before — ascii would raise
     owner = owner_id.encode("utf-8") if owner_id is not None else None
     found: dict[str, None] = {}
+
+    def _add(raw: bytes) -> None:
+        key = raw.decode("ascii")
+        if key not in found:
+            if len(found) >= _MAX_CANDIDATES:
+                raise _TooManyCandidateKeys(
+                    f"more than {_MAX_CANDIDATES} distinct keys of one owner"
+                )
+            found[key] = None
+
     pending: bytes | None = None  # a match that ended at a non-final window end
     carry = b""
     for chunk in chunks:
@@ -118,16 +138,17 @@ def _keys_from_chunks(chunks: Iterable[bytes], owner_id: str | None) -> list[str
             continue
         if pending is not None:
             if chunk[0] in _KEY_CHARSET:
-                # the key goes on into this chunk: the window below re-finds
-                # it whole through the carry (or misses it — the documented
-                # _SCAN_CARRY limit for longer runs)
+                # the key goes on into this chunk: the whole run is longer
+                # than _MAX_KEY_BYTES, so no candidate comes out of it
                 pending = None
             else:
                 # nothing follows: the held match was a complete key
-                found.setdefault(pending.decode("ascii"))
+                _add(pending)
                 pending = None
         window = carry + chunk
         for match in _IMAGE_KEY_RE_B.finditer(window):
+            if match.end() - match.start() > _MAX_KEY_BYTES:
+                continue  # longer than any real key: never a candidate
             if match.group("uid") != owner:
                 continue
             if match.end() == len(window):
@@ -135,11 +156,11 @@ def _keys_from_chunks(chunks: Iterable[bytes], owner_id: str | None) -> list[str
                 # seen (or the object ends — then it is complete)
                 pending = match.group(0)
             else:
-                found.setdefault(match.group(0).decode("ascii"))
+                _add(match.group(0))
         carry = chunk[-_SCAN_CARRY:]
     if pending is not None:
         # the object ended right after the held match: a complete key
-        found.setdefault(pending.decode("ascii"))
+        _add(pending)
     return list(found)
 
 
@@ -219,7 +240,11 @@ async def collect_page_images(
     Objects are read in bounded windows — _SCAN_CHUNK bytes at a time plus a
     _SCAN_CARRY-byte carry across each boundary — one object at a time, in
     whatever number the caller hands over; no read ever holds the whole
-    object in memory. A missing object is a warning (one line naming the
+    object in memory, no candidate is longer than _MAX_KEY_BYTES bytes, and
+    an object naming more than _MAX_CANDIDATES distinct keys of the owner
+    adds no candidate: one warning with the slug and the cap (never page
+    content or keys), and the collect goes on — strict or not, this is not
+    a read failure. A missing object is a warning (one line naming the
     slug and
     the keys, without a traceback) and the collect goes on with the column
     matches (an interrupted earlier transition leaves a plain row whose object
@@ -254,6 +279,13 @@ async def collect_page_images(
                     _stream_object_keys, client, bucket, path, owner_id
                 )
             )
+        except _TooManyCandidateKeys:
+            logger.warning(
+                "page images: the object of slug=%s names more than %d "
+                "distinct keys; it adds no candidate",
+                slug, _MAX_CANDIDATES,
+            )
+            continue
         except Exception as exc:
             if _is_missing_object(exc):
                 missing_paths.append(path)
@@ -324,10 +356,12 @@ async def _keys_other_plain_shares_use(client, row: dict, keys: list[str]) -> se
     stored object is read only while at least one key is still undecided.
     Objects are streamed in bounded windows, one at a time, at most 50 per
     request, with at most 4 MiB plus one chunk read of each; an object
-    larger than 4 MiB counts as referencing every undecided key, and past
-    the object budget every undecided key is kept. Every such keep logs one
-    line with its reason. A share not readable counts as referencing too:
-    every undecided key is kept (when in doubt, keep).
+    larger than 4 MiB counts as referencing every undecided key, an object
+    naming more than _MAX_CANDIDATES candidate keys keeps every undecided
+    key like it, and past the object budget every undecided key is kept.
+    Every such keep logs one line with its reason. A share not readable
+    counts as referencing too: every undecided key is kept (when in doubt,
+    keep).
     """
     owner_id = row["user_id"]
     undecided: set[str] = set(keys)
@@ -414,6 +448,13 @@ async def _keys_other_plain_shares_use(client, row: dict, keys: list[str]) -> se
                 oversized, found_keys = await asyncio.to_thread(
                     _bounded_object_keys, client, bucket, path, owner_id
                 )
+            except _TooManyCandidateKeys:
+                keep_everything(
+                    f"another share's object names more than "
+                    f"{_MAX_CANDIDATES} candidate keys; every undecided "
+                    "key is kept"
+                )
+                break
             except Exception:
                 logger.warning(
                     "page image retire: could not read the object of another "

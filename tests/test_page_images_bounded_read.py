@@ -51,7 +51,9 @@ from app.internal.page_images import (
     _keys_other_plain_shares_use,
     collect_page_images,
     page_image_keys,
+    retire_page_images,
 )
+from tests.conftest import unique_ip
 
 logger = logging.getLogger(__name__)
 
@@ -134,6 +136,48 @@ def _remove_objects(seed, keys: list[str]) -> None:
 
 def _chunkify(data: bytes, size: int) -> list[bytes]:
     return [data[i:i + size] for i in range(0, len(data), size)]
+
+
+def _crafted_keys(owner_id: str, count: int) -> bytes:
+    """`count` distinct keys of one owner, one per ~52-56 bytes, separated
+    by a space (the whole-read text scan finds every one of them)."""
+    return "".join(
+        f"public/uploads/{owner_id}/K{i:020d}.png " for i in range(count)
+    ).encode("ascii")
+
+
+class _CountingChunks:
+    """Hands the object out in `size`-byte chunks and counts the bytes it
+    handed out — a small proxy for what the scan pulled from the stream."""
+
+    def __init__(self, data: bytes, size: int):
+        self.data = data
+        self.size = size
+        self.handed = 0
+
+    def __iter__(self):
+        for i in range(0, len(self.data), self.size):
+            chunk = self.data[i:i + self.size]
+            self.handed += len(chunk)
+            yield chunk
+
+
+def _lazy_long_key_chunks(owner_id: str, count: int, key_len: int, size: int):
+    """Yields `size`-byte chunks of an object made of `count` distinct keys
+    of `key_len` bytes each, one key built at a time — the object itself is
+    never held in memory."""
+    prefix = f"public/uploads/{owner_id}/L"
+    tail_len = key_len - len(prefix) - 20 - 4
+    buf = bytearray()
+    for i in range(count):
+        key = f"{prefix}{i:020d}{'m' * tail_len}.png".encode("ascii")
+        assert len(key) == key_len
+        buf += key + b"\n"
+        while len(buf) >= size:
+            yield bytes(buf[:size])
+            del buf[:size]
+    if buf:
+        yield bytes(buf)
 
 
 def _other_share_pointing_at(seed, owner, obj_key: str) -> dict:
@@ -353,10 +397,10 @@ def test_a2_case_c_prefix_at_boundary_is_never_taken(monkeypatch):
     assert f"public/uploads/{owner}/abc" not in got
 
 
-def test_a2_case_d_key_past_the_carry_is_the_documented_miss(monkeypatch):
-    """A longer key whose chunk boundary falls more than _SCAN_CARRY bytes
-    after its start is missed — the documented carry limit (the whole scan
-    finds it; the streaming scan is allowed not to)."""
+def test_a2_case_d_a_longer_run_is_never_a_candidate(monkeypatch):
+    """The length rule: a run longer than _MAX_KEY_BYTES is not a candidate,
+    whatever a boundary does — the whole scan would return it; the bounded
+    scan never does."""
     pi, fn, chunk, carry, re_b = _require_scan_parts()
     owner = "uid-QA-123"
     split = carry + 32
@@ -729,3 +773,290 @@ def test_c_real_empty_object_and_missing_key_match_download(client, seed):
     assert type(from_download.value) is type(from_stream.value)
     assert code_s == code_d, (code_d, code_s)
     assert code_s in ("NoSuchKey", "404"), code_s
+
+
+# ---------------------------------------------------------------------------
+# candidate caps: at most _MAX_CANDIDATES distinct keys of one object, no
+# candidate longer than _MAX_KEY_BYTES bytes
+# ---------------------------------------------------------------------------
+
+def test_a_too_many_short_keys_pure_helper_stops_at_the_cap(monkeypatch):
+    """300,000 distinct short keys (about 15 MB, one per ~52 bytes): the
+    scan raises _TooManyCandidateKeys at the 10,001st distinct key, long
+    before the object is fully read, and its peak memory stays far below
+    the object size."""
+    pi, fn, chunk, carry, re_b = _require_scan_parts()
+    owner = "uid-QA-123"
+    data = _crafted_keys(owner, 300_000)  # built before the measuring starts
+    counter = _CountingChunks(data, chunk)
+    raised_exc = None
+    tracemalloc.start()
+    try:
+        try:
+            fn(counter, owner)
+        except Exception as exc:  # the cap's own exception on the new code
+            raised_exc = exc
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    # memory first: on uncapped code the peak grows with the object
+    assert peak < 32 * 1024 * 1024, (
+        f"peak {peak / 1048576:.1f} MiB is not bounded away from the object"
+    )
+    cap_cls = getattr(pi, "_TooManyCandidateKeys", None)
+    assert raised_exc is not None, "the scan did not stop at the cap"
+    assert cap_cls is not None and isinstance(raised_exc, cap_cls), raised_exc
+    assert counter.handed < len(data) // 4, (
+        f"the scan pulled {counter.handed} of {len(data)} bytes"
+    )
+
+
+def test_a_too_many_short_keys_real_bucket_stops_at_the_cap(
+    client, seed, monkeypatch
+):
+    """The same object on the real bucket through _stream_object_keys
+    (generated one key at a time into a temp file, streamed up): the
+    exception comes out, only about the first chunk leaves the stream, and
+    the peak stays far below the object size."""
+    pi, fn, chunk, carry, re_b = _require_scan_parts()
+    owner = seed.user()
+    obj_key = f"qa-oom/{_token()}.html"
+    real_iter = getattr(StorageBucket, "iter_chunks", None)
+    handed = _count_reads(monkeypatch, real_iter, StorageBucket.download)
+    tmp_path = None
+    try:
+        fd, tmp_path = tempfile.mkstemp(suffix=".bin")
+        with os.fdopen(fd, "w") as f:
+            for i in range(200_000):  # one key at a time: bounded memory
+                f.write(f"public/uploads/{owner.id}/K{i:020d}.png ")
+        with open(tmp_path, "rb") as f:
+            seed.db.storage.from_("html-files")._client().put_object(
+                Bucket="html-files",
+                Key=obj_key,
+                Body=f,
+                ContentType="application/octet-stream",
+            )
+        stream_keys = getattr(page_images_mod, "_stream_object_keys", None)
+        raised_exc = None
+        tracemalloc.start()
+        try:
+            try:
+                asyncio.run(stream_keys(seed.db, "html-files", obj_key, owner.id))
+            except Exception as exc:
+                raised_exc = exc
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        assert peak < 32 * 1024 * 1024, (
+            f"peak {peak / 1048576:.1f} MiB is not bounded away from the object"
+        )
+        cap_cls = getattr(pi, "_TooManyCandidateKeys", None)
+        assert raised_exc is not None, "the scan did not stop at the cap"
+        assert cap_cls is not None and isinstance(raised_exc, cap_cls), raised_exc
+        assert handed["download"] == 0, handed
+        assert handed["iter"] <= 2 * chunk, handed
+    finally:
+        _remove_objects(seed, [obj_key])
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def test_b_long_keys_are_never_candidates(monkeypatch):
+    """600 distinct keys of 64 KiB each, the object built lazily (never
+    held whole): no key is a candidate, the result is [], and the peak
+    stays far below what the returned keys would have weighed."""
+    pi, fn, chunk, carry, re_b = _require_scan_parts()
+    owner = "uid-QA-123"
+    result = None
+    raised_exc = None
+    tracemalloc.start()
+    try:
+        try:
+            result = fn(
+                _lazy_long_key_chunks(owner, 600, 64 * 1024, chunk), owner
+            )
+        except Exception as exc:
+            raised_exc = exc
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    # memory first: on uncapped code the 600 returned keys hold 38 MiB
+    assert peak < 32 * 1024 * 1024, (
+        f"peak {peak / 1048576:.1f} MiB is not bounded away from the keys"
+    )
+    assert result == [], f"{len(result or [])} long keys came back"
+    assert raised_exc is None, raised_exc
+
+
+def test_b_key_length_edge_512_in_513_out(monkeypatch):
+    """The edge of the length rule: a key of _MAX_KEY_BYTES bytes is a
+    candidate, one byte more is not — inside one chunk and across a chunk
+    boundary (the old code returned the long key)."""
+    pi, fn, chunk, carry, re_b = _require_scan_parts()
+    limit = getattr(pi, "_MAX_KEY_BYTES", 512)  # the documented bound
+    owner = "uid-QA-123"
+    size = 1024
+
+    def make_key(length: int) -> bytes:
+        return f"public/uploads/{owner}/K{'m' * (length - 31)}.png".encode(
+            "ascii"
+        )
+
+    for placement in ("inside", "across"):
+        for length in (limit, limit + 1):
+            key = make_key(length)
+            buf = bytearray(b"\xff" * (3 * size))
+            start = 100 if placement == "inside" else size - length // 2
+            buf[start:start + length] = key
+            data = bytes(buf)
+            chunks = [data[:size], data[size:2 * size], data[2 * size:]]
+            got = fn(chunks, owner)
+            if length <= limit:
+                assert got == [key.decode("ascii")], (placement, length, got)
+            else:
+                assert got == [], (placement, length, got)
+
+
+def _too_many_share(seed, owner, tail_key: str) -> tuple[dict, str, bytes]:
+    """A live share whose stored object names more than _MAX_CANDIDATES
+    distinct keys of the owner and holds `tail_key` in its last 4 KiB."""
+    obj_key = f"qa-oom/{_token()}.html"
+    body = _crafted_keys(owner.id, 10_050)
+    body += b"\n" + b"\xff" * 100 + tail_key.encode("ascii")
+    _put_object(seed, "html-files", obj_key, body)
+    row = seed.share(owner, body="no keys", content="no keys", content_text="no keys")
+    seed.db.table("shares").update(
+        {"storage_path": obj_key}
+    ).eq("id", row["id"]).execute()
+    row = {**row, "storage_path": obj_key}
+    return row, obj_key, body
+
+
+def test_c_collect_too_many_keys_warns_once_and_adds_nothing(
+    client, seed, caplog
+):
+    """A collect on an object past the key cap: no exception, strict or
+    not; the result is [] (the scan stopped before the tail key); exactly
+    one WARNING naming the slug and 10000; and the retire that follows
+    touches nothing — the image row and the image's object stay."""
+    owner = seed.user()
+    tail = _key(owner.id)
+    _record(seed, owner.id, tail)
+    _put_object(seed, "html-files", tail, b"tail-image-bytes")
+    try:
+        row, obj_key, body = _too_many_share(seed, owner, tail)
+        seed.objects.append(obj_key)
+        seed.objects.append(tail)
+
+        with caplog.at_level(logging.WARNING):
+            got_strict = asyncio.run(collect_page_images(seed.db, row, strict=True))
+        assert got_strict == [], got_strict
+        named = [r for r in caplog.records if "names more than" in r.getMessage()]
+        assert len(named) == 1, [r.getMessage() for r in caplog.records]
+        assert f"slug={row['slug']}" in named[0].getMessage()
+        assert "10000" in named[0].getMessage()
+        caplog.clear()
+        with caplog.at_level(logging.WARNING):
+            got_lenient = asyncio.run(collect_page_images(seed.db, row, strict=False))
+        assert got_lenient == [], got_lenient
+        named = [r for r in caplog.records if "names more than" in r.getMessage()]
+        assert len(named) == 1, [r.getMessage() for r in caplog.records]
+
+        asyncio.run(retire_page_images(seed.db, row, got_strict))
+        rows = (
+            seed.db.table("image_uploads").select("id")
+            .eq("storage_path", tail).eq("user_id", owner.id).execute().data
+        )
+        assert len(rows) == 1, rows  # the recorded tail image is untouched
+        assert seed.db.storage.from_("html-files").download(tail) == (
+            b"tail-image-bytes"
+        )  # the image's own object is untouched
+        back = seed.db.storage.from_("html-files").download(obj_key)
+        assert len(back) == len(body)  # the crafted object is untouched
+    finally:
+        _drop_image_rows(seed, owner.id)
+        _remove_objects(seed, [obj_key, tail])
+
+
+def test_c_real_delete_still_answers_on_such_a_share(client, seed):
+    """A real DELETE on a share past the key cap answers and removes the
+    share — and retires nothing: the image row and the image's object stay
+    (only the share's own content object goes with the delete)."""
+    owner = seed.user()
+    tail = _key(owner.id)
+    _record(seed, owner.id, tail)
+    _put_object(seed, "html-files", tail, b"tail-image-bytes")
+    try:
+        share, obj_key, _body = _too_many_share(seed, owner, tail)
+        seed.objects.append(obj_key)
+        seed.objects.append(tail)
+        resp = client.request(
+            "DELETE",
+            f"/api/shares/{share['slug']}",
+            json={"delete_token": share["delete_token"]},
+            headers=unique_ip(),
+        )
+        assert resp.status_code in (200, 204), resp.text
+        assert (
+            seed.db.table("shares").select("id").eq("id", share["id"]).execute().data
+            == []
+        )  # the delete itself went through
+        rows = (
+            seed.db.table("image_uploads").select("id")
+            .eq("storage_path", tail).eq("user_id", owner.id).execute().data
+        )
+        assert len(rows) == 1, rows  # the cap added no candidate to retire
+        assert seed.db.storage.from_("html-files").download(tail) == (
+            b"tail-image-bytes"
+        )  # the image's own object is still stored
+    finally:
+        _drop_image_rows(seed, owner.id)
+        _remove_objects(seed, [obj_key, tail])
+
+
+def test_d_other_share_too_many_keys_keeps_every_undecided(
+    client, seed, caplog
+):
+    """Another live plain share whose object names 20,000 distinct keys in
+    about 1 MB (under the 4 MiB cap, so not oversized): every undecided
+    key is kept, with the cap reason — not the larger-than reason."""
+    pi, fn, chunk, carry, re_b = _require_scan_parts()
+    owner = seed.user()
+    k1, k2 = _key(owner.id), _key(owner.id)
+    obj_key = f"qa-oom/{_token()}.html"
+    try:
+        _other_share_pointing_at(seed, owner, obj_key)
+        seed.objects.append(obj_key)
+        _put_object(seed, "html-files", obj_key, _crafted_keys(owner.id, 20_000))
+        row = seed.share(owner)
+        with caplog.at_level(logging.INFO):
+            res = asyncio.run(_keys_other_plain_shares_use(seed.db, row, [k1, k2]))
+    finally:
+        _remove_objects(seed, [obj_key])
+
+    assert res == {k1, k2}, res
+    assert (
+        "another share's object names more than 10000 candidate keys; "
+        "every undecided key is kept"
+    ) in caplog.text
+    assert "larger than" not in caplog.text
+
+
+def test_e_exactly_the_cap_comes_back_and_one_more_raises(monkeypatch):
+    """Exactly _MAX_CANDIDATES distinct keys come back as keys (no
+    exception); one more raises _TooManyCandidateKeys."""
+    pi, fn, chunk, carry, re_b = _require_scan_parts()
+    owner = "uid-QA-123"
+    data = _crafted_keys(owner, 10_000)
+    got = fn(_chunkify(data, chunk), owner)
+    want = [f"public/uploads/{owner}/K{i:020d}.png" for i in range(10_000)]
+    assert got == want  # holds on the branch and on the uncapped head alike
+    cap_cls = getattr(pi, "_TooManyCandidateKeys", None)
+    if cap_cls is None:
+        pytest.fail("no candidate cap in this code")
+    more = _crafted_keys(owner, 10_001)
+    with pytest.raises(cap_cls):
+        fn(_chunkify(more, chunk), owner)
