@@ -174,9 +174,14 @@ async def _retire_pending(client, subscription_id: str) -> None:
     is still APPROVAL_PENDING. A webhook that changed it meanwhile (the buyer
     approved, so it is APPROVED or ACTIVE) keeps what it wrote, and this
     answers 409 without calling PayPal. After the claim, the cancel at PayPal
-    is best effort: its failure is logged and the row stays closed."""
+    is best effort: its failure is logged and the row stays closed.
+
+    The claim also sets last_event_at to now: PayPal still sends the CREATED
+    event of a subscription a few seconds after it was closed here, and that
+    event, created before the claim, is stale. Without the time it would
+    turn the closed row back to APPROVAL_PENDING."""
     claimed = await asyncio.to_thread(
-        lambda: client.table("paypal_subscriptions").update({"status": "CANCELLED"})
+        lambda: client.table("paypal_subscriptions").update({"status": "CANCELLED", "last_event_at": "now()"})
         .eq("id", subscription_id)
         .eq("status", "APPROVAL_PENDING")
         .execute()
@@ -292,10 +297,19 @@ async def _process_event(event: dict) -> str:
     )
     result = applied.data
     if result == "blocked":
+        # The subscription went live at PayPal while its account already has a live one: an
+        # old approve link used after another subscription was activated. Cancel it there, best
+        # effort, so PayPal does not bill it again.
+        try:
+            await paypal.cancel_subscription(subscription_id)
+            ended = "It was cancelled at PayPal"
+        except PayPalError:
+            ended = "Cancelling it at PayPal failed, so cancel it there by hand"
         logger.error(
             "PayPal event %s (%s) was blocked: subscription %s cannot go live, "
-            "its account already has a live subscription",
-            event_id, event_type, subscription_id,
+            "its account already has a live subscription. %s: its first payment "
+            "needs a refund by hand in the PayPal dashboard",
+            event_id, event_type, subscription_id, ended,
         )
     else:
         logger.info("PayPal event %s (%s) for subscription %s: %s",

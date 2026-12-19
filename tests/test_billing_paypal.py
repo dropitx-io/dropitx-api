@@ -1108,7 +1108,9 @@ def test_checkout_does_not_overwrite_a_subscription_activated_meanwhile(client, 
     owner = seed.user()
     old = sub_row(db, owner.id)
     act_as(owner)
-    activated = billing_event("BILLING.SUBSCRIPTION.ACTIVATED", old, "ACTIVE")
+    # The buyer approved after this checkout began: the event is created after the claim closed the row, so it is not stale.
+    activated = billing_event("BILLING.SUBSCRIPTION.ACTIVATED", old, "ACTIVE",
+                              create_time=(datetime.now(timezone.utc) + timedelta(seconds=2)).isoformat())
     cancel_at_paypal = paypal_client.cancel_subscription
 
     async def cancel_while_the_webhook_lands(subscription_id):
@@ -1127,6 +1129,27 @@ def test_checkout_does_not_overwrite_a_subscription_activated_meanwhile(client, 
     assert resp.status_code == 409, resp.text
     assert resp.json()["detail"]["code"] == "already_subscribed"
     assert len(db.table("paypal_subscriptions").select("id").eq("user_id", owner.id).execute().data) == 1
+
+def test_activated_event_created_before_the_checkout_closed_the_row_is_stale(client, seed, configured, fake_paypal):
+    """The buyer approved the old link before the second checkout began. Its event
+    is created before the claim, so it is stale: the row the claim closed stays
+    closed, and the second checkout goes on."""
+    db = seed.db
+    owner = seed.user()
+    old = sub_row(db, owner.id)
+    act_as(owner)
+    before_checkout = (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()
+
+    resp = create(client)
+
+    assert resp.status_code == 201, resp.text
+    landed = post_event(client, billing_event("BILLING.SUBSCRIPTION.ACTIVATED", old, "ACTIVE",
+                                              create_time=before_checkout))
+    assert landed.status_code == 200, landed.text
+    assert landed.json()["result"] == "stale"
+    assert sub_status(db, old) == "CANCELLED"
+    assert plan_of(db, owner.id) == "free"
+
 
 
 def test_create_subscription_omits_the_approve_url_off_the_trusted_host(
@@ -1362,3 +1385,72 @@ def test_event_for_the_pending_subscription_a_checkout_closed_keeps_the_account_
     assert answer.json()["result"] == "applied"
     assert plan_of(db, owner.id) == "pro"
     assert account_plan_and_limit(client) == ("pro", PRO_LIMIT)
+
+
+# --- 2. The claim of a pending subscription marks the row's event time ---
+
+def test_created_event_older_than_the_claim_is_stale_and_logs_no_error(
+    client, seed, configured, fake_paypal, caplog,
+):
+    """PayPal still sends BILLING.SUBSCRIPTION.CREATED for a subscription a checkout closed seconds before."""
+    db = seed.db
+    owner = seed.user()
+    pending = sub_row(db, owner.id)
+
+    asyncio.run(_retire_pending(db, pending))
+    assert sub_status(db, pending) == "CANCELLED"
+
+    before_claim = (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()
+    with caplog.at_level("ERROR"):
+        resp = post_event(client, billing_event("BILLING.SUBSCRIPTION.CREATED", pending, "APPROVAL_PENDING",
+                                                create_time=before_claim))
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["result"] == "stale"
+    assert sub_status(db, pending) == "CANCELLED"
+    assert [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR] == []
+
+
+# --- 3. A blocked event cancels that subscription at PayPal ---
+
+def test_blocked_event_cancels_that_subscription_at_paypal_and_says_its_first_payment_needs_a_refund(
+    client, seed, configured, fake_paypal, caplog,
+):
+    db = seed.db
+    owner = seed.user()
+    live = sub_row(db, owner.id, status="ACTIVE")
+    set_plan(db, owner.id, "pro")
+    old = sub_row(db, owner.id, status="CANCELLED")
+    event = billing_event("BILLING.SUBSCRIPTION.ACTIVATED", old, "ACTIVE", create_time="2026-12-19T06:00:00Z")
+
+    with caplog.at_level("ERROR"):
+        resp = post_event(client, event)
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["result"] == "blocked"
+    assert fake_paypal.cancelled == [f"/v1/billing/subscriptions/{old}/cancel"]
+    assert sub_status(db, old) == "CANCELLED"
+    assert plan_of(db, owner.id) == "pro"
+    errors = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
+    assert len(errors) == 1, errors
+    assert old in errors[0] and event["id"] in errors[0] and "blocked" in errors[0]
+    assert "refund" in errors[0].lower() and "PayPal dashboard" in errors[0]
+
+
+def test_blocked_event_still_answers_200_when_the_cancel_at_paypal_fails(
+    client, seed, configured, fake_paypal, caplog,
+):
+    db = seed.db
+    owner = seed.user()
+    sub_row(db, owner.id, status="ACTIVE")
+    set_plan(db, owner.id, "pro")
+    old = sub_row(db, owner.id, status="CANCELLED")
+    fake_paypal.cancel_status = 422
+
+    with caplog.at_level("ERROR"):
+        resp = post_event(client, billing_event("BILLING.SUBSCRIPTION.ACTIVATED", old, "ACTIVE"))
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["result"] == "blocked"
+    assert fake_paypal.cancelled == [f"/v1/billing/subscriptions/{old}/cancel"]
+    assert plan_of(db, owner.id) == "pro"
