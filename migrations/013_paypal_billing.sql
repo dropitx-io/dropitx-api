@@ -59,8 +59,11 @@ CREATE TABLE IF NOT EXISTS paypal_webhook_events (
 -- stale      p_event_time is earlier than last_event_at: acknowledged, not applied
 --            (equal times apply)
 -- blocked    making this row live would give the account two live subscriptions
--- applied    the status is set and the account's plan follows it: ACTIVE gives
---            pro; SUSPENDED, CANCELLED and EXPIRED give free; APPROVAL_PENDING
+-- applied    the status is set. For ACTIVE, SUSPENDED, CANCELLED and EXPIRED
+--            the account's plan is written again from the account's rows: pro
+--            while one of its subscriptions is ACTIVE, free otherwise. So a
+--            late event for an old subscription never puts an account back on
+--            Free while a newer subscription is still ACTIVE. APPROVAL_PENDING
 --            and APPROVED change no plan
 -- The whole change runs in the caller's transaction. The row is locked for it,
 -- so two events on one subscription apply one after the other.
@@ -106,11 +109,16 @@ BEGIN
         RETURN 'blocked';
     END;
 
+    -- The plan follows the account's rows, not this one event: the account is
+    -- on Pro exactly while it has one ACTIVE subscription. A late SUSPENDED,
+    -- CANCELLED or EXPIRED event for an old subscription then leaves a newer
+    -- ACTIVE one as it is. APPROVAL_PENDING and APPROVED still write no plan.
     INSERT INTO account_plans (user_id, plan_id)
-    SELECT v_user_id, m.plan_id
-    FROM (VALUES ('ACTIVE', 'pro'), ('SUSPENDED', 'free'), ('CANCELLED', 'free'), ('EXPIRED', 'free'))
-         AS m(status, plan_id)
-    WHERE m.status = p_status
+    SELECT v_user_id,
+           CASE WHEN EXISTS (SELECT 1 FROM paypal_subscriptions s
+                             WHERE s.user_id = v_user_id AND s.status = 'ACTIVE')
+                THEN 'pro' ELSE 'free' END
+    WHERE p_status IN ('ACTIVE', 'SUSPENDED', 'CANCELLED', 'EXPIRED')
     ON CONFLICT (user_id) DO UPDATE SET plan_id = EXCLUDED.plan_id;
 
     RETURN 'applied';

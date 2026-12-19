@@ -19,7 +19,7 @@ import base64
 import json
 import logging
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import httpx
 import pytest
@@ -1305,3 +1305,60 @@ def test_setup_refuses_a_webhook_url_that_is_not_https(configured, monkeypatch, 
     assert exit_info.value.code == 2
     assert fake_paypal.requests == []
     assert "https" in capsys.readouterr().err
+
+
+def account_plan_and_limit(client) -> tuple[str, int]:
+    body = client.get("/api/account").json()
+    return body["plan"], body["storage_limit_bytes"]
+
+
+# --- 1. The plan follows the account's live subscription, not the one event ---
+
+def test_late_event_for_an_old_subscription_keeps_the_account_on_pro_while_another_is_active(
+    client, seed, configured, fake_paypal,
+):
+    db = seed.db
+    owner = seed.user()
+    act_as(owner)
+    first = sub_row(db, owner.id, status="APPROVAL_PENDING")
+    assert apply(db, "E1", "BILLING.SUBSCRIPTION.ACTIVATED", first, "ACTIVE", "2026-12-19T05:00:00Z") == "applied"
+    assert apply(db, "E2", "BILLING.SUBSCRIPTION.SUSPENDED", first, "SUSPENDED", "2026-12-19T05:01:00Z") == "applied"
+    assert plan_of(db, owner.id) == "free"
+    second = sub_row(db, owner.id, status="APPROVAL_PENDING")
+    assert apply(db, "E3", "BILLING.SUBSCRIPTION.ACTIVATED", second, "ACTIVE", "2026-12-19T05:02:00Z") == "applied"
+    assert plan_of(db, owner.id) == "pro"
+
+    # PayPal's event for the first subscription arrives late: newer than that subscription's last event.
+    assert apply(db, "E4", "BILLING.SUBSCRIPTION.EXPIRED", first, "EXPIRED", "2026-12-19T05:03:00Z") == "applied"
+
+    assert sub_status(db, first) == "EXPIRED"
+    assert sub_status(db, second) == "ACTIVE"
+    assert plan_of(db, owner.id) == "pro"
+    assert account_plan_and_limit(client) == ("pro", PRO_LIMIT)
+
+
+def test_event_for_the_pending_subscription_a_checkout_closed_keeps_the_account_on_pro(
+    client, seed, configured, fake_paypal,
+):
+    db = seed.db
+    owner = seed.user()
+    old = sub_row(db, owner.id)
+    act_as(owner)
+
+    # A second checkout closes the pending first subscription and starts the second.
+    created = create(client)
+    assert created.status_code == 201, created.text
+    new = created.json()["subscription_id"]
+    assert sub_status(db, old) == "CANCELLED"
+    assert post_event(client, billing_event("BILLING.SUBSCRIPTION.ACTIVATED", new, "ACTIVE",
+                                            create_time="2026-12-19T06:00:00Z")).json()["result"] == "applied"
+    assert plan_of(db, owner.id) == "pro"
+
+    # PayPal's CANCELLED event for the first one comes with a create_time after the claim closed it.
+    after_claim = (datetime.now(timezone.utc) + timedelta(seconds=1)).isoformat()
+    answer = post_event(client, billing_event("BILLING.SUBSCRIPTION.CANCELLED", old, "CANCELLED",
+                                              create_time=after_claim))
+    assert answer.status_code == 200, answer.text
+    assert answer.json()["result"] == "applied"
+    assert plan_of(db, owner.id) == "pro"
+    assert account_plan_and_limit(client) == ("pro", PRO_LIMIT)
