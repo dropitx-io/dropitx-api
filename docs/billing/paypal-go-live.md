@@ -89,6 +89,34 @@ Turn the Pro pricing on in the web when it may go public. The web reads the
 prices and `available` from `GET /api/billing/plans`, so nothing is written a
 second time.
 
+## Refunds
+
+Refund in PayPal's dashboard, on the transaction of the sale. Nothing is
+refunded from here: the API only reads what PayPal then sends.
+
+- A **full refund** of the current period ends Pro at once. The current
+  period is the newest sale of a live subscription, and the refund is full
+  once PayPal's refunded total reaches the amount of the sale. The
+  subscription is closed, the account is back on Free, and the subscription
+  is cancelled at PayPal so that PayPal does not bill it again.
+- A **partial refund** changes nothing. Several partial refunds count as the
+  full refund once their total reaches the amount of the sale.
+- A refund of an older period changes nothing.
+- No data is ever deleted. An account over the Free limit stays readable and
+  is read-only for new uploads, as after any downgrade.
+
+The setting is `PAYPAL_FULL_REFUND_ENDS_PRO`, default `true`. Only the exact
+string `true` counts. With any other value, refund and reversal events are
+answered `ignored` and nothing changes.
+
+After this deploy, run the setup command again (step 3): the webhook must
+get `PAYMENT.SALE.REFUNDED`, and the command corrects a webhook that lacks it.
+
+**Reversals.** PayPal can take a sale back (a chargeback is one reason):
+`PAYMENT.SALE.REVERSED` is handled like a full refund of that sale, under
+the same setting. Run the setup command again after the deploy so that the
+webhook gets both events.
+
 ## PayPal's own go-live checklist
 
 The items on <https://developer.paypal.com/api/rest/production>, and where each

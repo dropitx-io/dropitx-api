@@ -167,7 +167,7 @@ Interactive Swagger docs at `/docs`, ReDoc at `/redoc`.
 | `POST` | `/api/invite/accept` | Accept team invite |
 | `POST` | `/api/invite/decline` | Decline team invite |
 | `POST` | `/api/shares/{slug}/stars` | Star a share (JWT required) |
-| `POST` | `/api/billing/subscriptions` | Start a Pro subscription through PayPal. Body `{period: "monthly" \| "yearly"}`. A session only (an API key is 401). Answers 201 with `subscription_id` and `approve_url`; PayPal's webhook moves the account to Pro once the subscription is active |
+| `POST` | `/api/billing/subscriptions` | Start a Pro subscription through PayPal. Body `{period: "monthly" \| "yearly"}`. A session only (an API key is 401). Answers 201 with `subscription_id` and `approve_url`; PayPal's webhook moves the account to Pro once the subscription is active. A subscription still waiting for approval is answered again when the period is the same |
 
 ### API Key Endpoints (Bearer `shk_`/`sht_`)
 
@@ -243,7 +243,7 @@ A username is 3-30 characters of lowercase letters, digits and hyphens, starting
 
 ### Billing
 
-Pro subscriptions run through PayPal Subscriptions. Everything calls PayPal server to server, and no PayPal script runs on our pages. The prices live in `app/billing/config.py` and nowhere else; the web reads them from `GET /api/billing/plans`. `python -m app.billing.setup --webhook-url <https url>` creates the PayPal product, the two plans and the webhook.
+Pro subscriptions run through PayPal Subscriptions. Everything calls PayPal server to server, and no PayPal script runs on our pages. The prices live in `app/billing/config.py` and nowhere else; the web reads them from `GET /api/billing/plans`. `python -m app.billing.setup --webhook-url <https url>` creates the PayPal product, the two plans and the webhook. PayPal's webhook also handles refunds and reversals: a full refund of the current period, or a reversal of its sale, ends Pro and cancels the subscription (`PAYMENT.SALE.REFUNDED`, `PAYMENT.SALE.REVERSED`), under `PAYPAL_FULL_REFUND_ENDS_PRO` (default on).
 
 - [docs/billing/sandbox-test.md](docs/billing/sandbox-test.md): the real sandbox test, once keys exist
 - [docs/billing/paypal-go-live.md](docs/billing/paypal-go-live.md): the go-live checklist
