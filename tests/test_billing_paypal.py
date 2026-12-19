@@ -27,6 +27,7 @@ import pytest
 from fastapi import HTTPException
 from pydantic import ValidationError
 
+from app.billing import router as billing_router
 from app.billing import setup
 from app.billing.config import PRO_PLANS, base_url, billing_configured, manage_url
 from app.billing.paypal import paypal as paypal_client
@@ -2233,5 +2234,129 @@ def test_h2_checkout_body_nested_too_deeply_is_400_and_nothing_reaches_paypal(cl
     assert resp.status_code == 400, resp.text
     assert resp.json()["detail"]["code"] == "unknown_period"
     assert fake_paypal.requests == []
+
+
+# --- H3: a full refund or a reversal is never refused for the order of events ---
+
+def _newer_event_first(client, sub_id: str) -> str:
+    """A sale paid at 11:01, and an event of the subscription created at 11:05, applied. The sale's id."""
+    sale_id = f"SALE-{tag().upper()}"
+    assert post_event(client, sale_completed(sub_id, sale_id, create_time="2026-12-19T11:02:00.000Z",
+                                             sale_at="2026-12-19T11:01:00Z")).json()["result"] == "applied"
+    assert post_event(client, billing_event("BILLING.SUBSCRIPTION.UPDATED", sub_id, "ACTIVE",
+                                            create_time="2026-12-19T11:05:00.000Z")).json()["result"] == "applied"
+    return sale_id
+
+
+def test_h3_full_refund_created_before_a_newer_event_still_ends_pro_and_its_replay_is_a_duplicate(
+    client, seed, configured, fake_paypal,
+):
+    """QA report N2 and security review L-3. A newer event of the subscription was applied first, so the full refund, created before it, answered stale for good: the customer had the money back and kept Pro, and a resend was a duplicate. The refund reads the sale, not the order of events."""
+    db = seed.db
+    owner = seed.user()
+    sub_id = paying_subscription(db, owner)
+    act_as(owner)
+    sale_id = _newer_event_first(client, sub_id)
+    refund = sale_refunded(sale_id, amount="9.00", total_refunded="9.00", create_time="2026-12-19T11:03:00.000Z")
+
+    resp = post_event(client, refund)
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["result"] == "applied"
+    assert sub_status(db, sub_id) == "CANCELLED"
+    assert account_plan_and_limit(client) == ("free", FREE_LIMIT)
+    assert fake_paypal.cancelled == [cancel_path(sub_id)]
+    # The row's clock did not go back to the refund's time. So an event created between the two, arriving now, is stale: it cannot open the closed subscription again.
+    last = run_sql("SELECT last_event_at FROM paypal_subscriptions WHERE id = $1", sub_id)
+    assert last[0]["last_event_at"] == datetime(2026, 12, 19, 11, 5, tzinfo=timezone.utc)
+    between = post_event(client, billing_event("BILLING.SUBSCRIPTION.UPDATED", sub_id, "ACTIVE",
+                                               create_time="2026-12-19T11:04:00.000Z"))
+    assert between.json()["result"] == "stale"
+    assert sub_status(db, sub_id) == "CANCELLED" and plan_of(db, owner.id) == "free"
+
+    # Its replay answers duplicate, and PayPal is not called a second time.
+    again = post_event(client, refund)
+
+    assert again.status_code == 200, again.text
+    assert again.json()["result"] == "duplicate"
+    assert fake_paypal.cancelled == [cancel_path(sub_id)]
+
+
+def test_h3b_reversal_created_before_a_newer_event_still_ends_pro(client, seed, configured, fake_paypal):
+    db = seed.db
+    owner = seed.user()
+    sub_id = paying_subscription(db, owner)
+    act_as(owner)
+    sale_id = _newer_event_first(client, sub_id)
+    event = sale_reversed(sale_id, sub_id=sub_id, create_time="2026-12-19T11:03:00.000Z")
+
+    resp = post_event(client, event)
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["result"] == "applied"
+    assert sub_status(db, sub_id) == "CANCELLED"
+    assert plan_of(db, owner.id) == "free"
+    assert fake_paypal.cancelled == [cancel_path(sub_id)]
+    assert post_event(client, event).json()["result"] == "duplicate"
+    assert fake_paypal.cancelled == [cancel_path(sub_id)]
+
+
+def test_h3c_with_the_setting_off_a_full_refund_created_before_a_newer_event_changes_nothing(
+    client, seed, configured, fake_paypal, monkeypatch,
+):
+    monkeypatch.setattr(settings, "paypal_full_refund_ends_pro", "false")
+    db = seed.db
+    owner = seed.user()
+    sub_id = paying_subscription(db, owner)
+    act_as(owner)
+    sale_id = _newer_event_first(client, sub_id)
+
+    resp = post_event(client, sale_refunded(sale_id, amount="9.00", total_refunded="9.00",
+                                            create_time="2026-12-19T11:03:00.000Z"))
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["result"] == "ignored"
+    assert sub_status(db, sub_id) == "ACTIVE"
+    assert account_plan_and_limit(client) == ("pro", PRO_LIMIT)
+    assert fake_paypal.cancelled == []
+
+
+class _Answered:
+    """What a call of the rpc builder returned: apply_paypal_event answered `word`."""
+
+    def __init__(self, word: str):
+        self.data = word
+
+    def execute(self):
+        return self
+
+
+def test_h3d_a_full_refund_the_database_did_not_close_is_one_error_line(
+    client, seed, configured, fake_paypal, caplog, monkeypatch,
+):
+    """When the database does not close the subscription, although the sale is the newest sale of a live one, one line at ERROR names the sale, the subscription and the reason. It was one at INFO, and nobody saw it."""
+    db = seed.db
+    owner = seed.user()
+    sub_id = paying_subscription(db, owner)
+    act_as(owner)
+    sale_id = f"SALE-{tag().upper()}"
+    assert post_event(client, sale_completed(sub_id, sale_id)).json()["result"] == "applied"
+    real = billing_router.get_admin_client
+
+    class Refusing:
+        def table(self, name):
+            return real().table(name)
+
+        def rpc(self, name, params):
+            return _Answered("unknown") if name == "apply_paypal_event" else real().rpc(name, params)
+
+    monkeypatch.setattr(billing_router, "get_admin_client", lambda: Refusing())
+    with caplog.at_level("INFO"):
+        resp = post_event(client, sale_refunded(sale_id, amount="9.00", total_refunded="9.00"))
+
+    assert resp.json()["result"] == "unknown"
+    errors = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+    assert len(errors) == 1, caplog.text
+    assert sale_id in errors[0] and sub_id in errors[0] and "unknown" in errors[0]
 
 

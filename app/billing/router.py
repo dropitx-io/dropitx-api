@@ -493,8 +493,11 @@ async def _close_for_sale(event: dict, event_id: str | None, sale: dict, whole: 
     """The one decision a refund and a reversal share. `sale` was paid back
     whole (`whole`), and it is the newest sale of a live subscription: the
     subscription is closed with this event itself, as CANCELLED with the
-    event's id and create_time. The account is back on Free in the same
-    transaction, and a replay is a duplicate. Then the subscription is
+    event's id, whatever event was applied before it. The order of events
+    does not decide a refund: apply_paypal_event answers stale for no
+    refund and no reversal, and the row's clock does not go back. The
+    account is back on Free in the same transaction, and a replay is a
+    duplicate. Then the subscription is
     cancelled at PayPal, best effort, so that PayPal does not bill it again.
     A replay of the event answers `duplicate`. Anything else answers
     `ignored` and changes nothing. No data is touched:
@@ -528,9 +531,18 @@ async def _close_for_sale(event: dict, event_id: str | None, sale: dict, whole: 
         }).execute()
     )
     result = applied.data
+    if result == "duplicate":
+        # A copy of this event was applied at the same moment, and that copy closed the subscription.
+        logger.info("PayPal event %s was applied before: duplicate", event_id)
+        return result
     if result != "applied":
-        logger.info("PayPal event %s (%s) for subscription %s: %s",
-                    event_id, event.get("event_type"), subscription_id, result)
+        # Nothing else will close it, and the customer has the money back: one line at ERROR, not at INFO.
+        logger.error(
+            "PayPal event %s (%s) did not close subscription %s, although its newest sale %s was "
+            "paid back whole: apply_paypal_event answered %s. Cancel the subscription in PayPal, "
+            "and put the account on Free by hand",
+            event_id, event.get("event_type"), subscription_id, sale["id"], result,
+        )
         return result
     try:
         await paypal.cancel_subscription(subscription_id)
