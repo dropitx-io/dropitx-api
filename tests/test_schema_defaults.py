@@ -141,3 +141,56 @@ def test_plain_share_rows_are_not_rejected_by_the_encrypted_constraints():
     finally:
         db.table("shares").delete().eq("id", plain["id"]).execute()
         db.table("shares").delete().eq("id", legacy["id"]).execute()
+
+
+# ---------------------------------------------------------------------------
+# PayPal billing (11_paypal_billing.sql): the columns and the index the
+# checkout relies on. period and status take PayPal's values only, and an
+# account holds at most one live subscription.
+# ---------------------------------------------------------------------------
+
+def _billing_account() -> tuple:
+    """(db, uid) for a fresh user the caller removes."""
+    db = get_admin_client()
+    uid = f"bill-{uuid.uuid4().hex[:12]}"
+    db.table("auth.users").insert({"id": uid}).execute()
+    return db, uid
+
+
+def _subscription_row(uid: str, status: str) -> dict:
+    return {
+        "id": f"I-{uuid.uuid4().hex[:12].upper()}",
+        "user_id": uid,
+        "period": "monthly",
+        "paypal_plan_id": "P-TESTPLAN",
+        "status": status,
+    }
+
+
+@pytest.mark.parametrize("column,value", [("period", "weekly"), ("status", "PAUSED")])
+def test_subscription_row_refuses_a_period_or_status_paypal_does_not_have(column, value):
+    db, uid = _billing_account()
+    try:
+        row = {**_subscription_row(uid, "APPROVAL_PENDING"), column: value}
+        with pytest.raises(asyncpg.CheckViolationError):
+            db.table("paypal_subscriptions").insert(row).execute()
+
+        assert db.table("paypal_subscriptions").select("id").eq("user_id", uid).execute().data == []
+    finally:
+        db.table("auth.users").delete().eq("id", uid).execute()
+
+
+@pytest.mark.parametrize("second", ["APPROVAL_PENDING", "APPROVED", "ACTIVE"])
+def test_an_account_cannot_hold_two_live_subscriptions(second):
+    db, uid = _billing_account()
+    try:
+        db.table("paypal_subscriptions").insert(_subscription_row(uid, "ACTIVE")).execute()
+        with pytest.raises(asyncpg.UniqueViolationError):
+            db.table("paypal_subscriptions").insert(_subscription_row(uid, second)).execute()
+
+        # An ended subscription is fine next to a live one.
+        db.table("paypal_subscriptions").insert(_subscription_row(uid, "CANCELLED")).execute()
+        rows = db.table("paypal_subscriptions").select("status").eq("user_id", uid).execute().data
+        assert sorted(r["status"] for r in rows) == ["ACTIVE", "CANCELLED"]
+    finally:
+        db.table("auth.users").delete().eq("id", uid).execute()

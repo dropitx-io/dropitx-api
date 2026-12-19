@@ -16,6 +16,7 @@ from app.dashboard.router import router as dashboard_router, invite_actions
 from app.public.router import router as public_router
 from app.internal.router import router as internal_router
 from app.auth.router import router as auth_router
+from app.billing.router import router as billing_router
 
 
 @asynccontextmanager
@@ -119,6 +120,10 @@ _tags_metadata = [
         "name": "oEmbed",
         "description": "oEmbed discovery endpoint for share embedding.",
     },
+    {
+        "name": "Billing",
+        "description": "The Pro plans, the PayPal checkout and PayPal's webhook.",
+    },
 ]
 
 app = FastAPI(
@@ -164,12 +169,17 @@ _ACCOUNT_NO_STORE_PATHS = frozenset({"/api/account", "/api/account/key"})
 # Stage 2: the vault endpoints answer ciphertext and wrapped keys; no cache may
 # hold any of them either (the whole /api/vaults tree).
 _VAULT_NO_STORE_PREFIX = "/api/vaults"
+# Stage 3: a checkout answer names the account's subscription and no cache may
+# hold it; the webhook is PayPal's and has no reason to be cached. The public
+# plans (GET /api/billing/plans) are the exception: prices, cacheable for 5 minutes.
+_BILLING_NO_STORE_PATHS = frozenset({"/api/billing/subscriptions", "/api/webhooks/paypal"})
 
 
 def _is_no_store_path(path: str) -> bool:
     path = path.rstrip("/")
     return (
         path in _ACCOUNT_NO_STORE_PATHS
+        or path in _BILLING_NO_STORE_PATHS
         or path == _VAULT_NO_STORE_PREFIX
         or path.startswith(_VAULT_NO_STORE_PREFIX + "/")
     )
@@ -209,6 +219,7 @@ app.include_router(invite_actions, prefix="/api")
 app.include_router(public_router, prefix="/api")
 app.include_router(internal_router, prefix="/api")
 app.include_router(auth_router, prefix="/api/auth")
+app.include_router(billing_router, prefix="/api")
 
 
 @app.get("/health", tags=["Health"])
