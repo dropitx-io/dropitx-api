@@ -156,3 +156,8 @@ BEGIN
     RETURN 'applied';
 END;
 $$ LANGUAGE plpgsql;
+
+-- Only the owner may call it, and a role the owner grants it to. By default every
+-- function can be executed by PUBLIC; the tables give PUBLIC nothing, so the function
+-- failed at its first statement for such a role, but that is one wall, not two.
+REVOKE ALL ON FUNCTION apply_paypal_event(TEXT, TEXT, TEXT, TEXT, TIMESTAMPTZ) FROM PUBLIC;
