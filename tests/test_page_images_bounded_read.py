@@ -373,6 +373,22 @@ def test_a2_case_d_key_past_the_carry_is_the_documented_miss(monkeypatch):
     ]
 
 
+def test_a2_non_ascii_owner_id_finds_nothing_and_never_raises(monkeypatch):
+    """An owner id with a non-ASCII character: no exception, no key — the
+    same answer the whole-read text scan gives. This test can only exist on
+    this branch: the old code calls page_image_keys on text, which already
+    returns no key for such an id, so there the test fails only with
+    "no streaming scan in this code"."""
+    pi, fn, chunk, carry, re_b = _require_scan_parts()
+    owner = "uid-ünïcode"  # a non-ASCII character in the owner id
+    key = _key("uid-plain-owner", 16).encode("ascii")  # a key-looking run
+    buf = bytearray(_filler(2 * 64, random.Random(11)))
+    buf[20:20 + len(key)] = key
+    data = bytes(buf)
+    chunks = [data[:64], data[64:]]
+    assert fn(chunks, owner) == []  # must not raise UnicodeEncodeError
+
+
 def test_a2_real_chunk_windows_stay_bounded_and_equal(monkeypatch):
     """At the real _SCAN_CHUNK: the regex never sees more than
     _SCAN_CHUNK + _SCAN_CARRY bytes, and the result still equals the whole

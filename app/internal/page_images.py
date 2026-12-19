@@ -107,7 +107,8 @@ def _keys_from_chunks(chunks: Iterable[bytes], owner_id: str | None) -> list[str
     is recorded. Only a match ending at the end of the object is complete
     right away.
     """
-    owner = owner_id.encode("ascii") if owner_id is not None else None
+    # utf-8, not ascii: a non-ASCII id can never equal the pattern's ASCII-only uid group, so it finds nothing, as before — ascii would raise
+    owner = owner_id.encode("utf-8") if owner_id is not None else None
     found: dict[str, None] = {}
     pending: bytes | None = None  # a match that ended at a non-final window end
     carry = b""
