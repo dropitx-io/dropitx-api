@@ -67,6 +67,11 @@ API KEY REQUIRED:
   51. POST   /api/v1/keys
   52. GET    /api/v1/keys
   53. DELETE /api/v1/keys/{key_id}
+
+BILLING (PayPal subscriptions; the behaviour lives in tests/test_billing_paypal.py):
+        GET    /api/billing/plans            public
+        POST   /api/billing/subscriptions    Firebase session only (an API key is 401)
+        POST   /api/webhooks/paypal          PayPal's webhook, public URL, signature-checked
 """
 
 from __future__ import annotations
@@ -495,3 +500,32 @@ class TestAPIKeyRequiredEndpoints:
     async def test_v1_keys_revoke_no_auth(self, client):
         resp = await client.delete("/api/v1/keys/key123")
         assert resp.status_code == 401
+
+
+# ---------------------------------------------------------------------------
+# 6. Billing endpoints (PayPal subscriptions)
+# ---------------------------------------------------------------------------
+
+class TestBillingEndpoints:
+    """The plans are public; the checkout needs a Firebase session; PayPal's
+    webhook is a public URL that trusts a verified signature only. CI sets no
+    PAYPAL_* variable, so billing is unconfigured here."""
+
+    @pytest.mark.asyncio
+    async def test_billing_plans_are_public(self, client):
+        resp = await client.get("/api/billing/plans")
+        assert resp.status_code == 200
+        assert resp.headers["cache-control"] == "public, max-age=300"
+        body = resp.json()
+        assert body["available"] is False
+        assert [plan["period"] for plan in body["plans"]] == ["monthly", "yearly"]
+
+    @pytest.mark.asyncio
+    async def test_create_subscription_no_auth(self, client):
+        resp = await client.post("/api/billing/subscriptions", json={"period": "monthly"})
+        assert resp.status_code == 401
+
+    @pytest.mark.asyncio
+    async def test_paypal_webhook_without_signature_headers(self, client):
+        resp = await client.post("/api/webhooks/paypal", json={"id": "WH-TEST"})
+        assert resp.status_code == 400

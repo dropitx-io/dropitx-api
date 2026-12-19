@@ -1,0 +1,336 @@
+"""The billing endpoints: the plans, the checkout, and PayPal's webhook.
+
+All PayPal calls are server to server. The browser only goes to PayPal's
+approve page and comes back to one of the two return URLs. The API never
+sends PayPal the account's email or name.
+
+Log rule: these handlers log ids, statuses and event types only. Never a
+request or response body, a header value, a payer email or name.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+from datetime import datetime, timezone
+from urllib.parse import urlparse
+
+import asyncpg
+from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.responses import JSONResponse
+
+from app.billing.config import (
+    CANCEL_PATH,
+    CURRENCY,
+    LIVE_STATUSES,
+    PAYING_STATUSES,
+    PRO_PLANS,
+    RETURN_PATH,
+    SUBSCRIPTION_STATUSES,
+    WEBHOOK_EVENT_TYPES,
+    approve_host,
+    billing_configured,
+    manage_url,
+    plan_id_for,
+)
+from app.billing.paypal import PayPalError, paypal
+from app.dependencies import User, get_current_user
+from core.config import settings
+from core.rate_limit import check_billing_create_rate_limit, rate_limit_exceeded
+from core.supabase import get_admin_client
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter(tags=["Billing"])
+
+MAX_WEBHOOK_BYTES = 256 * 1024
+PLANS_CACHE_CONTROL = "public, max-age=300"
+# What PayPal signs with, and what the postback check needs back (without the
+# `paypal-` prefix, dashes as underscores).
+_SIGNATURE_HEADERS = (
+    "paypal-auth-algo",
+    "paypal-cert-url",
+    "paypal-transmission-id",
+    "paypal-transmission-sig",
+    "paypal-transmission-time",
+)
+PAYPAL_UNAVAILABLE = "PayPal could not be reached. Try again later."
+
+
+def _error(status_code: int, code: str, message: str) -> HTTPException:
+    return HTTPException(status_code=status_code, detail={"code": code, "message": message})
+
+
+# ---------------------------------------------------------------------------
+# GET /api/billing/plans — public, cacheable
+# ---------------------------------------------------------------------------
+
+@router.get("/billing/plans")
+async def get_plans():
+    """What Pro costs, in the one place it is written (app/billing/config.py).
+
+    `available` is false until the PayPal credentials and plan ids are
+    configured: the web then shows no checkout."""
+    return JSONResponse(
+        content={
+            "available": billing_configured(),
+            "currency": CURRENCY,
+            "plans": [
+                {
+                    "period": plan.period,
+                    "price": plan.price,
+                    "interval_unit": plan.interval_unit,
+                    "interval_count": plan.interval_count,
+                }
+                for plan in PRO_PLANS.values()
+            ],
+        },
+        headers={"Cache-Control": PLANS_CACHE_CONTROL},
+    )
+
+
+# ---------------------------------------------------------------------------
+# POST /api/billing/subscriptions — the checkout (Firebase session only)
+# ---------------------------------------------------------------------------
+
+@router.post("/billing/subscriptions", status_code=201)
+async def create_subscription(request: Request, user: User = Depends(get_current_user)):
+    """Start a Pro subscription: PayPal answers an approve link, the browser
+    goes there, and PayPal's webhook says when the subscription is active."""
+    if not billing_configured():
+        raise _error(503, "billing_not_configured", "Billing is not available yet")
+    rate = await asyncio.to_thread(check_billing_create_rate_limit, user.id)
+    if not rate.success:
+        raise rate_limit_exceeded(rate)
+    period = await _read_period(request)
+    client = get_admin_client()
+
+    live = await asyncio.to_thread(
+        lambda: client.table("paypal_subscriptions").select("id, status")
+        .eq("user_id", user.id)
+        .in_("status", sorted(LIVE_STATUSES))
+        .execute()
+    )
+    statuses = {row["status"]: row["id"] for row in live.data or []}
+    if PAYING_STATUSES & statuses.keys():
+        raise _error(409, "already_subscribed", "This account already has a Pro subscription")
+    if "APPROVAL_PENDING" in statuses:
+        await _retire_pending(client, statuses["APPROVAL_PENDING"])
+
+    try:
+        created = await paypal.create_subscription(plan_id_for(period), {
+            "return_url": settings.frontend_url.rstrip("/") + RETURN_PATH,
+            "cancel_url": settings.frontend_url.rstrip("/") + CANCEL_PATH,
+            "user_action": "SUBSCRIBE_NOW",
+            "shipping_preference": "NO_SHIPPING",
+        })
+    except PayPalError:
+        raise _error(502, "paypal_unavailable", PAYPAL_UNAVAILABLE) from None
+    subscription_id = created.get("id")
+    if not isinstance(subscription_id, str) or not subscription_id:
+        logger.warning("PayPal created a subscription without an id for user %s", user.id)
+        raise _error(502, "paypal_unavailable", PAYPAL_UNAVAILABLE)
+
+    try:
+        await asyncio.to_thread(
+            lambda: client.table("paypal_subscriptions").insert({
+                "id": subscription_id,
+                "user_id": user.id,
+                "period": period,
+                "paypal_plan_id": plan_id_for(period),
+                "status": "APPROVAL_PENDING",
+            }).execute()
+        )
+    except asyncpg.UniqueViolationError:
+        # Another live subscription landed first (a webhook or a racing checkout).
+        raise _error(409, "already_subscribed", "This account already has a Pro subscription") from None
+
+    answer = {"subscription_id": subscription_id, "period": period, "status": "APPROVAL_PENDING"}
+    approve_url = _approve_url(created.get("links"), subscription_id)
+    if approve_url:
+        answer["approve_url"] = approve_url
+    logger.info("Subscription %s created for user %s (%s)", subscription_id, user.id, period)
+    return answer
+
+
+async def _read_period(request: Request) -> str:
+    try:
+        payload = await request.json()
+    except ValueError:
+        payload = None
+    period = payload.get("period") if isinstance(payload, dict) else None
+    if period not in PRO_PLANS:
+        raise _error(400, "unknown_period", "period must be one of: " + ", ".join(PRO_PLANS))
+    return period
+
+
+async def _retire_pending(client, subscription_id: str) -> None:
+    """A subscription still waiting for approval is cancelled at PayPal (best
+    effort) and its row marked CANCELLED either way, so the account can start
+    a new one."""
+    fresh = await asyncio.to_thread(
+        lambda: client.table("paypal_subscriptions").select("status").eq("id", subscription_id).execute()
+    )
+    # The buyer may have approved it since the first read: then it stays.
+    if (fresh.data or [{}])[0].get("status") in PAYING_STATUSES:
+        raise _error(409, "already_subscribed", "This account already has a Pro subscription")
+    try:
+        await paypal.cancel_subscription(subscription_id)
+    except PayPalError:
+        pass  # already logged with its status and debug id; the row is closed anyway
+    await asyncio.to_thread(
+        lambda: client.table("paypal_subscriptions").update({"status": "CANCELLED"})
+        .eq("id", subscription_id).execute()
+    )
+    logger.info("Pending subscription %s cancelled", subscription_id)
+
+
+def _approve_url(links, subscription_id: str) -> str | None:
+    """PayPal's `approve` link, only on the host of the configured environment."""
+    for link in links if isinstance(links, list) else []:
+        if not (isinstance(link, dict) and link.get("rel") == "approve" and isinstance(link.get("href"), str)):
+            continue
+        parsed = urlparse(link["href"])
+        if parsed.scheme == "https" and parsed.hostname == approve_host():
+            return link["href"]
+        logger.warning(
+            "Approve link of subscription %s is not on https://%s; approve_url omitted",
+            subscription_id, approve_host(),
+        )
+    return None
+
+
+# ---------------------------------------------------------------------------
+# POST /api/webhooks/paypal — PayPal tells us what happened
+# ---------------------------------------------------------------------------
+
+@router.post("/webhooks/paypal")
+async def paypal_webhook(request: Request):
+    """Receive one PayPal event. Nothing is stored or changed before PayPal's
+    postback check answers SUCCESS. A 200 tells PayPal the event is handled;
+    a 503 makes PayPal send it again (up to 25 times over 3 days)."""
+    if not billing_configured() or not settings.paypal_webhook_id:
+        raise _error(400, "webhook_not_configured", "PayPal webhook is not configured")
+
+    declared = request.headers.get("content-length")
+    if declared is not None and declared.isdigit() and int(declared) > MAX_WEBHOOK_BYTES:
+        raise _error(413, "body_too_large", "Webhook body is too large")
+    body = bytearray()
+    async for chunk in request.stream():
+        body.extend(chunk)
+        if len(body) > MAX_WEBHOOK_BYTES:
+            raise _error(413, "body_too_large", "Webhook body is too large")
+    raw = bytes(body)
+
+    try:
+        event = json.loads(raw)
+    except ValueError:
+        event = None
+    if not isinstance(event, dict):
+        raise _error(400, "invalid_json", "Body is not a JSON object")
+
+    signature = {}
+    for header in _SIGNATURE_HEADERS:
+        value = request.headers.get(header)
+        if not value:
+            raise _error(400, "missing_signature_header", "PayPal signature headers are incomplete")
+        signature[header.removeprefix("paypal-").replace("-", "_")] = value
+
+    try:
+        verified = await paypal.verify_webhook_signature(signature, settings.paypal_webhook_id, raw)
+    except PayPalError:
+        raise _error(503, "paypal_unavailable", "PayPal could not verify this event. Send it again.") from None
+    if verified != "SUCCESS":
+        logger.warning("PayPal webhook event %s rejected: verification_status=%s",
+                       _event_id_of(event), verified)
+        raise _error(400, "invalid_signature", "PayPal could not verify this event")
+
+    return {"result": await _process_event(event)}
+
+
+def _event_id_of(event: dict) -> str | None:
+    event_id = event.get("id")
+    return event_id if isinstance(event_id, str) else None
+
+
+async def _process_event(event: dict) -> str:
+    """Apply one verified event and return apply_paypal_event's word, or
+    `ignored` when there is nothing here to apply."""
+    event_type = event.get("event_type")
+    event_id = _event_id_of(event)
+    if event_type not in WEBHOOK_EVENT_TYPES:
+        return "ignored"
+
+    resource = event.get("resource")
+    resource = resource if isinstance(resource, dict) else {}
+    if event_type == "PAYMENT.SALE.COMPLETED":
+        # The resource is the sale: it names the subscription it paid for.
+        subscription_id = resource.get("billing_agreement_id")
+        status = "ACTIVE"
+    else:
+        subscription_id = resource.get("id")
+        status = resource.get("status")
+    if (not event_id or not isinstance(subscription_id, str) or not subscription_id
+            or not isinstance(status, str) or status not in SUBSCRIPTION_STATUSES):
+        logger.warning("PayPal event %s (%s) has no usable subscription id or status; ignored",
+                       event_id, event_type)
+        return "ignored"
+
+    applied = await asyncio.to_thread(
+        lambda: get_admin_client().rpc("apply_paypal_event", {
+            "p_event_id": event_id,
+            "p_event_type": event_type,
+            "p_subscription_id": subscription_id,
+            "p_status": status,
+            "p_event_time": _event_time(event.get("create_time")),
+        }).execute()
+    )
+    result = applied.data
+    if result == "blocked":
+        logger.error(
+            "PayPal event %s (%s) was blocked: subscription %s cannot go live, "
+            "its account already has a live subscription",
+            event_id, event_type, subscription_id,
+        )
+    else:
+        logger.info("PayPal event %s (%s) for subscription %s: %s",
+                    event_id, event_type, subscription_id, result)
+    return result
+
+
+def _event_time(value) -> datetime | None:
+    """The event's create_time, the order PayPal created its events in."""
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
+
+
+# ---------------------------------------------------------------------------
+# The billing object of GET /api/account
+# ---------------------------------------------------------------------------
+
+async def account_billing(client, user_id: str) -> dict:
+    """The account's latest subscription, as GET /api/account reports it.
+    `status` is PayPal's status in lower case, or "none" without a subscription.
+    `manage_url` is where the buyer cancels on PayPal, with a live subscription only."""
+    latest = await asyncio.to_thread(
+        lambda: client.table("paypal_subscriptions").select("status, period, created_at")
+        .eq("user_id", user_id)
+        .order("created_at", desc=True)
+        .limit(1)
+        .execute()
+    )
+    row = (latest.data or [{}])[0]
+    status = row.get("status")
+    return {
+        "available": billing_configured(),
+        "status": status.lower() if status else "none",
+        "period": row.get("period"),
+        "since": row.get("created_at"),
+        "manage_url": manage_url() if status in LIVE_STATUSES else None,
+    }

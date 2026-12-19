@@ -6,6 +6,11 @@ row) gives the limit. `ensure_storage_capacity` is the one gate every storing
 path calls BEFORE anything is written: at the limit exactly is allowed, one
 byte over is a 413 `storage_limit`. Anonymous uploads (`user_id` None) are
 not checked.
+
+Nothing here changes a plan. A plan moves between Free and Pro through
+PayPal's webhooks only (`apply_paypal_event`, infra/init/11_paypal_billing.sql),
+and a downgrade leaves every stored byte where it is: the account stays over
+the limit and reads everything, and each new write is refused here.
 """
 
 from __future__ import annotations
