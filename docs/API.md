@@ -109,6 +109,8 @@ Rate limiting is delegated to the Postgres RPC `check_rate_limit` via the helper
 | oEmbed | 60 requests | 1 minute | fail-open | `check_oembed_rate_limit` (`core/rate_limit.py:92`) |
 | Password unlock (`/shares/{slug}/unlock`) | 5 attempts | 10 minutes | fail-closed | `check_password_rate_limit` (`core/rate_limit.py:87`) |
 | Subscription checkout (`POST /api/billing/subscriptions`) | 5 requests | 1 minute | fail-open | `check_billing_create_rate_limit` (`core/rate_limit.py`) |
+| PayPal webhook (`POST /api/webhooks/paypal`), per address | 120 posts | 1 minute | fail-open | `check_webhook_rate_limit` (`core/rate_limit.py`); over it 429 with `Retry-After` |
+| PayPal webhook, all addresses together | `PAYPAL_WEBHOOK_POSTS_PER_MINUTE` posts (600) | 1 minute | fail-open | `check_webhook_rate_limit_all` (`core/rate_limit.py`); over it 503 `webhook_busy` with `Retry-After`, so PayPal sends the event again |
 
 ---
 

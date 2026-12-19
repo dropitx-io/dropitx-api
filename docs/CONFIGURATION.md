@@ -27,6 +27,7 @@ All runtime configuration for the DropItX API is supplied via environment variab
 | `PAYPAL_PLAN_YEARLY_ID` | No | empty | The PayPal plan for the yearly Pro price. |
 | `PAYPAL_ALLOW_LIVE` | No | empty | The live lock. `PAYPAL_ENV=live` starts only when this is exactly `true`. |
 | `PAYPAL_FULL_REFUND_ENDS_PRO` | No | `true` | A full refund, or a reversal, of the current period ends Pro: the subscription is closed and cancelled at PayPal, and no data is deleted. `true` or `false` only. Unset is `true`. Any other value (`True`, `1`, a typo) refuses to start the app, naming the setting and its value. |
+| `PAYPAL_WEBHOOK_POSTS_PER_MINUTE` | No | `600` | PayPal webhook posts from all addresses together in a minute. The address of a post can be picked by a caller that reaches the origin without the proxy, so the limit per address (120) is no ceiling. Over it a post is not verified and answers 503 with `Retry-After`, so PayPal sends the event again. |
 
 The container image listens on port `8000` (hardcoded in the `Dockerfile` start command); it does not read a `PORT` variable. Production values for these settings live in `vps192-k8s-config`, not in this repository.
 
@@ -83,6 +84,7 @@ These are declared without defaults in `Settings`, so Pydantic raises `Validatio
 | `PAYPAL_ENV` | `sandbox` | `core/config.py` (`Settings.paypal_env`) |
 | `PAYPAL_CLIENT_ID`, `PAYPAL_CLIENT_SECRET`, `PAYPAL_WEBHOOK_ID`, `PAYPAL_PRODUCT_ID`, `PAYPAL_PLAN_MONTHLY_ID`, `PAYPAL_PLAN_YEARLY_ID`, `PAYPAL_ALLOW_LIVE` | empty | `core/config.py` (`Settings.paypal_*`) |
 | `PAYPAL_FULL_REFUND_ENDS_PRO` | `true` | `core/config.py` (`Settings.paypal_full_refund_ends_pro`) |
+| `PAYPAL_WEBHOOK_POSTS_PER_MINUTE` | `600` | `core/config.py` (`Settings.paypal_webhook_posts_per_minute`) |
 
 Note the implication for local dev: leaving `ENV` unset means JSON logs, which is noisy for terminal use. Set `ENV=development` (or any non-`production` value) in your local `.env` for readable logs.
 

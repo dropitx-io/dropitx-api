@@ -36,6 +36,10 @@ class Settings(BaseSettings):
     # A full refund, or a reversal, of the current period ends Pro. `true` or
     # `false` only, and unset is `true`: any other value refuses to start.
     paypal_full_refund_ends_pro: str = "true"
+    # PayPal webhook posts from all addresses together in a minute. The address of a
+    # post can be picked by the caller when the origin answers without the proxy, so
+    # the limit per address is no ceiling.
+    paypal_webhook_posts_per_minute: int = 600
 
     model_config = {"env_file": ".env", "env_file_encoding": "utf-8", "extra": "ignore"}
 

@@ -174,6 +174,19 @@ def check_webhook_rate_limit(ip: str) -> RateLimitResult:
     )
 
 
+def check_webhook_rate_limit_all(per_minute: int) -> RateLimitResult:
+    """The webhook posts of a minute from all addresses together. The address of
+    a post can be picked by the caller when the origin answers without the
+    proxy, so the limit per address is no ceiling, and each post costs a verify
+    call at PayPal. Fail-open, like the limit per address."""
+    return _check_rpc(
+        "webhook:all",
+        max_attempts=per_minute,
+        window_secs=60,
+        fail_open=True,
+    )
+
+
 def check_billing_create_rate_limit(user_id: str) -> RateLimitResult:
     """5 subscription checkouts per minute per user (the bucket is the account:
     each checkout starts a subscription at PayPal). Fail-open: the checkout

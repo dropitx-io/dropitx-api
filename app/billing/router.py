@@ -39,7 +39,7 @@ from app.billing.config import (
 from app.billing.paypal import PayPalError, paypal
 from app.dependencies import User, get_client_ip, get_current_user
 from core.config import settings
-from core.rate_limit import check_billing_create_rate_limit, check_webhook_rate_limit, rate_limit_exceeded
+from core.rate_limit import check_billing_create_rate_limit, check_webhook_rate_limit, check_webhook_rate_limit_all, rate_limit_exceeded
 from core.supabase import get_admin_client
 
 logger = logging.getLogger(__name__)
@@ -262,6 +262,14 @@ async def paypal_webhook(request: Request):
     rate = await asyncio.to_thread(check_webhook_rate_limit, get_client_ip(request))
     if not rate.success:
         raise rate_limit_exceeded(rate)
+    # Then one ceiling for all addresses together, still before anything is read: the
+    # address of a post can be picked by the caller. Over it the answer is a 503 with
+    # Retry-After, so PayPal sends the event again.
+    ceiling = await asyncio.to_thread(check_webhook_rate_limit_all, settings.paypal_webhook_posts_per_minute)
+    if not ceiling.success:
+        busy = _error(503, "webhook_busy", "PayPal events are arriving faster than they are handled. Send it again.")
+        busy.headers = {"Retry-After": str(ceiling.retry_after)}
+        raise busy
 
     declared = request.headers.get("content-length")
     if declared is not None and declared.isdigit() and int(declared) > MAX_WEBHOOK_BYTES:

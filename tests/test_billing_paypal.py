@@ -365,6 +365,8 @@ def empty_event_log():
     tests assert "nothing stored" exactly, and the table has no owner row to
     cascade from."""
     run_sql("DELETE FROM paypal_webhook_events")
+    # The ceiling of the webhook over all addresses together counts the posts of a minute: each test starts with it empty.
+    run_sql("DELETE FROM rate_limits WHERE key = 'webhook:all'")
     yield
     run_sql("DELETE FROM paypal_webhook_events")
 
@@ -2421,3 +2423,34 @@ def test_h6_two_events_on_two_subscriptions_of_one_account_at_once_end_with_the_
     assert plan_of(db, owner.id) == "free"
 
 
+# --- H7: the webhook has one ceiling over all addresses together ---
+
+def test_h7_webhook_posts_from_all_addresses_together_have_one_ceiling(client, seed, configured, fake_paypal, monkeypatch):
+    """Security review M-1, the half that is ours. A caller can pick the address of each post when the origin answers without the proxy, so the limit per address is no ceiling: all posts together have one. Over it a post is not read and not verified, and the 503 with Retry-After makes PayPal send the event again."""
+    monkeypatch.setattr(settings, "paypal_webhook_posts_per_minute", 3)
+    db = seed.db
+    sub_id = sub_row(db, seed.user().id)
+    for _ in range(3):
+        assert post_event(client, billing_event("BILLING.SUBSCRIPTION.ACTIVATED", sub_id, "ACTIVE")).status_code == 200
+    assert verify_calls(fake_paypal) == 3
+
+    fourth = post_event(client, billing_event("BILLING.SUBSCRIPTION.ACTIVATED", sub_id, "ACTIVE"))
+
+    assert fourth.status_code == 503, fourth.text
+    assert int(fourth.headers["retry-after"]) >= 1
+    assert verify_calls(fake_paypal) == 3
+
+
+def test_h7b_the_ceiling_fails_open_when_the_rate_limit_store_is_down(client, seed, configured, fake_paypal, monkeypatch):
+    """As the limit per address does: when PayPal sends an event again it must get through."""
+    monkeypatch.setattr(settings, "paypal_webhook_posts_per_minute", 3)
+    db = seed.db
+    sub_id = sub_row(db, seed.user().id)
+
+    def down():
+        raise RuntimeError("rate limit store down")
+
+    monkeypatch.setattr(rate_limit, "get_admin_client", down)
+    for _ in range(4):
+        assert post_event(client, billing_event("BILLING.SUBSCRIPTION.ACTIVATED", sub_id, "ACTIVE")).status_code == 200
+    assert verify_calls(fake_paypal) == 4
