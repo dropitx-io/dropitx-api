@@ -1584,7 +1584,7 @@ def test_checkout_answers_409_when_paypal_already_holds_the_pending_one_as_payin
 # Fix round 2, the rest: the webhook log line and its limit, the billing object, the setup output
 # ---------------------------------------------------------------------------
 
-# --- 5. # --- 5. A rejected webhook logs the verification status only ---
+# --- 5. A rejected webhook logs the verification status only ---
 
 def test_rejected_webhook_logs_the_verification_status_and_never_the_event_id(
     client, seed, configured, fake_paypal, caplog,
@@ -1803,7 +1803,7 @@ def test_a_sale_event_applies_once_and_its_sale_is_recorded_once(client, seed, c
     assert [sale["id"] for sale in sales_of(db, sub_id)] == [sale_id]
 
 
-# --- R9: the setup command subscribes the refund event and corrects an older webhook ---
+# --- R8: the sale is on record whatever apply_paypal_event answered ---
 
 
 def test_r8_activated_first_then_a_sale_with_an_earlier_create_time_is_stale_and_on_record(client, seed, configured, fake_paypal):
@@ -1833,9 +1833,6 @@ def test_the_refund_setting_counts_only_the_exact_string_true(monkeypatch, value
     monkeypatch.setattr(settings, "paypal_full_refund_ends_pro", value)
 
     assert settings.full_refund_ends_pro is ends
-
-
-# --- R7: a refund that ends Pro keeps the data ---
 
 
 # --- R1 to R3: a partial refund changes nothing; a full refund ends Pro ---
@@ -1972,6 +1969,8 @@ def test_r6_with_the_setting_off_a_full_refund_changes_nothing(client, seed, con
     assert fake_paypal.cancelled == []
 
 
+# --- R7: a refund that ends Pro keeps the data ---
+
 def test_r7_a_refund_that_ends_pro_keeps_every_share_readable_and_refuses_new_uploads(
     client, seed, configured, fake_paypal,
 ):
@@ -2013,6 +2012,8 @@ def test_r7_a_refund_that_ends_pro_keeps_every_share_readable_and_refuses_new_up
     assert _share_count(db, owner.id) == shares_before
     assert used_of(db, owner.id) == used_before
 
+
+# --- R9: the setup command subscribes the refund and reversal events and corrects an older webhook ---
 
 def test_r9_setup_subscribes_the_refund_and_reversal_events_and_corrects_a_webhook_that_lacks_them(
     configured, monkeypatch, fake_paypal,
