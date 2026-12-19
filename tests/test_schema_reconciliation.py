@@ -283,3 +283,72 @@ def test_010_and_08_converge_on_a_live_database_in_either_order():
 
     assert after_08_then_010 == baseline
     assert after_010_then_08 == baseline
+
+
+# ---------------------------------------------------------------------------
+# PayPal billing (11_paypal_billing.sql): applied twice it errors nowhere and
+# changes nothing; 013 is the same SQL; both converge, like 08/010 and 09/011.
+# ---------------------------------------------------------------------------
+
+_BILLING_FILE = Path(__file__).resolve().parent.parent / "infra" / "init" / "11_paypal_billing.sql"
+_MIGRATIONS_013 = Path(__file__).resolve().parent.parent / "migrations" / "013_paypal_billing.sql"
+
+
+def _billing_schema_state() -> tuple:
+    async def read():
+        conn = await asyncpg.connect(os.environ["DATABASE_URL"])
+        try:
+            columns = await conn.fetch(
+                "SELECT table_name, column_name, data_type, is_nullable FROM information_schema.columns "
+                "WHERE table_name IN ('paypal_subscriptions', 'paypal_webhook_events') ORDER BY 1, 2"
+            )
+            function = await conn.fetch(
+                "SELECT pg_get_functiondef('apply_paypal_event(text,text,text,text,timestamptz)'::regprocedure) AS def"
+            )
+            indexes = await conn.fetch(
+                "SELECT indexname, indexdef FROM pg_indexes "
+                "WHERE tablename IN ('paypal_subscriptions', 'paypal_webhook_events') ORDER BY 1"
+            )
+            triggers = await conn.fetch(
+                "SELECT tgname FROM pg_trigger WHERE tgrelid = 'paypal_subscriptions'::regclass "
+                "AND NOT tgisinternal ORDER BY 1"
+            )
+            return (
+                [tuple(r.values()) for r in columns],
+                [tuple(r.values()) for r in function],
+                [tuple(r.values()) for r in indexes],
+                [tuple(r.values()) for r in triggers],
+            )
+        finally:
+            await conn.close()
+
+    return asyncio.run(read())
+
+
+def test_013_is_the_same_sql_as_11_apart_from_its_header():
+    assert _executable_sql(_MIGRATIONS_013) == _executable_sql(_BILLING_FILE)
+
+
+def test_11_paypal_billing_sql_applied_twice_changes_nothing():
+    asyncio.run(_apply_sql_file(_BILLING_FILE))
+    first = _billing_schema_state()
+    asyncio.run(_apply_sql_file(_BILLING_FILE))
+    second = _billing_schema_state()
+
+    assert first == second
+    # And the state is the intended one: the updated_at trigger and the
+    # one-live-subscription index are there, once.
+    assert [t[0] for t in second[3]] == ["trigger_paypal_subscriptions_updated_at"]
+    partial = [i for i in second[2] if "WHERE" in i[1]]
+    assert len(partial) == 1 and "UNIQUE" in partial[0][1] and "(user_id)" in partial[0][1]
+
+
+def test_013_and_11_converge_on_a_live_database_in_either_order():
+    baseline = _billing_schema_state()                 # 11, as infra/init applied it
+    asyncio.run(_apply_sql_file(_MIGRATIONS_013))      # ... then 013
+    after_11_then_013 = _billing_schema_state()
+    asyncio.run(_apply_sql_file(_BILLING_FILE))        # ... then 11 again
+    after_013_then_11 = _billing_schema_state()
+
+    assert after_11_then_013 == baseline
+    assert after_013_then_11 == baseline
