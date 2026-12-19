@@ -120,6 +120,8 @@ Interactive Swagger docs at `/docs`, ReDoc at `/redoc`.
 | `GET` | `/api/oembed?url=` | oEmbed discovery for embeds |
 | `POST` | `/api/encryption/generate-key` | Generate encryption key bundle |
 | `POST` | `/api/requests/{slug}/upload` | Public upload to request link |
+| `GET` | `/api/billing/plans` | Pro plans and prices (`available`, `currency`, `plans[]`), cacheable for 5 minutes. `available` is `false` until PayPal billing is configured |
+| `POST` | `/api/webhooks/paypal` | PayPal's webhook. PayPal's own postback check confirms the signature; a verified event moves the account between Pro and Free |
 
 ### Authenticated Endpoints (JWT)
 
@@ -165,6 +167,7 @@ Interactive Swagger docs at `/docs`, ReDoc at `/redoc`.
 | `POST` | `/api/invite/accept` | Accept team invite |
 | `POST` | `/api/invite/decline` | Decline team invite |
 | `POST` | `/api/shares/{slug}/stars` | Star a share (JWT required) |
+| `POST` | `/api/billing/subscriptions` | Start a Pro subscription through PayPal. Body `{period: "monthly" \| "yearly"}`. A session only (an API key is 401). Answers 201 with `subscription_id` and `approve_url`; PayPal's webhook moves the account to Pro once the subscription is active |
 
 ### API Key Endpoints (Bearer `shk_`/`sht_`)
 
@@ -238,11 +241,19 @@ A username is 3-30 characters of lowercase letters, digits and hyphens, starting
 | `share.added` | a team API key creates a document | `{share_id, slug}` |
 | `share.removed` | a team's share is deleted (v1, owner delete, or expiry) | `{share_id, slug}` |
 
+### Billing
+
+Pro subscriptions run through PayPal Subscriptions. Everything calls PayPal server to server, and no PayPal script runs on our pages. The prices live in `app/billing/config.py` and nowhere else; the web reads them from `GET /api/billing/plans`. `python -m app.billing.setup --webhook-url <https url>` creates the PayPal product, the two plans and the webhook.
+
+- [docs/billing/sandbox-test.md](docs/billing/sandbox-test.md): the real sandbox test, once keys exist
+- [docs/billing/paypal-go-live.md](docs/billing/paypal-go-live.md): the go-live checklist
+- [docs/API.md](docs/API.md): the full contract
+
 ## Authentication
 
 | Method | Header | Endpoints |
 |--------|--------|-----------|
-| JWT (Firebase) | `Authorization: Bearer <jwt>` | Dashboard, upload, publish, images, invites, v1 keys |
+| JWT (Firebase) | `Authorization: Bearer <jwt>` | Dashboard, upload, publish, images, invites, v1 keys, billing checkout |
 | API Key | `Authorization: Bearer shk_...` or `sht_...` | v1 documents only |
 | Optional JWT | `Authorization: Bearer <jwt>` | Upload (associates with user if present) |
 | None | — | Search, analytics, oEmbed, health, share unlock |

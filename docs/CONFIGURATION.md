@@ -18,6 +18,14 @@ All runtime configuration for the DropItX API is supplied via environment variab
 | `FRONTEND_URL` | No | `http://localhost:3000` | Frontend base URL. Used to build share (`/s/`), group (`/g/`), request (`/r/`), and invite (`/invite/`) links returned by the API. |
 | `ENV` | No | `production` | Environment label. Controls log format only: `production` → JSON lines, anything else → human-readable. Read via `os.getenv` in `app/main.py`. |
 | `LOG_LEVEL` | No | `INFO` | Root log level (`DEBUG`, `INFO`, `WARNING`, `ERROR`). Read via `os.getenv` in `app/main.py`. |
+| `PAYPAL_ENV` | No | `sandbox` | PayPal environment for Pro subscriptions, `sandbox` or `live`. It selects the REST host (`https://api-m.sandbox.paypal.com` or `https://api-m.paypal.com`). `live` refuses to start unless `PAYPAL_ALLOW_LIVE` is exactly `true`. |
+| `PAYPAL_CLIENT_ID` | No | empty | Client id of the PayPal REST app. Billing is off until it, the secret and both plan ids are set. |
+| `PAYPAL_CLIENT_SECRET` | No | empty | Secret of the PayPal REST app. Read from the environment only: never logged, never returned. |
+| `PAYPAL_WEBHOOK_ID` | No | empty | Id of the webhook PayPal posts events to (`POST /api/webhooks/paypal`). Without it the webhook answers 400. |
+| `PAYPAL_PRODUCT_ID` | No | empty | The PayPal product "DropItX Pro". The setup command prints it. |
+| `PAYPAL_PLAN_MONTHLY_ID` | No | empty | The PayPal plan for the monthly Pro price. |
+| `PAYPAL_PLAN_YEARLY_ID` | No | empty | The PayPal plan for the yearly Pro price. |
+| `PAYPAL_ALLOW_LIVE` | No | empty | The live lock. `PAYPAL_ENV=live` starts only when this is exactly `true`. |
 
 The container image listens on port `8000` (hardcoded in the `Dockerfile` start command); it does not read a `PORT` variable. Production values for these settings live in `vps192-k8s-config`, not in this repository.
 
@@ -61,7 +69,7 @@ The `.env` file is gitignored (see `.gitignore`); copy `.env.example` to `.env` 
 
 These are declared without defaults in `Settings`, so Pydantic raises `ValidationError` at import time if any is absent — the app will not boot. When running locally, copy `.env.example` to `.env` and supply real values. In production, supply them through the Kubernetes Secret in `vps192-k8s-config`.
 
-**Optional (have defaults):** `ALLOWED_ORIGINS`, `FRONTEND_URL`, `ENV`, `LOG_LEVEL`. The app starts with their defaults if unset.
+**Optional (have defaults):** `ALLOWED_ORIGINS`, `FRONTEND_URL`, `ENV`, `LOG_LEVEL`, and the `PAYPAL_*` variables. The app starts with their defaults if unset.
 
 ## Defaults
 
@@ -71,6 +79,8 @@ These are declared without defaults in `Settings`, so Pydantic raises `Validatio
 | `FRONTEND_URL` | `http://localhost:3000` | `core/config.py` (`Settings.frontend_url`) |
 | `ENV` | `production` | `app/main.py` (`os.getenv("ENV", "production")`) |
 | `LOG_LEVEL` | `INFO` | `app/main.py` (`os.getenv("LOG_LEVEL", "INFO")`) |
+| `PAYPAL_ENV` | `sandbox` | `core/config.py` (`Settings.paypal_env`) |
+| `PAYPAL_CLIENT_ID`, `PAYPAL_CLIENT_SECRET`, `PAYPAL_WEBHOOK_ID`, `PAYPAL_PRODUCT_ID`, `PAYPAL_PLAN_MONTHLY_ID`, `PAYPAL_PLAN_YEARLY_ID`, `PAYPAL_ALLOW_LIVE` | empty | `core/config.py` (`Settings.paypal_*`) |
 
 Note the implication for local dev: leaving `ENV` unset means JSON logs, which is noisy for terminal use. Set `ENV=development` (or any non-`production` value) in your local `.env` for readable logs.
 
@@ -119,8 +129,17 @@ Rate limits are **not** env-driven. They are hardcoded constants in [`core/rate_
 | Password unlock (`pwd:<ip>:<slug>`) | 5 | 600s | Closed |
 | oEmbed (`oembed:<ip>`) | 60 | 60s | Open |
 | Analytics (`analytics:<ip>`) | 60 | 60s | Open |
+| Subscription checkout (`billing-create:<user_id>`) | 5 | 60s | Open |
 
 To change a limit, edit `core/rate_limit.py` (no env override exists).
+
+## PayPal billing
+
+Pro subscriptions run through PayPal Subscriptions. The prices live in `app/billing/config.py` and nowhere else. The web reads them from `GET /api/billing/plans`.
+
+Billing is on when `PAYPAL_CLIENT_ID`, `PAYPAL_CLIENT_SECRET` and both plan ids are set. Then `available` is true and the checkout works. Otherwise the plans answer `available: false`, the checkout answers `503 billing_not_configured`, and the webhook answers `400` without processing anything.
+
+`python -m app.billing.setup --webhook-url <https url>` creates the PayPal product, the two plans and the webhook, and prints their ids to put in the environment. See [`billing/sandbox-test.md`](billing/sandbox-test.md) and [`billing/paypal-go-live.md`](billing/paypal-go-live.md).
 
 ## Required Supabase resources
 
