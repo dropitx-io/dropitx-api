@@ -54,6 +54,8 @@ PROCESSED_EVENT_TYPES = (
     "BILLING.SUBSCRIPTION.EXPIRED",
     "BILLING.SUBSCRIPTION.PAYMENT.FAILED",
     "PAYMENT.SALE.COMPLETED",
+    "PAYMENT.SALE.REFUNDED",
+    "PAYMENT.SALE.REVERSED",
 )
 
 FAKE_CLIENT_ID = "test-client-id"
@@ -1831,3 +1833,350 @@ def test_the_refund_setting_counts_only_the_exact_string_true(monkeypatch, value
 
 
 # --- R7: a refund that ends Pro keeps the data ---
+
+
+# --- R1 to R3: a partial refund changes nothing; a full refund ends Pro ---
+
+def test_r1_partial_refund_changes_nothing(client, seed, configured, fake_paypal):
+    db = seed.db
+    owner = seed.user()
+    sub_id = paying_subscription(db, owner)
+    act_as(owner)
+    sale_id = f"SALE-{tag().upper()}"
+    assert post_event(client, sale_completed(sub_id, sale_id)).json()["result"] == "applied"
+
+    resp = post_event(client, sale_refunded(sale_id, amount="1.00", total_refunded="1.00"))
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["result"] == "ignored"
+    assert plan_of(db, owner.id) == "pro"
+    assert sub_status(db, sub_id) == "ACTIVE"
+    assert fake_paypal.cancelled == []
+
+
+def test_r2_full_refund_ends_pro_cancels_the_subscription_and_applies_once(client, seed, configured, fake_paypal, caplog):
+    db = seed.db
+    owner = seed.user()
+    sub_id = paying_subscription(db, owner)
+    act_as(owner)
+    sale_id = f"SALE-{tag().upper()}"
+    sale_event_id = f"WH-{tag().upper()}"
+    assert post_event(client, sale_completed(sub_id, sale_id, event_id=sale_event_id)).json()["result"] == "applied"
+    refund = sale_refunded(sale_id, amount="9.00", total_refunded="9.00", create_time="2026-12-19T09:44:30.192Z")
+
+    with caplog.at_level("INFO"):
+        resp = post_event(client, refund)
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["result"] == "applied"
+    assert sub_status(db, sub_id) == "CANCELLED"
+    assert account_plan_and_limit(client) == ("free", FREE_LIMIT)
+    assert fake_paypal.cancelled == [cancel_path(sub_id)]
+    assert event_ids(db) == [sale_event_id, refund["id"]]
+    infos = [r.getMessage() for r in caplog.records if r.levelno == logging.INFO]
+    assert any(sub_id in line and sale_id in line for line in infos), infos
+
+    # The same event again: a replay is a duplicate, and PayPal is not called a second time.
+    again = post_event(client, refund)
+
+    assert again.status_code == 200, again.text
+    assert again.json()["result"] == "duplicate"
+    assert fake_paypal.cancelled == [cancel_path(sub_id)]
+    assert event_ids(db) == [sale_event_id, refund["id"]]
+
+
+def test_r3_second_partial_refund_whose_total_reaches_the_sale_ends_pro(client, seed, configured, fake_paypal):
+    """Two partial refunds: 1.00, then 8.00, which brings PayPal's total to the 9.00 of the sale."""
+    db = seed.db
+    owner = seed.user()
+    sub_id = paying_subscription(db, owner)
+    act_as(owner)
+    sale_id = f"SALE-{tag().upper()}"
+    assert post_event(client, sale_completed(sub_id, sale_id)).json()["result"] == "applied"
+    first = post_event(client, sale_refunded(sale_id, amount="1.00", total_refunded="1.00"))
+    assert first.json()["result"] == "ignored"
+
+    second = post_event(client, sale_refunded(sale_id, amount="8.00", total_refunded="9.00",
+                                              create_time="2026-12-19T09:44:30.192Z", refunded_at="2026-12-19T09:44:25Z"))
+
+    assert second.status_code == 200, second.text
+    assert second.json()["result"] == "applied"
+    assert sub_status(db, sub_id) == "CANCELLED"
+    assert account_plan_and_limit(client) == ("free", FREE_LIMIT)
+    assert fake_paypal.cancelled == [cancel_path(sub_id)]
+
+
+# --- R4 to R6: what is not a full refund of the current period, and the setting off ---
+
+def test_r4_full_refund_of_an_older_sale_changes_nothing(client, seed, configured, fake_paypal):
+    db = seed.db
+    owner = seed.user()
+    sub_id = paying_subscription(db, owner)
+    act_as(owner)
+    older, newer = f"SALE-{tag().upper()}", f"SALE-{tag().upper()}"
+    assert post_event(client, sale_completed(sub_id, older, create_time=SALE_EVENT_TIME, sale_at=SALE_TIME)) \
+        .json()["result"] == "applied"
+    later_sale = "2027-01-19T09:43:01Z"
+    assert post_event(client, sale_completed(sub_id, newer, create_time="2027-01-19T09:43:05.183Z",
+                                             sale_at=later_sale)).json()["result"] == "applied"
+
+    resp = post_event(client, sale_refunded(older, amount="9.00", total_refunded="9.00",
+                                            create_time="2027-01-19T10:00:00.000Z", refunded_at="2027-01-19T09:59:00Z"))
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["result"] == "ignored"
+    assert plan_of(db, owner.id) == "pro"
+    assert sub_status(db, sub_id) == "ACTIVE"
+    assert fake_paypal.cancelled == []
+    assert [sale["id"] for sale in sales_of(db, sub_id)] == [older, newer]
+
+
+def test_r5_refund_of_a_sale_not_on_record_is_ignored_with_a_warning(client, seed, configured, fake_paypal, caplog):
+    db = seed.db
+    owner = seed.user()
+    sub_id = paying_subscription(db, owner)
+    act_as(owner)
+    unknown_sale = f"SALE-{tag().upper()}"
+
+    with caplog.at_level("WARNING"):
+        resp = post_event(client, sale_refunded(unknown_sale, amount="9.00", total_refunded="9.00"))
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["result"] == "ignored"
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1 and unknown_sale in warnings[0], warnings
+    assert plan_of(db, owner.id) == "pro"
+    assert sub_status(db, sub_id) == "ACTIVE"
+    assert fake_paypal.cancelled == []
+    assert sales_of(db, sub_id) == []
+
+
+def test_r6_with_the_setting_off_a_full_refund_changes_nothing(client, seed, configured, fake_paypal, monkeypatch):
+    db = seed.db
+    owner = seed.user()
+    sub_id = paying_subscription(db, owner)
+    act_as(owner)
+    sale_id = f"SALE-{tag().upper()}"
+    assert post_event(client, sale_completed(sub_id, sale_id)).json()["result"] == "applied"
+    monkeypatch.setattr(settings, "paypal_full_refund_ends_pro", "false")
+
+    resp = post_event(client, sale_refunded(sale_id, amount="9.00", total_refunded="9.00"))
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["result"] == "ignored"
+    assert plan_of(db, owner.id) == "pro"
+    assert sub_status(db, sub_id) == "ACTIVE"
+    assert fake_paypal.cancelled == []
+
+
+def test_r7_a_refund_that_ends_pro_keeps_every_share_readable_and_refuses_new_uploads(
+    client, seed, configured, fake_paypal,
+):
+    db = seed.db
+    owner = seed.user()
+    sub_id = paying_subscription(db, owner)
+    body = "<h1>a file well over the free plan</h1>"
+    share = seed.share(owner, body=body)
+    db.table("shares").update({"file_size": 1_500_000_000}).eq("id", share["id"]).execute()
+    act_as(owner)
+    sale_id = f"SALE-{tag().upper()}"
+    assert post_event(client, sale_completed(sub_id, sale_id)).json()["result"] == "applied"
+    before = client.get("/api/account").json()
+    assert (before["plan"], before["storage_limit_bytes"], before["storage_used_bytes"]) == (
+        "pro", PRO_LIMIT, 1_500_000_000,
+    )
+
+    resp = post_event(client, sale_refunded(sale_id, amount="9.00", total_refunded="9.00"))
+
+    assert resp.json()["result"] == "applied"
+    # The share row and its object are untouched.
+    row = db.table("shares").select("file_size, storage_path").eq("id", share["id"]).execute().data[0]
+    assert row["file_size"] == 1_500_000_000
+    assert db.storage.from_("html-files").download(share["storage_path"]) == body.encode()
+    content = client.get(f"/api/shares/{share['slug']}/content", headers=unique_ip())
+    assert content.status_code == 200, content.text
+    assert content.json()["content"] == body
+    # The account is Free, over the limit, and everything still counts.
+    after = client.get("/api/account").json()
+    assert (after["plan"], after["storage_limit_bytes"], after["storage_used_bytes"]) == (
+        "free", FREE_LIMIT, 1_500_000_000,
+    )
+    # Each new upload is refused and stores nothing.
+    shares_before, used_before = _share_count(db, owner.id), used_of(db, owner.id)
+    refused = client.post("/api/publish", json={"content": "<h1>new</h1>"}, headers=unique_ip())
+
+    assert refused.status_code == 413, refused.text
+    assert refused.json()["detail"]["code"] == "storage_limit"
+    assert _share_count(db, owner.id) == shares_before
+    assert used_of(db, owner.id) == used_before
+
+
+def test_r9_setup_subscribes_the_refund_and_reversal_events_and_corrects_a_webhook_that_lacks_them(
+    configured, monkeypatch, fake_paypal,
+):
+    for name in ("paypal_product_id", "paypal_plan_monthly_id", "paypal_plan_yearly_id"):
+        monkeypatch.setattr(settings, name, "")
+    older = [t for t in PROCESSED_EVENT_TYPES if t not in ("PAYMENT.SALE.REFUNDED", "PAYMENT.SALE.REVERSED")]
+    fake_paypal.webhooks["WEBHOOK-OLDER"] = {
+        "id": "WEBHOOK-OLDER", "url": SETUP_URL, "event_types": [{"name": t} for t in older],
+    }
+    monkeypatch.setattr(settings, "paypal_webhook_id", "WEBHOOK-OLDER")
+
+    assert run_setup("--webhook-url", SETUP_URL) == 0
+
+    names = [e["name"] for e in fake_paypal.webhooks["WEBHOOK-OLDER"]["event_types"]]
+    assert names == list(PROCESSED_EVENT_TYPES)
+    assert "PAYMENT.SALE.REFUNDED" in names and "PAYMENT.SALE.REVERSED" in names
+    assert fake_paypal.patches == [
+        {"id": "WEBHOOK-OLDER", "ops": [{"op": "replace", "path": "/event_types",
+                                          "value": [{"name": t} for t in PROCESSED_EVENT_TYPES]}]},
+    ]
+
+
+# --- R10: no payer data and no refund body in a table or a log line ---
+
+def test_r10_no_payer_data_and_no_refund_body_reaches_a_table_or_a_log(client, seed, configured, fake_paypal, caplog):
+    db = seed.db
+    owner = seed.user()
+    sub_id = paying_subscription(db, owner)
+    act_as(owner)
+    sale_id, refund_id = f"SALE-{tag().upper()}", f"REFUND-{tag().upper()}"
+    sale = sale_completed(sub_id, sale_id)
+    sale["resource"]["payer"] = {"email_address": f"buyer-{tag()}@example.com", "payer_id": "PAYERFAKE9"}
+    canary_invoice = f"INV-{tag().upper()}"
+    sale["resource"]["invoice_number"] = canary_invoice
+    refund = sale_refunded(sale_id, refund_id=refund_id, amount="9.00", total_refunded="9.00")
+    refund["resource"]["invoice_number"] = canary_invoice
+    refund["resource"]["note"] = "buyer-personal@example.com"
+
+    with caplog.at_level("DEBUG"):
+        assert post_event(client, sale).json()["result"] == "applied"
+        assert post_event(client, refund).json()["result"] == "applied"
+
+    assert sub_status(db, sub_id) == "CANCELLED"
+    payer_or_body = ("buyer-personal@example.com", "PAYERFAKE9", canary_invoice, "total_refunded_amount",
+                     "refund_to_payer", "refund_reason_code", "REFUND\"")
+    assert _db_text_hits(list(payer_or_body)) == []
+    log_text = _all_log_text(caplog)
+    for needle in (*payer_or_body, "transaction_fee", "INSTANT_TRANSFER"):
+        assert needle not in log_text, needle
+    # What the log does hold: the ids.
+    assert sale_id in log_text and sub_id in log_text
+
+
+# --- R11 to R15: a reversal is handled like a full refund of that sale ---
+
+def test_r11_reversal_of_the_newest_sale_of_a_live_subscription_ends_pro_and_applies_once(
+    client, seed, configured, fake_paypal, caplog,
+):
+    db = seed.db
+    owner = seed.user()
+    sub_id = paying_subscription(db, owner)
+    act_as(owner)
+    sale_id = f"SALE-{tag().upper()}"
+    assert post_event(client, sale_completed(sub_id, sale_id)).json()["result"] == "applied"
+    event = sale_reversed(sale_id)
+
+    with caplog.at_level("INFO"):
+        resp = post_event(client, event)
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["result"] == "applied"
+    assert sub_status(db, sub_id) == "CANCELLED"
+    assert account_plan_and_limit(client) == ("free", FREE_LIMIT)
+    assert fake_paypal.cancelled == [cancel_path(sub_id)]
+    infos = [r.getMessage() for r in caplog.records if r.levelno == logging.INFO]
+    assert any(sub_id in line and sale_id in line for line in infos), infos
+
+    again = post_event(client, event)
+
+    assert again.status_code == 200, again.text
+    assert again.json()["result"] == "duplicate"
+    assert fake_paypal.cancelled == [cancel_path(sub_id)]
+
+
+def test_r12_reversal_of_an_older_sale_changes_nothing(client, seed, configured, fake_paypal):
+    db = seed.db
+    owner = seed.user()
+    sub_id = paying_subscription(db, owner)
+    act_as(owner)
+    older, newer = f"SALE-{tag().upper()}", f"SALE-{tag().upper()}"
+    assert post_event(client, sale_completed(sub_id, older)).json()["result"] == "applied"
+    assert post_event(client, sale_completed(sub_id, newer, create_time="2027-01-19T09:43:05.183Z",
+                                             sale_at="2027-01-19T09:43:01Z")).json()["result"] == "applied"
+
+    resp = post_event(client, sale_reversed(older, create_time="2027-01-19T10:00:00.000Z"))
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["result"] == "ignored"
+    assert plan_of(db, owner.id) == "pro"
+    assert sub_status(db, sub_id) == "ACTIVE"
+    assert fake_paypal.cancelled == []
+
+
+def test_r13_with_the_setting_off_a_reversal_changes_nothing(client, seed, configured, fake_paypal, monkeypatch):
+    db = seed.db
+    owner = seed.user()
+    sub_id = paying_subscription(db, owner)
+    act_as(owner)
+    sale_id = f"SALE-{tag().upper()}"
+    assert post_event(client, sale_completed(sub_id, sale_id)).json()["result"] == "applied"
+    monkeypatch.setattr(settings, "paypal_full_refund_ends_pro", "false")
+
+    resp = post_event(client, sale_reversed(sale_id))
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["result"] == "ignored"
+    assert plan_of(db, owner.id) == "pro"
+    assert sub_status(db, sub_id) == "ACTIVE"
+    assert fake_paypal.cancelled == []
+
+
+def test_r14_reversal_of_a_sale_not_on_record_that_cannot_be_recorded_is_ignored_with_a_warning(
+    client, seed, configured, fake_paypal, caplog,
+):
+    db = seed.db
+    owner = seed.user()
+    sub_id = paying_subscription(db, owner)
+    act_as(owner)
+    unknown_sale = f"SALE-{tag().upper()}"
+
+    with caplog.at_level("WARNING"):
+        resp = post_event(client, sale_reversed(unknown_sale))
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["result"] == "ignored"
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1 and unknown_sale in warnings[0], warnings
+    assert plan_of(db, owner.id) == "pro"
+    assert sub_status(db, sub_id) == "ACTIVE"
+    assert fake_paypal.cancelled == []
+    assert sales_of(db, sub_id) == []
+
+
+def test_a_reversal_of_a_sale_not_on_record_is_recorded_from_the_event(client, seed, configured, fake_paypal):
+    """The event carries billing_agreement_id and an amount: the sale is put on record from it."""
+    db = seed.db
+    owner = seed.user()
+    sub_id = paying_subscription(db, owner)
+    act_as(owner)
+    sale_id = f"SALE-{tag().upper()}"
+
+    resp = post_event(client, sale_reversed(sale_id, sub_id=sub_id))
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["result"] == "applied"
+    assert [sale["id"] for sale in sales_of(db, sub_id)] == [sale_id]
+    assert sub_status(db, sub_id) == "CANCELLED"
+    assert fake_paypal.cancelled == [cancel_path(sub_id)]
+
+
+def test_r15_a_new_webhook_is_subscribed_to_the_reversal_and_the_refund_events(configured, monkeypatch, fake_paypal):
+    for name in ("paypal_product_id", "paypal_plan_monthly_id", "paypal_plan_yearly_id", "paypal_webhook_id"):
+        monkeypatch.setattr(settings, name, "")
+
+    assert run_setup("--webhook-url", SETUP_URL) == 0
+
+    names = [e["name"] for e in next(iter(fake_paypal.webhooks.values()))["event_types"]]
+    assert "PAYMENT.SALE.REFUNDED" in names
+    assert "PAYMENT.SALE.REVERSED" in names

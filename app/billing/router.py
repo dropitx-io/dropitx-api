@@ -355,6 +355,12 @@ async def _process_event(event: dict) -> str:
 
     resource = event.get("resource")
     resource = resource if isinstance(resource, dict) else {}
+    if event_type == "PAYMENT.SALE.REFUNDED":
+        return await _refunded(event, event_id, resource)
+    if event_type == "PAYMENT.SALE.REVERSED":
+        # The resource is the sale: when it is not on record yet, the event puts it there.
+        await _record_sale(event_id, resource)
+        return await _reversed(event, event_id, resource)
     if event_type == "PAYMENT.SALE.COMPLETED":
         # The resource is the sale: it names the subscription it paid for.
         await _record_sale(event_id, resource)
@@ -397,6 +403,141 @@ async def _process_event(event: dict) -> str:
     else:
         logger.info("PayPal event %s (%s) for subscription %s: %s",
                     event_id, event_type, subscription_id, result)
+    return result
+
+
+async def _sale(sale_id: str) -> dict | None:
+    """The sale on record with that id, or None."""
+    rows = await asyncio.to_thread(
+        lambda: get_admin_client().table("paypal_sales").select("id, subscription_id, amount_value")
+        .eq("id", sale_id).limit(1).execute()
+    )
+    return (rows.data or [None])[0]
+
+
+async def _event_on_record(event_id: str | None) -> bool:
+    """True when apply_paypal_event recorded that event before: a replay of it is a duplicate."""
+    if not _is_id(event_id):
+        return False
+    rows = await asyncio.to_thread(
+        lambda: get_admin_client().table("paypal_webhook_events").select("id").eq("id", event_id).limit(1).execute()
+    )
+    return bool(rows.data)
+
+
+async def _newest_sale(subscription_id: str) -> dict | None:
+    """The newest sale on record for the subscription, by the time of the sale and then by the time it was recorded."""
+    rows = await asyncio.to_thread(
+        lambda: get_admin_client().table("paypal_sales").select("id, sale_at, created_at")
+        .eq("subscription_id", subscription_id).execute()
+    )
+    return max(rows.data or [], key=lambda sale: (_as_time(sale.get("sale_at")), _as_time(sale.get("created_at"))), default=None)
+
+
+async def _subscription_status(subscription_id: str) -> str | None:
+    rows = await asyncio.to_thread(
+        lambda: get_admin_client().table("paypal_subscriptions").select("status")
+        .eq("id", subscription_id).limit(1).execute()
+    )
+    return (rows.data or [{}])[0].get("status")
+
+
+def _as_time(value) -> datetime:
+    """A time the database gave (a datetime, or its text), or the earliest one when it is missing."""
+    if isinstance(value, datetime):
+        return value
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return datetime.min.replace(tzinfo=timezone.utc)
+
+
+async def _refunded(event: dict, event_id: str | None, resource: dict) -> str:
+    """PAYMENT.SALE.REFUNDED: the resource is the refund. It names the sale and
+    says how much of that sale PayPal refunded so far. A refund of a sale that
+    is not on record is ignored with one warning."""
+    sale_id = resource.get("sale_id")
+    refunded = _money(_field(resource, "total_refunded_amount", "value"))
+    if not _is_id(sale_id) or refunded is None:
+        logger.warning("PayPal event %s (PAYMENT.SALE.REFUNDED) has no usable sale id or refunded total; ignored", event_id)
+        return "ignored"
+    sale = await _sale(sale_id)
+    if sale is None:
+        logger.warning("PayPal refund %s names sale %s, which is not on record; ignored",
+                       resource.get("id") if _is_id(resource.get("id")) else "without an id", sale_id)
+        return "ignored"
+    return await _close_for_sale(event, event_id, sale, refunded >= Decimal(str(sale["amount_value"])))
+
+
+async def _reversed(event: dict, event_id: str | None, resource: dict) -> str:
+    """PAYMENT.SALE.REVERSED: the resource is the sale, as PayPal's payments
+    v1 API documents it. A reversal is handled like a full refund of the sale."""
+    sale_id = resource.get("id")
+    sale = await _sale(sale_id) if _is_id(sale_id) else None
+    if sale is None:
+        logger.warning("PayPal reversal %s names sale %s, which is not on record and could not be recorded from the event; ignored",
+                       event_id, sale_id)
+        return "ignored"
+    return await _close_for_sale(event, event_id, sale, True)
+
+
+def _field(resource: dict, name: str, key: str):
+    value = resource.get(name)
+    return value.get(key) if isinstance(value, dict) else None
+
+
+async def _close_for_sale(event: dict, event_id: str | None, sale: dict, whole: bool) -> str:
+    """The one decision a refund and a reversal share. `sale` was paid back
+    whole (`whole`), and it is the newest sale of a live subscription: the
+    subscription is closed with this event itself, as CANCELLED with the
+    event's id and create_time. The account is back on Free in the same
+    transaction, and a replay is a duplicate. Then the subscription is
+    cancelled at PayPal, best effort, so that PayPal does not bill it again.
+    A replay of the event answers `duplicate`. Anything else answers
+    `ignored` and changes nothing. No data is touched:
+    an account over the Free limit is read-only for new uploads, as after any
+    downgrade."""
+    subscription_id = sale["subscription_id"]
+    if not whole:
+        logger.info("PayPal event %s: sale %s was paid back in part only; nothing changes", event_id, sale["id"])
+        return "ignored"
+    if not settings.full_refund_ends_pro:
+        logger.info("PayPal event %s: sale %s was paid back whole, and PAYPAL_FULL_REFUND_ENDS_PRO is off; nothing changes",
+                    event_id, sale["id"])
+        return "ignored"
+    if await _event_on_record(event_id):
+        # A replay: the subscription was closed with this very event before.
+        logger.info("PayPal event %s was applied before: duplicate", event_id)
+        return "duplicate"
+    newest = await _newest_sale(subscription_id)
+    status = await _subscription_status(subscription_id)
+    if newest is None or newest["id"] != sale["id"] or status not in LIVE_STATUSES:
+        logger.info("PayPal event %s: sale %s is not the newest sale of a live subscription; nothing changes",
+                    event_id, sale["id"])
+        return "ignored"
+    applied = await asyncio.to_thread(
+        lambda: get_admin_client().rpc("apply_paypal_event", {
+            "p_event_id": event_id,
+            "p_event_type": event.get("event_type"),
+            "p_subscription_id": subscription_id,
+            "p_status": "CANCELLED",
+            "p_event_time": _event_time(event.get("create_time")),
+        }).execute()
+    )
+    result = applied.data
+    if result != "applied":
+        logger.info("PayPal event %s (%s) for subscription %s: %s",
+                    event_id, event.get("event_type"), subscription_id, result)
+        return result
+    try:
+        await paypal.cancel_subscription(subscription_id)
+    except PayPalError:
+        pass  # already logged with its status and debug id; the row is closed anyway
+    logger.info(
+        "Subscription %s is closed after event %s: its newest sale %s was paid back whole. "
+        "The account is back on Free, and no data is touched",
+        subscription_id, event_id, sale["id"],
+    )
     return result
 
 
