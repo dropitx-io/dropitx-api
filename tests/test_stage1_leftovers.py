@@ -170,14 +170,16 @@ def test_a3_strict_read_failure_removes_nothing_and_the_retry_completes(
     slug = publish_page(client, seed, owner, content)
     row = row_of(seed, slug)
 
-    original_download = StorageBucket.download
+    original_iter_chunks = StorageBucket.iter_chunks
 
-    def download_boom_for_page(self, path):
+    def iter_chunks_boom_for_page(self, path, chunk_size):
         if path == row["storage_path"]:
             raise RuntimeError("storage exploded")
-        return original_download(self, path)
+        return original_iter_chunks(self, path, chunk_size)
 
-    monkeypatch.setattr(StorageBucket, "download", download_boom_for_page)
+    monkeypatch.setattr(
+        StorageBucket, "iter_chunks", iter_chunks_boom_for_page, raising=False
+    )
     container, dek = make_container(canary=f"{PAGE_CANARY}-a3")
     first = _encrypt_slug(client, slug, container, dek)
     monkeypatch.undo()
@@ -1467,15 +1469,24 @@ def test_r6_an_encrypted_rows_removals_download_nothing(client, seed, monkeypatc
     act_as(owner)
 
     downloads: list[str] = []
+    streamed: list[str] = []
     from core.db import StorageBucket
 
     original_download = StorageBucket.download
+    original_iter_chunks = getattr(StorageBucket, "iter_chunks", None)
 
     def download_counting(self, path):
         downloads.append(path)
         return original_download(self, path)
 
+    def iter_chunks_counting(self, path, chunk_size):
+        streamed.append(path)
+        return original_iter_chunks(self, path, chunk_size)
+
     monkeypatch.setattr(StorageBucket, "download", download_counting)
+    monkeypatch.setattr(
+        StorageBucket, "iter_chunks", iter_chunks_counting, raising=False
+    )
 
     # delete of an encrypted share
     container, dek = make_container(canary=f"{PAGE_CANARY}-r6a")
@@ -1495,7 +1506,7 @@ def test_r6_an_encrypted_rows_removals_download_nothing(client, seed, monkeypatc
     )
     assert deleted.status_code in (200, 204), deleted.text
     assert seed.db.table("shares").select("id").eq("id", enc1["id"]).execute().data == []
-    assert downloads == [], downloads
+    assert downloads == [] and streamed == [], (downloads, streamed)
 
     # burn of an encrypted share
     container, dek = make_container(canary=f"{PAGE_CANARY}-r6b")
@@ -1513,7 +1524,7 @@ def test_r6_an_encrypted_rows_removals_download_nothing(client, seed, monkeypatc
     )
     assert burned.status_code == 200, burned.text
     assert row_of(seed, enc2["slug"])["burned"] is True
-    assert downloads == [], downloads
+    assert downloads == [] and streamed == [], (downloads, streamed)
 
     # expired read of an encrypted share
     container, dek = make_container(canary=f"{PAGE_CANARY}-r6c")
@@ -1531,7 +1542,7 @@ def test_r6_an_encrypted_rows_removals_download_nothing(client, seed, monkeypatc
     read = client.get(f"/api/shares/{enc3['slug']}/content", headers=unique_ip())
     assert read.status_code == 410, read.text
     assert seed.db.table("shares").select("id").eq("id", enc3["id"]).execute().data == []
-    assert downloads == [], downloads
+    assert downloads == [] and streamed == [], (downloads, streamed)
 
 
 def test_r8_shares_sharing_one_timestamp_keep_the_image(client, seed, caplog):
@@ -1608,14 +1619,16 @@ def test_r9_the_restores_strict_read_failure_answers_the_retryable_detail(
     row_before = row_of(seed, slug)
     page_object = row_before["storage_path"]
 
-    original_download = StorageBucket.download
+    original_iter_chunks = StorageBucket.iter_chunks
 
-    def download_boom_for_page(self, path):
+    def iter_chunks_boom_for_page(self, path, chunk_size):
         if path == page_object:
             raise RuntimeError("storage exploded")
-        return original_download(self, path)
+        return original_iter_chunks(self, path, chunk_size)
 
-    monkeypatch.setattr(StorageBucket, "download", download_boom_for_page)
+    monkeypatch.setattr(
+        StorageBucket, "iter_chunks", iter_chunks_boom_for_page, raising=False
+    )
     enc_versions = (
         seed.db.table("share_versions").select("version_num")
         .eq("share_slug", slug)

@@ -809,6 +809,29 @@ class StorageBucket:
         resp = self._client().get_object(Bucket=self._bucket, Key=path)
         return resp["Body"].read()
 
+    def iter_chunks(self, path: str, chunk_size: int):
+        """Stream the object as chunks of at most `chunk_size` bytes.
+
+        Built on get_object + Body.iter_chunks so a caller never holds the
+        whole object in memory. A missing key raises the same ClientError
+        download raises — it comes from get_object, before anything is
+        yielded. Every chunk holds at most `chunk_size` bytes; the last one
+        may be shorter; an empty object yields nothing. The body is closed
+        when the generator ends, when it is closed early, and when the
+        stream raises; a caller that stops before the end must close the
+        generator (contextlib.closing, or .close() in a finally).
+        download() stays for its whole-read callers.
+        """
+        resp = self._client().get_object(Bucket=self._bucket, Key=path)
+        body = resp["Body"]
+        try:
+            for chunk in body.iter_chunks(chunk_size=chunk_size):
+                if not chunk:
+                    continue
+                yield chunk
+        finally:
+            body.close()
+
     def remove(self, paths: list[str]):
         objs = [{"Key": p} for p in paths]
         resp = self._client().delete_objects(
