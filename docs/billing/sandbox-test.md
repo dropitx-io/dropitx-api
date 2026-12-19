@@ -121,7 +121,10 @@ The sandbox has no button and no API call that sends
 
 - PayPal retries a failed delivery up to 25 times over 3 days. The webhook
   answers `503` when PayPal cannot be reached, and `400` when the signature
-  check fails. Neither stores anything.
+  check fails. It also answers `503` with the code `webhook_busy` when more
+  than `PAYPAL_WEBHOOK_POSTS_PER_MINUTE` posts arrive in a minute from all
+  addresses together; the event is not read, and PayPal sends it again.
+  None of these stores anything.
 - The Dashboard's Webhooks Events page lists the events PayPal sent to the app.
 - Events sent from the Dashboard's simulator cannot pass the signature check.
   PayPal documents that the postback check is not supported for mock events.

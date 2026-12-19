@@ -11,6 +11,10 @@ for users: without the live keys the API answers "billing not available".
   origin directly can pick the address of each request. The router in
   `phuongddx/vps192-k8s-config` must allow `api.dropitx.site` from
   Cloudflare's IP ranges only.
+- A rate-limit rule at Cloudflare on the webhook path `/api/webhooks/paypal`.
+  The webhook ceiling over all addresses is no wall against a flood: five
+  addresses at 120 posts a minute fill it, and real events answer
+  `503 webhook_busy` for as long as the flood lasts.
 - The billing hardening that follows PR #41 is merged and deployed.
 - `infra/init/11_paypal_billing.sql` is applied again by hand to the live
   database after that (step 5). The file now takes the right of PUBLIC to
@@ -40,27 +44,33 @@ A command line is saved in the shell history, so the live keys do not go on
 one. There are two ways to keep them out.
 
 With 1Password. Put the keys in an item, and give `op run` a file that holds
-references to them, so the file holds no secret either:
+references to them, so the file holds no secret either. The file lives in your
+configuration folder, outside the checkout, so a `git add -A` cannot stage it:
 
 ```bash
-cat > paypal-live.env <<'EOF'
+LIVE_ENV="${XDG_CONFIG_HOME:-$HOME/.config}/dropitx/paypal-live.env"
+mkdir -p "$(dirname "$LIVE_ENV")"
+(umask 077; cat > "$LIVE_ENV") <<'EOF'
 PAYPAL_ENV=live
 PAYPAL_ALLOW_LIVE=true
 PAYPAL_CLIENT_ID=op://<vault>/<item>/<field of the client id>
 PAYPAL_CLIENT_SECRET=op://<vault>/<item>/<field of the secret>
 EOF
-op run --env-file=./paypal-live.env -- \
+op run --env-file="$LIVE_ENV" -- \
 python -m app.billing.setup --webhook-url https://api.dropitx.site/api/webhooks/paypal
 ```
 
 Without 1Password. Write the same lines, with the real values, into a file
-that only you can read. Load it into a shell you close afterwards, and
-remove the file before you go on:
+that only you can read, in your configuration folder, outside the checkout.
+Load it into a shell you close afterwards, and remove the file before you go
+on:
 
 ```bash
-(umask 077; cat > paypal-live.env)    # paste the lines, then press Ctrl-D
-set -a; . ./paypal-live.env; set +a
-rm paypal-live.env
+LIVE_ENV="${XDG_CONFIG_HOME:-$HOME/.config}/dropitx/paypal-live.env"
+mkdir -p "$(dirname "$LIVE_ENV")"
+(umask 077; cat > "$LIVE_ENV")    # paste the lines, then press Ctrl-D
+set -a; . "$LIVE_ENV"; set +a
+rm "$LIVE_ENV"
 python -m app.billing.setup --webhook-url https://api.dropitx.site/api/webhooks/paypal
 ```
 
@@ -116,7 +126,14 @@ is only a copy kept beside the other patches, so use the `infra/init` file.
 It is safe to run more than once. It adds three tables and one function.
 On a database that has them already, it replaces the function with the
 file's version and takes the right of PUBLIC to execute it away, and
-changes nothing else.
+changes nothing else. Apply it as the database role the API connects with
+(it keeps the right to call `apply_paypal_event`), or grant that role
+EXECUTE afterwards. As that role, this must answer `t`:
+
+```sql
+SELECT has_function_privilege(current_user,
+  'apply_paypal_event(text,text,text,text,timestamptz)', 'EXECUTE');
+```
 
 ## 6. Merge the promotion PR
 

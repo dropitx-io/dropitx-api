@@ -2,6 +2,7 @@ __pycache__/
 *.pyc
 .env
 .env.local
+/paypal-live.env
 .venv/
 *.egg-info/
 dist/
