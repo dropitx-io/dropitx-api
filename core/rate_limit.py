@@ -153,3 +153,19 @@ def check_vault_write_rate_limit(user_id: str) -> RateLimitResult:
         window_secs=60,
         fail_open=True,
     )
+
+
+# Subscription checkouts (POST /api/billing/subscriptions) per user.
+BILLING_CREATES_PER_MINUTE = 5
+
+
+def check_billing_create_rate_limit(user_id: str) -> RateLimitResult:
+    """5 subscription checkouts per minute per user (the bucket is the account:
+    each checkout starts a subscription at PayPal). Fail-open: the checkout
+    needs the database right after, so an outage refuses it there anyway."""
+    return _check_rpc(
+        f"billing-create:{user_id}",
+        max_attempts=BILLING_CREATES_PER_MINUTE,
+        window_secs=60,
+        fail_open=True,
+    )
