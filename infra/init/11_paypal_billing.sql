@@ -21,7 +21,8 @@
 -- CANCELLED, EXPIRED. A row in the first three is a live subscription: the
 -- partial unique index allows one per account. last_event_at is the create_time
 -- of the newest event applied, so events apply in the order PayPal created
--- them. A user row takes its subscriptions with it (ON DELETE CASCADE).
+-- them, and it never goes back. A user row takes its subscriptions with it (ON DELETE
+-- CASCADE).
 CREATE TABLE IF NOT EXISTS paypal_subscriptions (
     id TEXT PRIMARY KEY,
     user_id TEXT NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
@@ -86,7 +87,9 @@ CREATE INDEX IF NOT EXISTS idx_paypal_sales_subscription_id ON paypal_sales(subs
 -- duplicate  the event id is already recorded: a replay, nothing changes
 -- unknown    no subscription row has that id: nothing changes
 -- stale      p_event_time is earlier than last_event_at: acknowledged, not applied
---            (equal times apply)
+--            (equal times apply). Never for PAYMENT.SALE.REFUNDED and
+--            PAYMENT.SALE.REVERSED: those close the subscription whatever event was
+--            applied before, and the row's clock does not go back for them
 -- blocked    making this row live would give the account two live subscriptions
 -- applied    the status is set. For ACTIVE, SUSPENDED, CANCELLED and EXPIRED
 --            the account's plan is written again from the account's rows: pro
@@ -95,7 +98,9 @@ CREATE INDEX IF NOT EXISTS idx_paypal_sales_subscription_id ON paypal_sales(subs
 --            Free while a newer subscription is still ACTIVE. APPROVAL_PENDING
 --            and APPROVED change no plan
 -- The whole change runs in the caller's transaction. The row is locked for it,
--- so two events on one subscription apply one after the other.
+-- so two events on one subscription apply one after the other. The account is
+-- locked too, from the moment its id is known: two events on two
+-- subscriptions of one account apply one after the other as well.
 CREATE OR REPLACE FUNCTION apply_paypal_event(
     p_event_id TEXT,
     p_event_type TEXT,
@@ -123,7 +128,17 @@ BEGIN
         RETURN 'unknown';
     END IF;
 
-    IF p_event_time IS NOT NULL AND (
+    -- One event at a time for an account, whatever subscription it is about. The plan
+    -- below is written from the account's rows. Without this lock a second event for
+    -- another subscription of the same account read those rows before the first event
+    -- committed, decided on what it read, and wrote the plan after it.
+    PERFORM pg_advisory_xact_lock(hashtext(v_user_id));
+
+    -- A full refund or a reversal closes the subscription whatever event was applied
+    -- before it: the caller read the sale (the newest of a live subscription), so the
+    -- order of events does not decide for those two.
+    IF p_event_type NOT IN ('PAYMENT.SALE.REFUNDED', 'PAYMENT.SALE.REVERSED')
+       AND p_event_time IS NOT NULL AND (
         SELECT last_event_at FROM paypal_subscriptions WHERE id = p_subscription_id
     ) > p_event_time THEN
         RETURN 'stale';
@@ -132,7 +147,13 @@ BEGIN
     BEGIN
         UPDATE paypal_subscriptions
         SET status = p_status,
-            last_event_at = COALESCE(p_event_time, last_event_at)
+            -- The row's clock never goes back: a refund applied after a newer event
+            -- leaves last_event_at where that event put it.
+            last_event_at = CASE
+                WHEN p_event_time IS NULL THEN last_event_at
+                WHEN last_event_at IS NULL THEN p_event_time
+                ELSE GREATEST(last_event_at, p_event_time)
+            END
         WHERE id = p_subscription_id;
     EXCEPTION WHEN unique_violation THEN
         RETURN 'blocked';
@@ -153,3 +174,8 @@ BEGIN
     RETURN 'applied';
 END;
 $$ LANGUAGE plpgsql;
+
+-- Only the owner may call it, and a role the owner grants it to. By default every
+-- function can be executed by PUBLIC; the tables give PUBLIC nothing, so the function
+-- failed at its first statement for such a role, but that is one wall, not two.
+REVOKE ALL ON FUNCTION apply_paypal_event(TEXT, TEXT, TEXT, TEXT, TIMESTAMPTZ) FROM PUBLIC;

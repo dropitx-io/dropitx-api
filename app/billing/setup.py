@@ -109,8 +109,13 @@ async def main(argv: list[str] | None = None) -> int:
         # What was obtained before the failure goes out first, as env lines: a second run reuses them.
         _print_ids(product_id, plan_ids, webhook_id)
         # The status and PayPal's debug id only: never a body, never the secret.
-        why = ("PayPal's answer had no id" if isinstance(exc, PayPalMissingId)
-               else f"PayPal call failed (HTTP {exc.status_code}, debug_id {exc.debug_id})")
+        if isinstance(exc, PayPalMissingId):
+            why = "PayPal's answer had no id"
+        elif exc.status_code is None:
+            # A network failure has no status: PayPal did not answer.
+            why = "PayPal did not answer"
+        else:
+            why = f"PayPal call failed (HTTP {exc.status_code}, debug_id {exc.debug_id})"
         print(
             f"Setup stopped while {step}: {why}. Set the ids above in the environment "
             "and run again to go on from there.",

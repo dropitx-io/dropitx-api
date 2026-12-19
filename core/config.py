@@ -1,4 +1,6 @@
-from pydantic import model_validator
+import sys
+
+from pydantic import ValidationError, field_validator, model_validator
 from pydantic_settings import BaseSettings
 
 
@@ -33,9 +35,13 @@ class Settings(BaseSettings):
     paypal_plan_yearly_id: str = ""
     # The live lock: PAYPAL_ENV=live starts only when this is exactly `true`.
     paypal_allow_live: str = ""
-    # A full refund, or a reversal, of the current period ends Pro. Only the
-    # exact string `true` counts: anything else leaves those events without effect.
+    # A full refund, or a reversal, of the current period ends Pro. `true` or
+    # `false` only, and unset is `true`: any other value refuses to start.
     paypal_full_refund_ends_pro: str = "true"
+    # PayPal webhook posts from all addresses together in a minute. The address of a
+    # post can be picked by the caller when the origin answers without the proxy, so
+    # the limit per address is no ceiling.
+    paypal_webhook_posts_per_minute: int = 600
 
     model_config = {"env_file": ".env", "env_file_encoding": "utf-8", "extra": "ignore"}
 
@@ -50,10 +56,36 @@ class Settings(BaseSettings):
             raise ValueError("PAYPAL_ENV=live needs PAYPAL_ALLOW_LIVE=true")
         return self
 
+    # The refund rule is checked like the live lock, and on its field alone: an empty
+    # variable (a manifest's placeholder) means the default, and anything else used to
+    # start the app with the rule off, and nobody learned of it. A check on the field
+    # makes the start-up error show that value only, never the other settings.
+    @field_validator("paypal_full_refund_ends_pro", mode="before")
+    @classmethod
+    def _refund_rule_unset_is_on(cls, value):
+        return "true" if value == "" else value
+
+    @field_validator("paypal_full_refund_ends_pro")
+    @classmethod
+    def _refund_rule_is_true_or_false(cls, value):
+        if value not in ("true", "false"):
+            raise ValueError(f"PAYPAL_FULL_REFUND_ENDS_PRO must be 'true' or 'false', not {value!r}")
+        return value
+
+    # The webhook ceiling has the same guard: a value below 1 started the app and
+    # then answered 503 webhook_busy to almost every webhook, with nothing in the
+    # log but access lines (security review Low-2).
+    @field_validator("paypal_webhook_posts_per_minute")
+    @classmethod
+    def _webhook_ceiling_is_at_least_one(cls, value):
+        if value < 1:
+            raise ValueError(f"PAYPAL_WEBHOOK_POSTS_PER_MINUTE must be 1 or more, not {value}")
+        return value
+
     @property
     def full_refund_ends_pro(self) -> bool:
-        """PAYPAL_FULL_REFUND_ENDS_PRO, which counts only as the exact string `true`."""
-        return self.paypal_full_refund_ends_pro == "true"
+        """PAYPAL_FULL_REFUND_ENDS_PRO: on, unless it is exactly `false` (an empty value is unset, and unset is on)."""
+        return self.paypal_full_refund_ends_pro != "false"
 
     @property
     def cors_origins(self) -> list[str]:
@@ -62,4 +94,15 @@ class Settings(BaseSettings):
         return [o.strip() for o in self.allowed_origins.split(",") if o.strip()]
 
 
-settings = Settings()
+try:
+    settings = Settings()
+except ValidationError as refused:
+    # A refusal prints the messages only. Pydantic's own output shows part of its
+    # input, and for a check on the whole settings object that is every setting
+    # given: with live keys the client secret is the last one, and its last
+    # characters reached the console, here and in the setup command (QA m2,
+    # security review Low-4).
+    for error in refused.errors():
+        name = ".".join(str(part) for part in error["loc"])
+        print(f"{name}: {error['msg']}" if name else error["msg"], file=sys.stderr)
+    raise SystemExit(1) from None

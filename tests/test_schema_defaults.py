@@ -9,6 +9,7 @@ import asyncpg
 import pytest
 
 from core.supabase import get_admin_client
+from tests.test_vaults_sync import run_sql
 
 
 def _new_share(**fields) -> dict:
@@ -194,3 +195,13 @@ def test_an_account_cannot_hold_two_live_subscriptions(second):
         assert sorted(r["status"] for r in rows) == ["ACTIVE", "CANCELLED"]
     finally:
         db.table("auth.users").delete().eq("id", uid).execute()
+
+
+def test_public_cannot_execute_apply_paypal_event():
+    """Security review L-6. The function had the default ACL, which lets PUBLIC
+    execute it. Only its owner, and a role the owner grants it to, may now."""
+    function = "'apply_paypal_event(text,text,text,text,timestamptz)'"
+
+    assert run_sql(f"SELECT has_function_privilege('public', {function}, 'EXECUTE') AS may")[0]["may"] is False
+    # The owner still may: the API connects as the owner.
+    assert run_sql(f"SELECT has_function_privilege(current_user, {function}, 'EXECUTE') AS may")[0]["may"] is True

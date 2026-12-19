@@ -4,6 +4,23 @@ This is the checklist for turning Pro subscriptions on with real money. Do the
 [sandbox test](sandbox-test.md) first. Until step 6 is done, nothing changes
 for users: without the live keys the API answers "billing not available".
 
+## Before live keys
+
+- The cluster answers the origin only from Cloudflare. The API trusts the
+  `CF-Connecting-IP` header for its rate limits, so a caller that reaches the
+  origin directly can pick the address of each request. The router in
+  `phuongddx/vps192-k8s-config` must allow `api.dropitx.site` from
+  Cloudflare's IP ranges only.
+- A rate-limit rule at Cloudflare on the webhook path `/api/webhooks/paypal`.
+  The webhook ceiling over all addresses is no wall against a flood: five
+  addresses at 120 posts a minute fill it, and real events answer
+  `503 webhook_busy` for as long as the flood lasts.
+- The billing hardening that follows PR #41 is merged and deployed.
+- `infra/init/11_paypal_billing.sql` is applied again by hand to the live
+  database after that (step 5). The file now takes the right of PUBLIC to
+  execute `apply_paypal_event` away, locks the account inside the function,
+  and lets a full refund close a subscription whatever event came before it.
+
 ## 1. PayPal Business account
 
 1. Create a PayPal Business account, or use the one you have.
@@ -22,13 +39,44 @@ These are live keys. Keep them out of chat, tickets and git.
 
 ## 3. Create the product, the plans and the webhook
 
-Run this from a checkout of the API, with its Python environment active:
+Run this from a checkout of the API, with its Python environment active.
+A command line is saved in the shell history, so the live keys do not go on
+one. There are two ways to keep them out.
+
+With 1Password. Put the keys in an item, and give `op run` a file that holds
+references to them, so the file holds no secret either. The file lives in your
+configuration folder, outside the checkout, so a `git add -A` cannot stage it:
 
 ```bash
-PAYPAL_ENV=live PAYPAL_ALLOW_LIVE=true \
-PAYPAL_CLIENT_ID=<live client id> PAYPAL_CLIENT_SECRET=<live secret> \
+LIVE_ENV="${XDG_CONFIG_HOME:-$HOME/.config}/dropitx/paypal-live.env"
+mkdir -p "$(dirname "$LIVE_ENV")"
+(umask 077; cat > "$LIVE_ENV") <<'EOF'
+PAYPAL_ENV=live
+PAYPAL_ALLOW_LIVE=true
+PAYPAL_CLIENT_ID=op://<vault>/<item>/<field of the client id>
+PAYPAL_CLIENT_SECRET=op://<vault>/<item>/<field of the secret>
+EOF
+op run --env-file="$LIVE_ENV" -- \
 python -m app.billing.setup --webhook-url https://api.dropitx.site/api/webhooks/paypal
 ```
+
+Without 1Password. Write the same lines, with the real values, into a file
+that only you can read, in your configuration folder, outside the checkout.
+Load it into a shell you close afterwards, and remove the file before you go
+on:
+
+```bash
+LIVE_ENV="${XDG_CONFIG_HOME:-$HOME/.config}/dropitx/paypal-live.env"
+mkdir -p "$(dirname "$LIVE_ENV")"
+(umask 077; cat > "$LIVE_ENV")    # paste the lines, then press Ctrl-D
+set -a; . "$LIVE_ENV"; set +a
+rm "$LIVE_ENV"
+python -m app.billing.setup --webhook-url https://api.dropitx.site/api/webhooks/paypal
+```
+
+The command registers the webhook at the URL exactly as it is given. Read it
+once more before you run: a mistyped host would send every event, with the
+buyer's data in it, to another server.
 
 It prints four lines:
 
@@ -75,8 +123,17 @@ Before the first deploy that carries this code, apply
 `infra/init/11_paypal_billing.sql` to the live database by hand. The live
 database is not rebuilt from `infra/init`. `migrations/013_paypal_billing.sql`
 is only a copy kept beside the other patches, so use the `infra/init` file.
-It is safe to run more than once. It adds three tables and one function, and
-changes nothing else.
+It is safe to run more than once. It adds three tables and one function.
+On a database that has them already, it replaces the function with the
+file's version and takes the right of PUBLIC to execute it away, and
+changes nothing else. Apply it as the database role the API connects with
+(it keeps the right to call `apply_paypal_event`), or grant that role
+EXECUTE afterwards. As that role, this must answer `t`:
+
+```sql
+SELECT has_function_privilege(current_user,
+  'apply_paypal_event(text,text,text,text,timestamptz)', 'EXECUTE');
+```
 
 ## 6. Merge the promotion PR
 
@@ -105,12 +162,28 @@ refunded from here: the API only reads what PayPal then sends.
 - No data is ever deleted. An account over the Free limit stays readable and
   is read-only for new uploads, as after any downgrade.
 
-The setting is `PAYPAL_FULL_REFUND_ENDS_PRO`, default `true`. Only the exact
-string `true` counts. With any other value, refund and reversal events are
-answered `ignored` and nothing changes.
+The setting is `PAYPAL_FULL_REFUND_ENDS_PRO`, default `true`. It takes `true`
+or `false`; left empty it is `true`. With `false`, refund and reversal events
+are answered `ignored` and nothing changes. With any other value, such as
+`True` or a typo, the app refuses to start and names the setting and its value.
 
 After this deploy, run the setup command again (step 3): the webhook must
 get `PAYMENT.SALE.REFUNDED`, and the command corrects a webhook that lacks it.
+
+### When the log asks for a refund by hand
+
+The line names a subscription and says its first payment needs a refund by
+hand. It means PayPal made a subscription live that could not go live here,
+because its account already has a live one, and the API already cancelled it
+at PayPal. The line can appear twice for one subscription.
+
+What to do: open PayPal, find the sale of the subscription the line names,
+and refund that sale once. Nothing else is needed.
+
+A warning that a refund "names sale ..., which is not on record" means the
+refund arrived before PayPal's event for its sale. Find that sale in PayPal.
+If the refund was full, cancel its subscription by hand in PayPal: the
+`CANCELLED` event then ends Pro.
 
 **Reversals.** PayPal can take a sale back (a chargeback is one reason):
 `PAYMENT.SALE.REVERSED` is handled like a full refund of that sale, under

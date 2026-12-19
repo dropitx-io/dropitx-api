@@ -18,15 +18,21 @@ import asyncio
 import base64
 import json
 import logging
+import os
+import subprocess
+import sys
 import uuid
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from pathlib import Path
 
+import asyncpg
 import httpx
 import pytest
 from fastapi import HTTPException
 from pydantic import ValidationError
 
+from app.billing import router as billing_router
 from app.billing import setup
 from app.billing.config import PRO_PLANS, base_url, billing_configured, manage_url
 from app.billing.paypal import paypal as paypal_client
@@ -362,6 +368,8 @@ def empty_event_log():
     tests assert "nothing stored" exactly, and the table has no owner row to
     cascade from."""
     run_sql("DELETE FROM paypal_webhook_events")
+    # The ceiling of the webhook over all addresses together counts the posts of a minute: each test starts with it empty.
+    run_sql("DELETE FROM rate_limits WHERE key = 'webhook:all'")
     yield
     run_sql("DELETE FROM paypal_webhook_events")
 
@@ -1008,7 +1016,11 @@ def test_create_subscription_is_401_without_a_session_and_with_an_api_key(client
     assert seed.db.table("paypal_subscriptions").select("id").eq("user_id", owner.id).execute().data == []
 
 
-@pytest.mark.parametrize("payload", [{"period": "weekly"}, {"period": ""}, {}, {"period": 1}])
+@pytest.mark.parametrize("payload", [
+    {"period": "weekly"}, {"period": ""}, {}, {"period": 1},
+    # Security review L-2: a list or a dict is unhashable, and the lookup raised TypeError (a 500).
+    {"period": ["monthly"]}, {"period": {"name": "monthly"}},
+])
 def test_create_subscription_is_400_for_an_unknown_period(client, seed, configured, fake_paypal, payload):
     owner = seed.user()
     act_as(owner)
@@ -1828,11 +1840,69 @@ def test_r8_activated_first_then_a_sale_with_an_earlier_create_time_is_stale_and
     assert datetime.fromisoformat(str(sales[0]["sale_at"])) == datetime(2026, 12, 19, 9, 43, 1, tzinfo=timezone.utc)
 
 
-@pytest.mark.parametrize("value, ends", [("true", True), ("True", False), ("1", False), ("", False), ("yes", False)])
-def test_the_refund_setting_counts_only_the_exact_string_true(monkeypatch, value, ends):
+@pytest.mark.parametrize("value, ends", [("true", True), ("false", False), ("", True)])
+def test_the_refund_setting_is_true_or_false_and_unset_is_the_default(monkeypatch, value, ends):
+    """Security review L-4. A typo, or `True`, `1`, `yes`, used to start the app with the rule off and nobody learned of it. Now the app starts only with the setting unset, `true` or `false`; unset is the default, on."""
     monkeypatch.setattr(settings, "paypal_full_refund_ends_pro", value)
 
     assert settings.full_refund_ends_pro is ends
+    assert Settings(paypal_full_refund_ends_pro=value).full_refund_ends_pro is ends
+
+
+@pytest.mark.parametrize("value", ["True", "TRUE", "1", "yes", "on", "ture", "flase", "false "])
+def test_any_other_refund_setting_refuses_to_start_and_names_the_setting_and_its_value(value):
+    with pytest.raises(ValidationError) as refused:
+        Settings(paypal_full_refund_ends_pro=value)
+
+    errors = refused.value.errors()
+    assert len(errors) == 1
+    assert "PAYPAL_FULL_REFUND_ENDS_PRO" in errors[0]["msg"] and repr(value) in errors[0]["msg"]
+
+
+@pytest.mark.parametrize("value", ["0", "-5", 0, -5])
+def test_a_webhook_ceiling_below_one_refuses_to_start(value):
+    """Security review Low-2. A ceiling of 0 or less started the app and then answered `503 webhook_busy` to almost every webhook. The app refuses to start on a value below 1, like the refund setting does."""
+    with pytest.raises(ValidationError) as refused:
+        Settings(paypal_webhook_posts_per_minute=value)
+
+    errors = refused.value.errors()
+    assert len(errors) == 1
+    assert "PAYPAL_WEBHOOK_POSTS_PER_MINUTE" in errors[0]["msg"]
+
+
+@pytest.mark.parametrize("value", ["1", 600])
+def test_a_webhook_ceiling_of_one_or_more_starts(value):
+    assert Settings(paypal_webhook_posts_per_minute=value).paypal_webhook_posts_per_minute == int(value)
+
+
+CANARY_SECRET = "CANARY-SECRET-" + "ab12cd34" * 6 + "-TAIL-7c1b9e2d4f6a8b0c"
+
+
+@pytest.mark.parametrize("name, command", [
+    ("setup-command", [sys.executable, "-m", "app.billing.setup",
+                       "--webhook-url", "https://example.com/api/webhooks/paypal"]),
+    ("api-start", [sys.executable, "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", "0"]),
+])
+def test_a_live_lock_refusal_prints_no_part_of_the_secret(name, command):
+    """QA m2 and security review Low-4. The live lock and the PAYPAL_ENV check sat on the whole settings object, so pydantic's own output printed the end of its input dict, and with live keys the client secret is the last setting given: its last characters reached the console. The refusal prints the messages only."""
+    env = dict(os.environ)
+    env.pop("PAYPAL_ALLOW_LIVE", None)  # the lock missing
+    env.update({
+        "PAYPAL_ENV": "live",
+        "PAYPAL_CLIENT_ID": "CANARY-CLIENT-ID",
+        "PAYPAL_CLIENT_SECRET": CANARY_SECRET,
+    })
+    run = subprocess.run(command, capture_output=True, text=True,
+                         cwd=Path(__file__).resolve().parents[1], env=env, timeout=120)
+    out = run.stdout + run.stderr
+
+    assert run.returncode != 0, out
+    # The refusal happened, and says why.
+    assert "PAYPAL_ENV=live needs PAYPAL_ALLOW_LIVE=true" in out, out
+    # No part of the secret is in the output, and none of pydantic's input is either.
+    assert CANARY_SECRET not in out, out
+    assert CANARY_SECRET[-18:] not in out, out
+    assert "input_value" not in out, out
 
 
 # --- R1 to R3: a partial refund changes nothing; a full refund ends Pro ---
@@ -2184,3 +2254,252 @@ def test_r15_a_new_webhook_is_subscribed_to_the_reversal_and_the_refund_events(c
     names = [e["name"] for e in next(iter(fake_paypal.webhooks.values()))["event_types"]]
     assert "PAYMENT.SALE.REFUNDED" in names
     assert "PAYMENT.SALE.REVERSED" in names
+
+
+# ---------------------------------------------------------------------------
+# Hardening round (19 Dec 2026): what the security review and the QA report of
+# PR #41 left open. H1 and H2: a bad body is a 400, never a crash. H3: a full
+# refund or a reversal is never refused for the order of events. H6: the plan
+# is not written from rows another event is changing. H7: the webhook has one
+# ceiling over all addresses together.
+# ---------------------------------------------------------------------------
+
+NESTED = b"[" * 50_000 + b"]" * 50_000
+VERIFY_PATH = "/v1/notifications/verify-webhook-signature"
+
+
+def verify_calls(fake) -> int:
+    return sum(1 for r in fake.requests if r.url.path == VERIFY_PATH)
+
+
+# --- H1, H2: a bad body is a 400, never a crash ---
+
+def test_h1_webhook_body_nested_too_deeply_is_400_and_nothing_reaches_paypal(client, seed, configured, fake_paypal, caplog):
+    """Security review L-1. json.loads raises RecursionError on deep nesting, and only ValueError was caught: the anonymous route crashed, the caller got no clean answer, and a long traceback went to the log."""
+    db = seed.db
+    owner = seed.user()
+    with caplog.at_level("DEBUG"):
+        resp = post_webhook(client, NESTED, WH_HEADERS)
+
+    assert resp.status_code == 400, resp.text
+    assert resp.json()["detail"]["code"] == "invalid_json"
+    assert fake_paypal.requests == []
+    assert event_ids(db) == [] and plan_of(db, owner.id) == "free"
+    assert [r.getMessage() for r in caplog.records if r.exc_info] == []
+
+
+def test_h2_checkout_body_nested_too_deeply_is_400_and_nothing_reaches_paypal(client, seed, configured, fake_paypal):
+    """The same nesting in the body of the checkout: request.json() raises RecursionError there too."""
+    owner = seed.user()
+    act_as(owner)
+    body = b'{"period": "monthly", "x": ' + NESTED + b"}"
+
+    resp = client.post("/api/billing/subscriptions", content=body, headers={"content-type": "application/json"})
+
+    assert resp.status_code == 400, resp.text
+    assert resp.json()["detail"]["code"] == "unknown_period"
+    assert fake_paypal.requests == []
+
+
+# --- H3: a full refund or a reversal is never refused for the order of events ---
+
+def _newer_event_first(client, sub_id: str) -> str:
+    """A sale paid at 11:01, and an event of the subscription created at 11:05, applied. The sale's id."""
+    sale_id = f"SALE-{tag().upper()}"
+    assert post_event(client, sale_completed(sub_id, sale_id, create_time="2026-12-19T11:02:00.000Z",
+                                             sale_at="2026-12-19T11:01:00Z")).json()["result"] == "applied"
+    assert post_event(client, billing_event("BILLING.SUBSCRIPTION.UPDATED", sub_id, "ACTIVE",
+                                            create_time="2026-12-19T11:05:00.000Z")).json()["result"] == "applied"
+    return sale_id
+
+
+def test_h3_full_refund_created_before_a_newer_event_still_ends_pro_and_its_replay_is_a_duplicate(
+    client, seed, configured, fake_paypal,
+):
+    """QA report N2 and security review L-3. A newer event of the subscription was applied first, so the full refund, created before it, answered stale for good: the customer had the money back and kept Pro, and a resend was a duplicate. The refund reads the sale, not the order of events."""
+    db = seed.db
+    owner = seed.user()
+    sub_id = paying_subscription(db, owner)
+    act_as(owner)
+    sale_id = _newer_event_first(client, sub_id)
+    refund = sale_refunded(sale_id, amount="9.00", total_refunded="9.00", create_time="2026-12-19T11:03:00.000Z")
+
+    resp = post_event(client, refund)
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["result"] == "applied"
+    assert sub_status(db, sub_id) == "CANCELLED"
+    assert account_plan_and_limit(client) == ("free", FREE_LIMIT)
+    assert fake_paypal.cancelled == [cancel_path(sub_id)]
+    # The row's clock did not go back to the refund's time. So an event created between the two, arriving now, is stale: it cannot open the closed subscription again.
+    last = run_sql("SELECT last_event_at FROM paypal_subscriptions WHERE id = $1", sub_id)
+    assert last[0]["last_event_at"] == datetime(2026, 12, 19, 11, 5, tzinfo=timezone.utc)
+    between = post_event(client, billing_event("BILLING.SUBSCRIPTION.UPDATED", sub_id, "ACTIVE",
+                                               create_time="2026-12-19T11:04:00.000Z"))
+    assert between.json()["result"] == "stale"
+    assert sub_status(db, sub_id) == "CANCELLED" and plan_of(db, owner.id) == "free"
+
+    # Its replay answers duplicate, and PayPal is not called a second time.
+    again = post_event(client, refund)
+
+    assert again.status_code == 200, again.text
+    assert again.json()["result"] == "duplicate"
+    assert fake_paypal.cancelled == [cancel_path(sub_id)]
+
+
+def test_h3b_reversal_created_before_a_newer_event_still_ends_pro(client, seed, configured, fake_paypal):
+    db = seed.db
+    owner = seed.user()
+    sub_id = paying_subscription(db, owner)
+    act_as(owner)
+    sale_id = _newer_event_first(client, sub_id)
+    event = sale_reversed(sale_id, sub_id=sub_id, create_time="2026-12-19T11:03:00.000Z")
+
+    resp = post_event(client, event)
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["result"] == "applied"
+    assert sub_status(db, sub_id) == "CANCELLED"
+    assert plan_of(db, owner.id) == "free"
+    assert fake_paypal.cancelled == [cancel_path(sub_id)]
+    assert post_event(client, event).json()["result"] == "duplicate"
+    assert fake_paypal.cancelled == [cancel_path(sub_id)]
+
+
+def test_h3c_with_the_setting_off_a_full_refund_created_before_a_newer_event_changes_nothing(
+    client, seed, configured, fake_paypal, monkeypatch,
+):
+    monkeypatch.setattr(settings, "paypal_full_refund_ends_pro", "false")
+    db = seed.db
+    owner = seed.user()
+    sub_id = paying_subscription(db, owner)
+    act_as(owner)
+    sale_id = _newer_event_first(client, sub_id)
+
+    resp = post_event(client, sale_refunded(sale_id, amount="9.00", total_refunded="9.00",
+                                            create_time="2026-12-19T11:03:00.000Z"))
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["result"] == "ignored"
+    assert sub_status(db, sub_id) == "ACTIVE"
+    assert account_plan_and_limit(client) == ("pro", PRO_LIMIT)
+    assert fake_paypal.cancelled == []
+
+
+class _Answered:
+    """What a call of the rpc builder returned: apply_paypal_event answered `word`."""
+
+    def __init__(self, word: str):
+        self.data = word
+
+    def execute(self):
+        return self
+
+
+def test_h3d_a_full_refund_the_database_did_not_close_is_one_error_line(
+    client, seed, configured, fake_paypal, caplog, monkeypatch,
+):
+    """When the database does not close the subscription, although the sale is the newest sale of a live one, one line at ERROR names the sale, the subscription and the reason. It was one at INFO, and nobody saw it."""
+    db = seed.db
+    owner = seed.user()
+    sub_id = paying_subscription(db, owner)
+    act_as(owner)
+    sale_id = f"SALE-{tag().upper()}"
+    assert post_event(client, sale_completed(sub_id, sale_id)).json()["result"] == "applied"
+    real = billing_router.get_admin_client
+
+    class Refusing:
+        def table(self, name):
+            return real().table(name)
+
+        def rpc(self, name, params):
+            return _Answered("unknown") if name == "apply_paypal_event" else real().rpc(name, params)
+
+    monkeypatch.setattr(billing_router, "get_admin_client", lambda: Refusing())
+    with caplog.at_level("INFO"):
+        resp = post_event(client, sale_refunded(sale_id, amount="9.00", total_refunded="9.00"))
+
+    assert resp.json()["result"] == "unknown"
+    errors = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+    assert len(errors) == 1, caplog.text
+    assert sale_id in errors[0] and sub_id in errors[0] and "unknown" in errors[0]
+
+
+# --- H6: the plan is not written from rows another event is changing ---
+
+async def _wait_until_waiting(conn, watcher):
+    """Return once a statement of `conn` waits for a lock. Raise after five seconds: it never waited."""
+    pid = conn.get_server_pid()
+    for _ in range(500):
+        if await watcher.fetchval("SELECT count(*) FROM pg_locks WHERE pid = $1 AND NOT granted", pid):
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("the second event never waited for the first")
+
+
+def test_h6_two_events_on_two_subscriptions_of_one_account_at_once_end_with_the_plan_following_the_rows(seed):
+    """QA report m3. Transaction A applies CANCELLED to one subscription of an account and stays open. B applies EXPIRED to another subscription of the same account: B read the first as still ACTIVE, decided on Pro, and wrote Pro after A had cancelled it."""
+    db = seed.db
+    owner = seed.user()
+    set_plan(db, owner.id, "pro")
+    first = sub_row(db, owner.id, status="ACTIVE")
+    second = sub_row(db, owner.id, status="EXPIRED")
+    when = datetime(2026, 12, 19, 11, 0, tzinfo=timezone.utc)
+    call = "SELECT apply_paypal_event($1, $2, $3, $4, $5)"
+
+    async def race():
+        url = os.environ["DATABASE_URL"]
+        a, b, watcher = await asyncpg.connect(url), await asyncpg.connect(url), await asyncpg.connect(url)
+        try:
+            await a.execute("BEGIN")
+            assert await a.fetchval(call, "WH-RACE-A", "BILLING.SUBSCRIPTION.CANCELLED", first, "CANCELLED", when) == "applied"
+            later = asyncio.create_task(
+                b.fetchval(call, "WH-RACE-B", "BILLING.SUBSCRIPTION.EXPIRED", second, "EXPIRED", when))
+            await _wait_until_waiting(b, watcher)
+            await a.execute("COMMIT")
+            return await asyncio.wait_for(later, timeout=5)
+        finally:
+            try:
+                await a.execute("ROLLBACK")
+            except asyncpg.PostgresError:
+                pass  # the transaction was committed, or never began
+            for conn in (a, b, watcher):
+                await conn.close()
+
+    assert asyncio.run(race()) == "applied"
+
+    assert sub_status(db, first) == "CANCELLED" and sub_status(db, second) == "EXPIRED"
+    assert plan_of(db, owner.id) == "free"
+
+
+# --- H7: the webhook has one ceiling over all addresses together ---
+
+def test_h7_webhook_posts_from_all_addresses_together_have_one_ceiling(client, seed, configured, fake_paypal, monkeypatch):
+    """Security review M-1, the half that is ours. A caller can pick the address of each post when the origin answers without the proxy, so the limit per address is no ceiling: all posts together have one. Over it a post is not read and not verified, and the 503 with Retry-After makes PayPal send the event again."""
+    monkeypatch.setattr(settings, "paypal_webhook_posts_per_minute", 3)
+    db = seed.db
+    sub_id = sub_row(db, seed.user().id)
+    for _ in range(3):
+        assert post_event(client, billing_event("BILLING.SUBSCRIPTION.ACTIVATED", sub_id, "ACTIVE")).status_code == 200
+    assert verify_calls(fake_paypal) == 3
+
+    fourth = post_event(client, billing_event("BILLING.SUBSCRIPTION.ACTIVATED", sub_id, "ACTIVE"))
+
+    assert fourth.status_code == 503, fourth.text
+    assert int(fourth.headers["retry-after"]) >= 1
+    assert verify_calls(fake_paypal) == 3
+
+
+def test_h7b_the_ceiling_fails_open_when_the_rate_limit_store_is_down(client, seed, configured, fake_paypal, monkeypatch):
+    """As the limit per address does: when PayPal sends an event again it must get through."""
+    monkeypatch.setattr(settings, "paypal_webhook_posts_per_minute", 3)
+    db = seed.db
+    sub_id = sub_row(db, seed.user().id)
+
+    def down():
+        raise RuntimeError("rate limit store down")
+
+    monkeypatch.setattr(rate_limit, "get_admin_client", down)
+    for _ in range(4):
+        assert post_event(client, billing_event("BILLING.SUBSCRIPTION.ACTIVATED", sub_id, "ACTIVE")).status_code == 200
+    assert verify_calls(fake_paypal) == 4

@@ -39,7 +39,7 @@ from app.billing.config import (
 from app.billing.paypal import PayPalError, paypal
 from app.dependencies import User, get_client_ip, get_current_user
 from core.config import settings
-from core.rate_limit import check_billing_create_rate_limit, check_webhook_rate_limit, rate_limit_exceeded
+from core.rate_limit import check_billing_create_rate_limit, check_webhook_rate_limit, check_webhook_rate_limit_all, rate_limit_exceeded
 from core.supabase import get_admin_client
 
 logger = logging.getLogger(__name__)
@@ -191,12 +191,14 @@ async def _pending_again(subscription_id: str, period: str) -> dict | None:
 
 
 async def _read_period(request: Request) -> str:
+    # Deep nesting raises RecursionError from request.json(); it is no body this route can read, like text that is not JSON.
     try:
         payload = await request.json()
-    except ValueError:
+    except (ValueError, RecursionError):
         payload = None
     period = payload.get("period") if isinstance(payload, dict) else None
-    if period not in PRO_PLANS:
+    # A list or an object is not a period. Without the look at the type the lookup below raises TypeError, which is a 500.
+    if not isinstance(period, str) or period not in PRO_PLANS:
         raise _error(400, "unknown_period", "period must be one of: " + ", ".join(PRO_PLANS))
     return period
 
@@ -260,6 +262,14 @@ async def paypal_webhook(request: Request):
     rate = await asyncio.to_thread(check_webhook_rate_limit, get_client_ip(request))
     if not rate.success:
         raise rate_limit_exceeded(rate)
+    # Then one ceiling for all addresses together, still before anything is read: the
+    # address of a post can be picked by the caller. Over it the answer is a 503 with
+    # Retry-After, so PayPal sends the event again.
+    ceiling = await asyncio.to_thread(check_webhook_rate_limit_all, settings.paypal_webhook_posts_per_minute)
+    if not ceiling.success:
+        busy = _error(503, "webhook_busy", "PayPal events are arriving faster than they are handled. Send it again.")
+        busy.headers = {"Retry-After": str(ceiling.retry_after)}
+        raise busy
 
     declared = request.headers.get("content-length")
     if declared is not None and declared.isdigit() and int(declared) > MAX_WEBHOOK_BYTES:
@@ -271,9 +281,10 @@ async def paypal_webhook(request: Request):
             raise _error(413, "body_too_large", "Webhook body is too large")
     raw = bytes(body)
 
+    # Deep nesting makes json.loads raise RecursionError, which is no ValueError: it is a body that is not a JSON object, like any other.
     try:
         event = json.loads(raw)
-    except ValueError:
+    except (ValueError, RecursionError):
         event = None
     if not isinstance(event, dict):
         raise _error(400, "invalid_json", "Body is not a JSON object")
@@ -490,8 +501,11 @@ async def _close_for_sale(event: dict, event_id: str | None, sale: dict, whole: 
     """The one decision a refund and a reversal share. `sale` was paid back
     whole (`whole`), and it is the newest sale of a live subscription: the
     subscription is closed with this event itself, as CANCELLED with the
-    event's id and create_time. The account is back on Free in the same
-    transaction, and a replay is a duplicate. Then the subscription is
+    event's id, whatever event was applied before it. The order of events
+    does not decide a refund: apply_paypal_event answers stale for no
+    refund and no reversal, and the row's clock does not go back. The
+    account is back on Free in the same transaction, and a replay is a
+    duplicate. Then the subscription is
     cancelled at PayPal, best effort, so that PayPal does not bill it again.
     A replay of the event answers `duplicate`. Anything else answers
     `ignored` and changes nothing. No data is touched:
@@ -525,9 +539,18 @@ async def _close_for_sale(event: dict, event_id: str | None, sale: dict, whole: 
         }).execute()
     )
     result = applied.data
+    if result == "duplicate":
+        # A copy of this event was applied at the same moment, and that copy closed the subscription.
+        logger.info("PayPal event %s was applied before: duplicate", event_id)
+        return result
     if result != "applied":
-        logger.info("PayPal event %s (%s) for subscription %s: %s",
-                    event_id, event.get("event_type"), subscription_id, result)
+        # Nothing else will close it, and the customer has the money back: one line at ERROR, not at INFO.
+        logger.error(
+            "PayPal event %s (%s) did not close subscription %s, although its newest sale %s was "
+            "paid back whole: apply_paypal_event answered %s. Cancel the subscription in PayPal, "
+            "and put the account on Free by hand",
+            event_id, event.get("event_type"), subscription_id, sale["id"], result,
+        )
         return result
     try:
         await paypal.cancel_subscription(subscription_id)
