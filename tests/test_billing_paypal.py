@@ -149,11 +149,12 @@ def sale_event(sub_id: str, *, event_id: str | None = None,
         "create_time": create_time,
         "resource_type": "sale",
         "event_type": "PAYMENT.SALE.COMPLETED",
-        "summary": "Payment completed for $ 9.0 USD",
+        "summary": "Payment completed for $ 5.0 USD",
         "resource": {
             "id": f"SALE-{tag().upper()}",
             "state": "completed",
-            "amount": {"currency_code": "USD", "value": "9.00"},
+            # A sale amount of its own: the prices are written once, in the config.
+            "amount": {"currency_code": "USD", "value": "5.00"},
             "billing_agreement_id": sub_id,
         },
     }
@@ -444,6 +445,8 @@ def test_plans_endpoint_returns_the_configured_prices(client, configured):
 
     assert resp.status_code == 200, resp.text
     assert resp.headers["cache-control"] == "public, max-age=300"
+    # The one place outside the config module where the prices are written:
+    # this expectation is what catches a wrong price typed into the config.
     assert resp.json() == {
         "available": True,
         "currency": "USD",
@@ -451,10 +454,6 @@ def test_plans_endpoint_returns_the_configured_prices(client, configured):
             {"period": "monthly", "price": "9.00", "interval_unit": "MONTH", "interval_count": 1},
             {"period": "yearly", "price": "79.00", "interval_unit": "YEAR", "interval_count": 1},
         ],
-    }
-    # The prices are written once, in the config module the endpoint reads.
-    assert {p: (plan.price, plan.interval_unit, plan.interval_count) for p, plan in PRO_PLANS.items()} == {
-        "monthly": ("9.00", "MONTH", 1), "yearly": ("79.00", "YEAR", 1),
     }
 
 
