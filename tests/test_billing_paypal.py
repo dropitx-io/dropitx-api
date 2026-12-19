@@ -20,6 +20,7 @@ import json
 import logging
 import uuid
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 
 import httpx
 import pytest
@@ -157,8 +158,10 @@ def sale_event(sub_id: str, *, event_id: str | None = None,
             "id": f"SALE-{tag().upper()}",
             "state": "completed",
             # A sale amount of its own: the prices are written once, in the config.
-            "amount": {"currency_code": "USD", "value": "5.00"},
+            "amount": {"total": "5.00", "currency": "USD", "details": {"subtotal": "5.00"}},
             "billing_agreement_id": sub_id,
+            "create_time": create_time,
+            "update_time": create_time,
         },
     }
 
@@ -363,10 +366,10 @@ def empty_event_log():
 # ---------------------------------------------------------------------------
 
 def test_billing_tables_store_ids_status_and_times_only():
-    """I8: no payer, card or address column exists on the two billing tables."""
+    """I8: no payer, card or address column exists on the three billing tables."""
     columns = run_sql(
         "SELECT table_name, column_name FROM information_schema.columns "
-        "WHERE table_name IN ('paypal_subscriptions', 'paypal_webhook_events') ORDER BY 1, 2"
+        "WHERE table_name IN ('paypal_subscriptions', 'paypal_webhook_events', 'paypal_sales') ORDER BY 1, 2"
     )
     assert {(c["table_name"], c["column_name"]) for c in columns} == {
         ("paypal_subscriptions", "id"),
@@ -381,6 +384,12 @@ def test_billing_tables_store_ids_status_and_times_only():
         ("paypal_webhook_events", "event_type"),
         ("paypal_webhook_events", "subscription_id"),
         ("paypal_webhook_events", "received_at"),
+        ("paypal_sales", "id"),
+        ("paypal_sales", "subscription_id"),
+        ("paypal_sales", "amount_value"),
+        ("paypal_sales", "currency"),
+        ("paypal_sales", "sale_at"),
+        ("paypal_sales", "created_at"),
     }
 
 
@@ -1667,3 +1676,158 @@ def test_setup_prints_that_paypals_answer_had_no_id(configured, monkeypatch, fak
     out, err = capsys.readouterr()
     assert out == ""
     assert "no id" in err and "product" in err
+
+
+# ---------------------------------------------------------------------------
+# 9. Refunds and reversals: the event shapes captured on the real PayPal sandbox
+#    on 19 Dec 2026 (PAYMENT.SALE.COMPLETED, PAYMENT.SALE.REFUNDED), and the
+#    documented shape of PAYMENT.SALE.REVERSED
+# ---------------------------------------------------------------------------
+
+SALE_EVENT_TIME = "2026-12-19T09:43:05.183Z"
+SALE_TIME = "2026-12-19T09:43:01Z"
+
+
+def sale_completed(sub_id: str, sale_id: str, *, total: str = "9.00", event_id: str | None = None,
+                   create_time: str = SALE_EVENT_TIME, sale_at: str = SALE_TIME) -> dict:
+    """PAYMENT.SALE.COMPLETED as PayPal sent it: the resource is the sale."""
+    return {
+        "id": event_id or f"WH-{tag().upper()}",
+        "event_version": "1.0",
+        "create_time": create_time,
+        "resource_type": "sale",
+        "event_type": "PAYMENT.SALE.COMPLETED",
+        "summary": f"Payment completed for $ {Decimal(total)} USD",
+        "resource": {
+            "id": sale_id,
+            "state": "completed",
+            "amount": {"total": total, "currency": "USD", "details": {"subtotal": total}},
+            "payment_mode": "INSTANT_TRANSFER",
+            "transaction_fee": {"value": "0.61", "currency": "USD"},
+            "invoice_number": "",
+            "billing_agreement_id": sub_id,
+            "create_time": sale_at,
+            "update_time": sale_at,
+        },
+    }
+
+
+def sale_refunded(sale_id: str, *, amount: str = "1.00", total_refunded: str = "1.00",
+                  refund_id: str | None = None, event_id: str | None = None,
+                  create_time: str = "2026-12-19T09:43:53.708Z",
+                  refunded_at: str = "2026-12-19T09:43:49Z") -> dict:
+    """PAYMENT.SALE.REFUNDED as PayPal sent it: the resource is the refund."""
+    return {
+        "id": event_id or f"WH-{tag().upper()}",
+        "event_version": "1.0",
+        "create_time": create_time,
+        "resource_type": "refund",
+        "event_type": "PAYMENT.SALE.REFUNDED",
+        "summary": f"A $ {Decimal(amount)} USD sale payment was refunded",
+        "resource": {
+            "id": refund_id or f"REFUND-{tag().upper()}",
+            "state": "completed",
+            "amount": {"total": amount, "currency": "USD"},
+            "refund_from_received_amount": {"value": amount, "currency": "USD"},
+            "refund_from_transaction_fee": {"value": "0.00", "currency": "USD"},
+            "total_refunded_amount": {"value": total_refunded, "currency": "USD"},
+            "refund_to_payer": {"value": amount, "currency": "USD"},
+            "invoice_number": "",
+            "sale_id": sale_id,
+            "create_time": refunded_at,
+            "update_time": refunded_at,
+            "refund_reason_code": "REFUND",
+        },
+    }
+
+
+def sale_reversed(sale_id: str, *, sub_id: str | None = None, total: str = "9.00",
+                  event_id: str | None = None, create_time: str = "2026-12-19T09:50:00.000Z",
+                  sale_at: str = SALE_TIME) -> dict:
+    """PAYMENT.SALE.REVERSED as PayPal's payments v1 documentation describes the
+    sale: its id, amount, state, reason_code, an optional billing_agreement_id,
+    create_time and parent_payment."""
+    resource = {
+        "id": sale_id,
+        "state": "reversed",
+        "amount": {"total": total, "currency": "USD"},
+        "reason_code": "CHARGEBACK",
+        "create_time": sale_at,
+        "update_time": "2026-12-19T09:50:00Z",
+        "parent_payment": sale_id,
+    }
+    if sub_id is not None:
+        resource["billing_agreement_id"] = sub_id
+    return {
+        "id": event_id or f"WH-{tag().upper()}",
+        "event_version": "1.0",
+        "create_time": create_time,
+        "resource_type": "sale",
+        "event_type": "PAYMENT.SALE.REVERSED",
+        "summary": "A sale was reversed",
+        "resource": resource,
+    }
+
+
+def paying_subscription(db, owner) -> str:
+    """An active subscription on a Pro account."""
+    set_plan(db, owner.id, "pro")
+    return sub_row(db, owner.id, status="ACTIVE")
+
+
+def sales_of(db, sub_id: str) -> list[dict]:
+    return db.table("paypal_sales").select("id, subscription_id, amount_value, currency, sale_at") \
+        .eq("subscription_id", sub_id).order("created_at").execute().data
+
+
+def cancel_path(sub_id: str) -> str:
+    return f"/v1/billing/subscriptions/{sub_id}/cancel"
+
+
+def test_a_sale_event_applies_once_and_its_sale_is_recorded_once(client, seed, configured, fake_paypal):
+    db = seed.db
+    owner = seed.user()
+    sub_id = paying_subscription(db, owner)
+    act_as(owner)
+    sale_id = f"SALE-{tag().upper()}"
+    event = sale_completed(sub_id, sale_id)
+
+    assert post_event(client, event).json()["result"] == "applied"
+    assert post_event(client, event).json()["result"] == "duplicate"
+
+    assert [sale["id"] for sale in sales_of(db, sub_id)] == [sale_id]
+
+
+# --- R9: the setup command subscribes the refund event and corrects an older webhook ---
+
+
+def test_r8_activated_first_then_a_sale_with_an_earlier_create_time_is_stale_and_on_record(client, seed, configured, fake_paypal):
+    """Seen twice on the real sandbox: the SALE event comes after the ACTIVATED
+    event and was created before it."""
+    db = seed.db
+    owner = seed.user()
+    sub_id = sub_row(db, owner.id)
+    act_as(owner)
+    activated = post_event(client, billing_event("BILLING.SUBSCRIPTION.ACTIVATED", sub_id, "ACTIVE",
+                                                 create_time="2026-12-19T09:44:00.000Z"))
+    assert activated.json()["result"] == "applied"
+    sale_id = f"SALE-{tag().upper()}"
+
+    resp = post_event(client, sale_completed(sub_id, sale_id))
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["result"] == "stale"
+    # The sale is on record whatever apply_paypal_event answered, with its amount and its time.
+    sales = sales_of(db, sub_id)
+    assert [(sale["id"], Decimal(str(sale["amount_value"])), sale["currency"]) for sale in sales] == [(sale_id, Decimal("9.00"), "USD")]
+    assert datetime.fromisoformat(str(sales[0]["sale_at"])) == datetime(2026, 12, 19, 9, 43, 1, tzinfo=timezone.utc)
+
+
+@pytest.mark.parametrize("value, ends", [("true", True), ("True", False), ("1", False), ("", False), ("yes", False)])
+def test_the_refund_setting_counts_only_the_exact_string_true(monkeypatch, value, ends):
+    monkeypatch.setattr(settings, "paypal_full_refund_ends_pro", value)
+
+    assert settings.full_refund_ends_pro is ends
+
+
+# --- R7: a refund that ends Pro keeps the data ---

@@ -5,7 +5,7 @@
 -- Free. It is the one writer of account_plans.
 --
 -- Stored PayPal data is the subscription id, the plan id, the period, the
--- status, event ids and times. There is no payer, card or address column, and
+-- status, event ids and times, and for each sale its amount and its time. There is no payer, card or address column, and
 -- the API never sends PayPal the account's email or name.
 --
 -- Idempotent, like 09 and 10: only CREATE IF NOT EXISTS, DROP TRIGGER IF EXISTS
@@ -60,6 +60,25 @@ CREATE TABLE IF NOT EXISTS paypal_webhook_events (
     subscription_id TEXT,
     received_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+-- =========================================================================
+-- paypal_sales — the sales PayPal reported with PAYMENT.SALE.COMPLETED
+-- =========================================================================
+-- One row per sale: its id, the subscription it paid for, its amount and
+-- its time. A refund or a reversal names the sale by id, and a full refund
+-- or a reversal of a subscription's newest sale ends Pro while that
+-- subscription is live (app/billing/). The amount is money as PayPal writes
+-- it, never a float. There is no payer column, and no refund is stored here.
+CREATE TABLE IF NOT EXISTS paypal_sales (
+    id TEXT PRIMARY KEY,
+    subscription_id TEXT NOT NULL,
+    amount_value NUMERIC(12,2) NOT NULL,
+    currency TEXT NOT NULL,
+    sale_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_paypal_sales_subscription_id ON paypal_sales(subscription_id);
 
 -- =========================================================================
 -- apply_paypal_event — one verified event, one transaction, one word back

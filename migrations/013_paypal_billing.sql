@@ -52,6 +52,25 @@ CREATE TABLE IF NOT EXISTS paypal_webhook_events (
 );
 
 -- =========================================================================
+-- paypal_sales — the sales PayPal reported with PAYMENT.SALE.COMPLETED
+-- =========================================================================
+-- One row per sale: its id, the subscription it paid for, its amount and
+-- its time. A refund or a reversal names the sale by id, and a full refund
+-- or a reversal of a subscription's newest sale ends Pro while that
+-- subscription is live (app/billing/). The amount is money as PayPal writes
+-- it, never a float. There is no payer column, and no refund is stored here.
+CREATE TABLE IF NOT EXISTS paypal_sales (
+    id TEXT PRIMARY KEY,
+    subscription_id TEXT NOT NULL,
+    amount_value NUMERIC(12,2) NOT NULL,
+    currency TEXT NOT NULL,
+    sale_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_paypal_sales_subscription_id ON paypal_sales(subscription_id);
+
+-- =========================================================================
 -- apply_paypal_event — one verified event, one transaction, one word back
 -- =========================================================================
 -- duplicate  the event id is already recorded: a replay, nothing changes

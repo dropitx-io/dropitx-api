@@ -26,6 +26,7 @@ All runtime configuration for the DropItX API is supplied via environment variab
 | `PAYPAL_PLAN_MONTHLY_ID` | No | empty | The PayPal plan for the monthly Pro price. |
 | `PAYPAL_PLAN_YEARLY_ID` | No | empty | The PayPal plan for the yearly Pro price. |
 | `PAYPAL_ALLOW_LIVE` | No | empty | The live lock. `PAYPAL_ENV=live` starts only when this is exactly `true`. |
+| `PAYPAL_FULL_REFUND_ENDS_PRO` | No | `true` | A full refund, or a reversal, of the current period ends Pro: the subscription is closed and cancelled at PayPal, and no data is deleted. Only the exact string `true` counts; any other value leaves refund and reversal events without effect. |
 
 The container image listens on port `8000` (hardcoded in the `Dockerfile` start command); it does not read a `PORT` variable. Production values for these settings live in `vps192-k8s-config`, not in this repository.
 
@@ -81,6 +82,7 @@ These are declared without defaults in `Settings`, so Pydantic raises `Validatio
 | `LOG_LEVEL` | `INFO` | `app/main.py` (`os.getenv("LOG_LEVEL", "INFO")`) |
 | `PAYPAL_ENV` | `sandbox` | `core/config.py` (`Settings.paypal_env`) |
 | `PAYPAL_CLIENT_ID`, `PAYPAL_CLIENT_SECRET`, `PAYPAL_WEBHOOK_ID`, `PAYPAL_PRODUCT_ID`, `PAYPAL_PLAN_MONTHLY_ID`, `PAYPAL_PLAN_YEARLY_ID`, `PAYPAL_ALLOW_LIVE` | empty | `core/config.py` (`Settings.paypal_*`) |
+| `PAYPAL_FULL_REFUND_ENDS_PRO` | `true` | `core/config.py` (`Settings.paypal_full_refund_ends_pro`) |
 
 Note the implication for local dev: leaving `ENV` unset means JSON logs, which is noisy for terminal use. Set `ENV=development` (or any non-`production` value) in your local `.env` for readable logs.
 

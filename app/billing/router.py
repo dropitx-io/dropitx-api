@@ -15,6 +15,7 @@ import asyncio
 import json
 import logging
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
 from urllib.parse import urlparse
 
 import asyncpg
@@ -301,6 +302,49 @@ def _event_id_of(event: dict) -> str | None:
     return event_id if isinstance(event_id, str) else None
 
 
+def _is_id(value) -> bool:
+    return isinstance(value, str) and value != ""
+
+
+def _money(value) -> Decimal | None:
+    """Money as PayPal writes it, a decimal string, as a Decimal: never a float. None when it cannot be read."""
+    try:
+        amount = Decimal(str(value))
+    except (InvalidOperation, ValueError):
+        return None
+    return amount if amount.is_finite() else None
+
+
+async def _record_sale(event_id: str | None, resource: dict) -> None:
+    """Put a sale on record before apply_paypal_event runs, whatever that
+    answers (applied, stale or duplicate): a refund or a reversal names the
+    sale by its id. The amount is money as PayPal writes it. A sale already on
+    record stays as it is."""
+    sale_id = resource.get("id")
+    subscription_id = resource.get("billing_agreement_id")
+    if not (_is_id(sale_id) and _is_id(subscription_id)):
+        return  # the event is answered ignored below, with its own warning
+    amount = resource.get("amount")
+    total = amount.get("total") if isinstance(amount, dict) else None
+    currency = amount.get("currency") if isinstance(amount, dict) else None
+    paid = _money(total)
+    if paid is None or not _is_id(currency):
+        logger.warning("PayPal sale %s has no usable amount or currency; it is not on record", sale_id)
+        return
+    try:
+        await asyncio.to_thread(
+            lambda: get_admin_client().table("paypal_sales").insert({
+                "id": sale_id,
+                "subscription_id": subscription_id,
+                "amount_value": paid,
+                "currency": currency,
+                "sale_at": _event_time(resource.get("create_time")),
+            }).execute()
+        )
+    except asyncpg.UniqueViolationError:
+        pass  # the sale is on record already
+
+
 async def _process_event(event: dict) -> str:
     """Apply one verified event and return apply_paypal_event's word, or
     `ignored` when there is nothing here to apply."""
@@ -313,6 +357,7 @@ async def _process_event(event: dict) -> str:
     resource = resource if isinstance(resource, dict) else {}
     if event_type == "PAYMENT.SALE.COMPLETED":
         # The resource is the sale: it names the subscription it paid for.
+        await _record_sale(event_id, resource)
         subscription_id = resource.get("billing_agreement_id")
         status = "ACTIVE"
     else:

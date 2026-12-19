@@ -33,6 +33,9 @@ class Settings(BaseSettings):
     paypal_plan_yearly_id: str = ""
     # The live lock: PAYPAL_ENV=live starts only when this is exactly `true`.
     paypal_allow_live: str = ""
+    # A full refund, or a reversal, of the current period ends Pro. Only the
+    # exact string `true` counts: anything else leaves those events without effect.
+    paypal_full_refund_ends_pro: str = "true"
 
     model_config = {"env_file": ".env", "env_file_encoding": "utf-8", "extra": "ignore"}
 
@@ -46,6 +49,11 @@ class Settings(BaseSettings):
         if self.paypal_env == "live" and self.paypal_allow_live != "true":
             raise ValueError("PAYPAL_ENV=live needs PAYPAL_ALLOW_LIVE=true")
         return self
+
+    @property
+    def full_refund_ends_pro(self) -> bool:
+        """PAYPAL_FULL_REFUND_ENDS_PRO, which counts only as the exact string `true`."""
+        return self.paypal_full_refund_ends_pro == "true"
 
     @property
     def cors_origins(self) -> list[str]:
