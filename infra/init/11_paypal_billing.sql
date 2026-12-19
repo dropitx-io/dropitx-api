@@ -2,18 +2,17 @@
 -- A signed-in account starts a Pro subscription at PayPal (app/billing/);
 -- PayPal's webhooks say when it is active, suspended, cancelled or expired, and
 -- apply_paypal_event() is the one function that moves an account between Pro and
--- Free. It is also the only writer of a subscription's status after the row is
--- created.
+-- Free. It is the one writer of account_plans.
 --
--- Stored PayPal data is ids and times only: subscription id, plan id, period,
+-- Stored PayPal data is the subscription id, the plan id, the period, the
 -- status, event ids and times. There is no payer, card or address column, and
 -- the API never sends PayPal the account's email or name.
 --
 -- Idempotent, like 09 and 10: only CREATE IF NOT EXISTS, DROP TRIGGER IF EXISTS
 -- and CREATE OR REPLACE, safe on a fresh database and when applied again by
--- hand to a live one. infra/init/ runs only on an empty data directory; a live
--- database gets migrations/013_paypal_billing.sql (the same SQL) applied by
--- hand, after 012.
+-- hand to a live one. infra/init/ runs only on an empty data directory, so this
+-- file, infra/init/11_paypal_billing.sql, is the one a live database gets,
+-- applied by hand.
 
 -- =========================================================================
 -- paypal_subscriptions — one row per subscription started at PayPal

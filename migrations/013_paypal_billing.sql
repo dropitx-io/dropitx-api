@@ -1,9 +1,8 @@
 -- 013_paypal_billing.sql
 -- Stage 3: PayPal subscriptions, the webhook events table and apply_paypal_event.
 -- The same idempotent SQL as infra/init/11_paypal_billing.sql, byte-equal apart
--- from this header: infra/init runs only on an empty data directory, so a live
--- database gets this patch applied by hand, after 012. Applying it again
--- changes nothing.
+-- from this header, kept beside the other patches. The file a live database
+-- gets, applied by hand, is infra/init/11_paypal_billing.sql.
 
 -- =========================================================================
 -- paypal_subscriptions — one row per subscription started at PayPal

@@ -69,8 +69,10 @@ PAYPAL_WEBHOOK_ID=<from step 3>
 
 Before the first deploy that carries this code, apply
 `infra/init/11_paypal_billing.sql` to the live database by hand. The live
-database is not rebuilt from `infra/init`. The file is safe to run more than
-once. It adds two tables and one function, and changes nothing else.
+database is not rebuilt from `infra/init`. `migrations/013_paypal_billing.sql`
+is only a copy kept beside the other patches, so use the `infra/init` file.
+It is safe to run more than once. It adds two tables and one function, and
+changes nothing else.
 
 ## 6. Merge the promotion PR
 

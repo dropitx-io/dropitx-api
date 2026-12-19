@@ -10,7 +10,7 @@ not checked.
 Nothing here changes a plan. A plan moves between Free and Pro through
 PayPal's webhooks only (`apply_paypal_event`, infra/init/11_paypal_billing.sql),
 and a downgrade leaves every stored byte where it is: the account stays over
-the limit and reads everything, and each new write is refused here.
+the limit and reads everything, and each write that adds bytes is refused here.
 """
 
 from __future__ import annotations

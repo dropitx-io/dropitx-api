@@ -2,7 +2,9 @@
 
 httpx with a 10 s timeout, and one in-memory access token that is fetched
 again shortly before it expires. Log rule: a failed call logs the HTTP status
-and PayPal's debug id, never a body, a header value, the secret or the token.
+and PayPal's debug id, or, when PayPal does not answer, the method, the path
+and the exception class. It never logs a body, a header value, the secret or
+the token.
 """
 
 from __future__ import annotations
@@ -146,9 +148,9 @@ class PayPalClient:
 
     # --- Subscriptions API -------------------------------------------------
     async def create_subscription(self, plan_id: str, application_context: dict) -> dict:
-        """Create a subscription in APPROVAL_PENDING. Each call carries a new
-        PayPal-Request-Id, as PayPal's samples do: it prevents duplicate
-        requests when a call is disrupted."""
+        """Create a subscription in APPROVAL_PENDING. The call carries a
+        PayPal-Request-Id, as PayPal's samples do. This client does not retry
+        a call."""
         response = await self._request(
             "POST", "/v1/billing/subscriptions",
             json_body={"plan_id": plan_id, "application_context": application_context},

@@ -4,8 +4,9 @@ All PayPal calls are server to server. The browser only goes to PayPal's
 approve page and comes back to one of the two return URLs. The API never
 sends PayPal the account's email or name.
 
-Log rule: these handlers log ids, statuses and event types only. Never a
-request or response body, a header value, a payer email or name.
+Log rule: these handlers log ids, statuses, event types and the period, and
+in one warning the PayPal host of the configured environment. Never a request
+or response body, a header value, a payer email or name.
 """
 
 from __future__ import annotations
