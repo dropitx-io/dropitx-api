@@ -205,6 +205,13 @@ class FakePayPal:
         self.webhooks: dict[str, dict] = {}
         self.patches: list[dict] = []
         self._n = 0
+        # What PayPal answers to a fetch of one subscription (the checkout's reuse of a pending one).
+        self.fetched: list[str] = []
+        self.get_status = 200
+        self.get_approve_host: str | None = "www.sandbox.paypal.com"
+        # The plans PayPal refuses, by billing cycle ("MONTH", "YEAR"); and a create whose answer has no id.
+        self.fail_plan_periods: set[str] = set()
+        self.answer_without_id = False
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
@@ -251,6 +258,22 @@ class FakePayPal:
                 "id": sub_id, "status": "APPROVAL_PENDING", "plan_id": body["plan_id"], "links": links,
             })
 
+        if path.startswith("/v1/billing/subscriptions/") and method == "GET":
+            fetched_id = path.rsplit("/", 1)[1]
+            self.fetched.append(fetched_id)
+            if self.get_status != 200:
+                return httpx.Response(self.get_status, json={"name": "NOT_FOUND", "debug_id": "DEBUG-FAKE-GET"})
+            links = [{"href": f"https://{SANDBOX_HOST}/v1/billing/subscriptions/{fetched_id}",
+                      "rel": "self", "method": "GET"}]
+            if self.get_approve_host:
+                links.insert(0, {
+                    "href": f"https://{self.get_approve_host}/webapps/billing/subscriptions?ba_token=BA-{fetched_id}",
+                    "rel": "approve", "method": "GET",
+                })
+            return httpx.Response(200, json={
+                "id": fetched_id, "status": "APPROVAL_PENDING", "plan_id": "P-TESTPLAN", "links": links,
+            })
+
         if path.endswith("/cancel"):
             self.cancelled.append(path)
             assert body == {"reason": "OTHER"}
@@ -259,12 +282,16 @@ class FakePayPal:
         # --- setup command -------------------------------------------------
         if path == "/v1/catalogs/products" and method == "POST":
             product = {"id": f"PROD-FAKE{len(self.products) + 1}", **body}
+            if self.answer_without_id:
+                del product["id"]
             self.products.append(product)
             return httpx.Response(201, json=product)
 
         if path == "/v1/billing/plans" and method == "POST":
             unit = body["billing_cycles"][0]["frequency"]["interval_unit"]
             period = {"MONTH": "MONTHLY", "YEAR": "YEARLY"}[unit]
+            if unit in self.fail_plan_periods:
+                return httpx.Response(422, json={"name": "UNPROCESSABLE_ENTITY", "debug_id": "DEBUG-FAKE-PLAN"})
             plan = {"id": f"P-FAKE-{period}", "product_id": body["product_id"],
                     "status": "ACTIVE", "name": body["name"]}
             self.plans.append({"sent": body, "answer": plan})
@@ -1148,7 +1175,7 @@ def test_account_billing_is_none_without_a_subscription(client, seed, configured
     }
 
 
-def test_account_billing_is_the_latest_subscription_and_says_unavailable_when_unconfigured(client, seed, monkeypatch):
+def test_account_billing_is_the_latest_subscription_of_a_configured_account(client, seed, configured):
     db = seed.db
     owner = seed.user()
     sub_row(db, owner.id, status="CANCELLED", period="monthly", sub_id=f"I-{tag().upper()}")
@@ -1158,7 +1185,7 @@ def test_account_billing_is_the_latest_subscription_and_says_unavailable_when_un
     body = client.get("/api/account").json()
 
     assert body["billing"] == {
-        "available": False, "status": "approval_pending", "period": "yearly",
+        "available": True, "status": "approval_pending", "period": "yearly",
         "since": db.table("paypal_subscriptions").select("created_at").eq("id", latest).execute().data[0]["created_at"],
         "manage_url": "https://www.sandbox.paypal.com/myaccount/autopay/connect/",
     }
