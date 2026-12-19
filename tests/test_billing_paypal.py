@@ -1008,7 +1008,11 @@ def test_create_subscription_is_401_without_a_session_and_with_an_api_key(client
     assert seed.db.table("paypal_subscriptions").select("id").eq("user_id", owner.id).execute().data == []
 
 
-@pytest.mark.parametrize("payload", [{"period": "weekly"}, {"period": ""}, {}, {"period": 1}])
+@pytest.mark.parametrize("payload", [
+    {"period": "weekly"}, {"period": ""}, {}, {"period": 1},
+    # Security review L-2: a list or a dict is unhashable, and the lookup raised TypeError (a 500).
+    {"period": ["monthly"]}, {"period": {"name": "monthly"}},
+])
 def test_create_subscription_is_400_for_an_unknown_period(client, seed, configured, fake_paypal, payload):
     owner = seed.user()
     act_as(owner)
@@ -2216,5 +2220,18 @@ def test_h1_webhook_body_nested_too_deeply_is_400_and_nothing_reaches_paypal(cli
     assert fake_paypal.requests == []
     assert event_ids(db) == [] and plan_of(db, owner.id) == "free"
     assert [r.getMessage() for r in caplog.records if r.exc_info] == []
+
+
+def test_h2_checkout_body_nested_too_deeply_is_400_and_nothing_reaches_paypal(client, seed, configured, fake_paypal):
+    """The same nesting in the body of the checkout: request.json() raises RecursionError there too."""
+    owner = seed.user()
+    act_as(owner)
+    body = b'{"period": "monthly", "x": ' + NESTED + b"}"
+
+    resp = client.post("/api/billing/subscriptions", content=body, headers={"content-type": "application/json"})
+
+    assert resp.status_code == 400, resp.text
+    assert resp.json()["detail"]["code"] == "unknown_period"
+    assert fake_paypal.requests == []
 
 

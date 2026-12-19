@@ -191,12 +191,14 @@ async def _pending_again(subscription_id: str, period: str) -> dict | None:
 
 
 async def _read_period(request: Request) -> str:
+    # Deep nesting raises RecursionError from request.json(); it is no body this route can read, like text that is not JSON.
     try:
         payload = await request.json()
-    except ValueError:
+    except (ValueError, RecursionError):
         payload = None
     period = payload.get("period") if isinstance(payload, dict) else None
-    if period not in PRO_PLANS:
+    # A list or an object is not a period. Without the look at the type the lookup below raises TypeError, which is a 500.
+    if not isinstance(period, str) or period not in PRO_PLANS:
         raise _error(400, "unknown_period", "period must be one of: " + ", ".join(PRO_PLANS))
     return period
 
