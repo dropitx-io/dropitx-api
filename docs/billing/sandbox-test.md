@@ -90,9 +90,11 @@ automatic payment at <https://www.sandbox.paypal.com/myaccount/autopay/connect/>
   arrives. `GET /api/account` then says `free`. The data stays and stays
   readable. A new upload is refused with `413 storage_limit` once the account
   is over the Free limit.
-- **Before approving.** Call `POST /api/billing/subscriptions` again. The
-  pending subscription is cancelled at PayPal and the answer carries a new
-  `approve_url`.
+- **Before approving.** Call `POST /api/billing/subscriptions` again with
+  the same period: the answer carries the same subscription and its
+  `approve_url` again, and nothing is cancelled or created. With another
+  period, the pending subscription is cancelled at PayPal and the answer
+  carries a new `approve_url`.
 
 ## 6. When something does not arrive
 
