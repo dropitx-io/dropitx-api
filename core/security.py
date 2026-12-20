@@ -183,7 +183,10 @@ def verify_firebase_jwt(token: str) -> dict:
             options={"require": ["exp", "aud", "iss", "iat"]},
         )
     except jwt.exceptions.PyJWTError as exc:
-        raise ValueError(f"Invalid Firebase token: {exc}") from exc
+        # Only the exception's class name goes into our message: PyJWT builds
+        # some messages (e.g. "Unsupported critical extension: ...") from the
+        # token's own header, and that text must not pass through.
+        raise ValueError(f"Invalid Firebase token: {type(exc).__name__}") from exc
 
     _require_past_time(payload, "iat")
     _require_past_time(payload, "auth_time")
