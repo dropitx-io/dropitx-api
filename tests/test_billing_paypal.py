@@ -1622,6 +1622,7 @@ def test_paypal_error_issue_comes_from_the_details_and_nothing_else_does(caplog)
         ("empty-details", {"details": [], "debug_id": "DEBUG-EMPTY"}, None),
         ("lowercase-issue", {"details": [{"issue": "subscription_status_invalid"}]}, None),
         ("punctuated-issue", {"details": [{"issue": "SUBSCRIPTION-STATUS-INVALID"}]}, None),
+        ("issue-ending-in-a-newline", {"details": [{"issue": "SUBSCRIPTION_STATUS_INVALID\n"}]}, None),
         ("not-json", None, None),
     ]
     for name, body, expected in cases:
