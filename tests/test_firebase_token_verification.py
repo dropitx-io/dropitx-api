@@ -634,3 +634,14 @@ def test_cert_entry_that_cannot_yield_an_rsa_key_is_a_kid_miss(certs, session_ke
     with pytest.raises(HTTPException) as http_exc:
         _claims(_token(session_key, SESSION_ISSUER))
     assert http_exc.value.status_code == 401
+
+
+# ---------------------------------------------------------------------------
+# Non-finite time claims (L-2)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("claim", ["iat", "auth_time"])
+@pytest.mark.parametrize("value", [float("nan"), float("-inf")], ids=["nan", "minus_infinity"])
+def test_non_finite_time_claim_is_refused(assert_rejected, session_key, claim, value):
+    assert_rejected(_token(session_key, SESSION_ISSUER, **{claim: value}))

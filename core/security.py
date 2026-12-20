@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import math
 import secrets
 import threading
 import time
@@ -148,6 +149,8 @@ def _require_past_time(payload: dict, claim: str) -> None:
     value = payload.get(claim)
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"Token missing or invalid {claim!r} claim")
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError(f"Token {claim!r} is not finite")
     if value > time.time() + _CLOCK_SKEW_SECONDS:
         raise ValueError(f"Token {claim!r} is in the future")
 
