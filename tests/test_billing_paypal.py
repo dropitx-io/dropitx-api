@@ -35,6 +35,7 @@ from pydantic import ValidationError
 from app.billing import router as billing_router
 from app.billing import setup
 from app.billing.config import PRO_PLANS, base_url, billing_configured, manage_url
+from app.billing.paypal import PayPalClient, PayPalError
 from app.billing.paypal import paypal as paypal_client
 from app.billing.router import _retire_pending, account_billing
 from app.main import app
@@ -215,6 +216,11 @@ class FakePayPal:
         self.create_status = 201
         self.approve_host: str | None = "www.sandbox.paypal.com"
         self.cancel_status = 204
+        # An optional JSON error body for every cancel answer, and a queue of
+        # (status, body) answers taken one per cancel call, for a test that
+        # cancels twice. With both unset the answer has no body, as before.
+        self.cancel_body: dict | None = None
+        self.cancel_queue: list[tuple[int, dict | None]] | None = None
         self.created: list[dict] = []
         self.cancelled: list[str] = []
         self.products: list[dict] = []
@@ -296,6 +302,11 @@ class FakePayPal:
         if path.endswith("/cancel"):
             self.cancelled.append(path)
             assert body == {"reason": "OTHER"}
+            status, error_body = self.cancel_status, self.cancel_body
+            if self.cancel_queue:
+                status, error_body = self.cancel_queue.pop(0)
+            if error_body is not None:
+                return httpx.Response(status, json=error_body)
             return httpx.Response(self.cancel_status)
 
         # --- setup command -------------------------------------------------
@@ -1490,6 +1501,159 @@ def test_blocked_event_still_answers_200_when_the_cancel_at_paypal_fails(
     assert resp.json()["result"] == "blocked"
     assert fake_paypal.cancelled == [f"/v1/billing/subscriptions/{old}/cancel"]
     assert plan_of(db, owner.id) == "pro"
+
+
+# --- 3b. A second cancel that PayPal answers 422: already cancelled ---------
+
+# PayPal's 422 body for the cancel of a subscription that is not active or
+# suspended (read in the sandbox on 20 Dec 2026), with its debug id made fake.
+ALREADY_CANCELLED_422 = {
+    "name": "UNPROCESSABLE_ENTITY",
+    "details": [{
+        "issue": "SUBSCRIPTION_STATUS_INVALID",
+        "description": "Invalid subscription status for cancel action; "
+                       "subscription status should be active or suspended.",
+    }],
+    "message": "The requested action could not be performed, semantically incorrect, "
+               "or failed business validation.",
+    "debug_id": "DEBUG-CANCEL-422",
+}
+
+
+def test_second_blocked_cancel_paypal_answers_422_already_cancelled_is_a_success(
+    client, seed, configured, fake_paypal, caplog,
+):
+    """A subscription blocked by two events gets two cancel calls. The first
+    cancels it; PayPal answers the second with 422 SUBSCRIPTION_STATUS_INVALID
+    because it has the subscription cancelled already. That is a success: the
+    second line says the subscription is already cancelled at PayPal, no line
+    says "cancel it there by hand", and both lines still ask for the refund
+    by hand (finding 2 of the sandbox run of 20 Dec 2026)."""
+    db = seed.db
+    owner = seed.user()
+    sub_row(db, owner.id, status="ACTIVE")
+    set_plan(db, owner.id, "pro")
+    old = sub_row(db, owner.id, status="CANCELLED")
+    cancel_path = f"/v1/billing/subscriptions/{old}/cancel"
+    fake_paypal.cancel_queue = [(204, None), (422, ALREADY_CANCELLED_422)]
+    first = billing_event("BILLING.SUBSCRIPTION.ACTIVATED", old, "ACTIVE",
+                          create_time="2026-12-20T10:00:00Z")
+    second = sale_event(old, create_time="2026-12-20T10:05:00Z")
+
+    with caplog.at_level("ERROR"):
+        first_answer = post_event(client, first)
+        second_answer = post_event(client, second)
+
+    assert first_answer.status_code == 200, first_answer.text
+    assert first_answer.json()["result"] == "blocked"
+    assert second_answer.status_code == 200, second_answer.text
+    assert second_answer.json()["result"] == "blocked"
+    assert fake_paypal.cancelled == [cancel_path, cancel_path]
+    assert plan_of(db, owner.id) == "pro"
+    errors = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
+    assert len(errors) == 2, errors
+    assert "It was cancelled at PayPal" in errors[0], errors[0]
+    assert "It is already cancelled at PayPal" in errors[1], errors[1]
+    for line in errors:
+        assert "cancel it there by hand" not in line
+        assert "refund" in line.lower() and "PayPal dashboard" in line
+        assert old in line and "blocked" in line
+    # Nothing of PayPal's error body is in the lines.
+    log_text = "\n".join(errors)
+    assert "semantically incorrect" not in log_text
+    assert "Invalid subscription status" not in log_text
+
+
+@pytest.mark.parametrize(
+    "failure", ["a_500_without_an_issue", "a_422_with_another_issue", "no_answer_at_all"],
+)
+def test_cancel_failing_in_another_way_keeps_the_cancel_it_there_by_hand_wording(
+    failure, client, seed, configured, fake_paypal, caplog,
+):
+    """Only SUBSCRIPTION_STATUS_INVALID means "already cancelled". A cancel
+    that fails in another way — a 500 without an issue, a 422 with another
+    issue, or no answer at all — keeps the wording of today."""
+    db = seed.db
+    owner = seed.user()
+    sub_row(db, owner.id, status="ACTIVE")
+    set_plan(db, owner.id, "pro")
+    old = sub_row(db, owner.id, status="CANCELLED")
+    cancel_path = f"/v1/billing/subscriptions/{old}/cancel"
+    if failure == "a_500_without_an_issue":
+        fake_paypal.cancel_queue = [
+            (500, {"name": "INTERNAL_SERVER_ERROR", "debug_id": "DEBUG-CANCEL-500"}),
+        ]
+    elif failure == "a_422_with_another_issue":
+        fake_paypal.cancel_queue = [(422, {
+            "name": "UNPROCESSABLE_ENTITY",
+            "details": [{"issue": "PERMISSION_DENIED",
+                         "description": "canary-permission-description"}],
+            "debug_id": "DEBUG-CANCEL-PERM",
+        })]
+    else:
+        fake_paypal.unreachable = {cancel_path}
+    event = billing_event("BILLING.SUBSCRIPTION.ACTIVATED", old, "ACTIVE",
+                          create_time="2026-12-20T11:00:00Z")
+
+    with caplog.at_level("ERROR"):
+        answer = post_event(client, event)
+
+    assert answer.status_code == 200, answer.text
+    assert answer.json()["result"] == "blocked"
+    if failure == "no_answer_at_all":
+        assert fake_paypal.cancelled == []
+    else:
+        assert fake_paypal.cancelled == [cancel_path]
+    errors = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
+    assert len(errors) == 1, errors
+    assert "Cancelling it at PayPal failed, so cancel it there by hand" in errors[0], errors[0]
+    assert "It is already cancelled at PayPal" not in errors[0]
+    assert "refund" in errors[0].lower() and "PayPal dashboard" in errors[0]
+
+
+def test_paypal_error_issue_comes_from_the_details_and_nothing_else_does(caplog):
+    """PayPalError.issue is the issue of details[0] when it has PayPal's shape
+    (capitals, digits, underscores), else None. Nothing else of an error body
+    reaches the message of the exception or the log line of _request."""
+    cases = [
+        ("paypal-422-shape", ALREADY_CANCELLED_422, "SUBSCRIPTION_STATUS_INVALID"),
+        ("no-details", {"name": "INTERNAL_SERVER_ERROR", "debug_id": "DEBUG-NO-DETAILS"}, None),
+        ("details-not-a-list", {"details": "invalid", "debug_id": "DEBUG-NOT-LIST"}, None),
+        ("empty-details", {"details": [], "debug_id": "DEBUG-EMPTY"}, None),
+        ("lowercase-issue", {"details": [{"issue": "subscription_status_invalid"}]}, None),
+        ("punctuated-issue", {"details": [{"issue": "SUBSCRIPTION-STATUS-INVALID"}]}, None),
+        ("issue-ending-in-a-newline", {"details": [{"issue": "SUBSCRIPTION_STATUS_INVALID\n"}]}, None),
+        ("not-json", None, None),
+    ]
+    for name, body, expected in cases:
+        def handler(request: httpx.Request, _body=body) -> httpx.Response:
+            if request.url.path == "/v1/oauth2/token":
+                return httpx.Response(200, json={"access_token": FAKE_TOKEN, "expires_in": 300})
+            if _body is None:
+                return httpx.Response(500, text="<html>bad gateway</html>",
+                                      headers={"content-type": "text/html"})
+            return httpx.Response(422, json=_body)
+
+        paypal = PayPalClient()
+        paypal.set_transport(httpx.MockTransport(handler))
+        caplog.clear()
+        with caplog.at_level(logging.WARNING):
+            with pytest.raises(PayPalError) as raised:
+                asyncio.run(paypal.cancel_subscription("I-ISSUETEST"))
+        exc = raised.value
+        assert exc.issue == expected, name
+        assert exc.status_code == (500 if body is None else 422), name
+        assert exc.debug_id == (body or {}).get("debug_id"), name
+        assert str(exc) == (
+            f"PayPal call failed (status {exc.status_code}, debug_id {exc.debug_id})"
+        ), name
+        warnings = [r.getMessage() for r in caplog.records]
+        assert len(warnings) == 1, (name, warnings)
+        assert f"issue={expected}" in warnings[0], (name, warnings[0])
+        for forbidden in ("Invalid subscription status", "semantically incorrect",
+                          "bad gateway", "canary-permission-description", "details"):
+            assert forbidden not in str(exc), (name, str(exc))
+            assert forbidden not in warnings[0], (name, warnings[0])
 
 
 # --- 4. The checkout reuses a pending subscription of the same period ---

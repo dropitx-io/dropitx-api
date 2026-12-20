@@ -13,6 +13,7 @@ import asyncio
 import base64
 import json
 import logging
+import re
 import time
 import uuid
 from urllib.parse import quote
@@ -29,14 +30,20 @@ TOKEN_PATH = "/v1/oauth2/token"
 # A token is fetched again this many seconds before PayPal says it runs out.
 TOKEN_MARGIN_SECONDS = 60.0
 _JSON = {"Content-Type": "application/json"}
+# The shape of PayPal's issue codes, SUBSCRIPTION_STATUS_INVALID is one.
+_ISSUE_SHAPE = re.compile(r"^[A-Z0-9_]+$")
 
 
 class PayPalError(Exception):
     """A call failed: PayPal answered an error status, or did not answer at all."""
 
-    def __init__(self, status_code: int | None, debug_id: str | None = None):
+    def __init__(self, status_code: int | None, debug_id: str | None = None,
+                 issue: str | None = None):
         self.status_code = status_code
         self.debug_id = debug_id
+        # The issue code of an error body's first detail, when it has PayPal's
+        # own shape. No other text of a body is kept.
+        self.issue = issue
         super().__init__(f"PayPal call failed (status {status_code}, debug_id {debug_id})")
 
 
@@ -48,6 +55,25 @@ def _debug_id(response: httpx.Response) -> str | None:
         return None
     debug_id = body.get("debug_id") if isinstance(body, dict) else None
     return debug_id if isinstance(debug_id, str) else None
+
+
+def _issue_of(response: httpx.Response) -> str | None:
+    """PayPal's issue code from the first item of an error body's details, and
+    nothing else from that body: only a string of capitals, digits and
+    underscores passes."""
+    try:
+        body = response.json()
+    except ValueError:
+        return None
+    details = body.get("details") if isinstance(body, dict) else None
+    if not isinstance(details, list) or not details or not isinstance(details[0], dict):
+        return None
+    issue = details[0].get("issue")
+    # fullmatch, not match: the $ of the pattern alone lets a final newline
+    # through, and a newline must not get into a log line.
+    if isinstance(issue, str) and _ISSUE_SHAPE.fullmatch(issue):
+        return issue
+    return None
 
 
 class PayPalMissingId(PayPalError):
@@ -106,11 +132,12 @@ class PayPalClient:
             logger.warning("PayPal %s %s failed: %s", method, path, type(exc).__name__)
             raise PayPalError(None) from None
         if response.status_code // 100 != 2:
+            debug_id, issue = _debug_id(response), _issue_of(response)
             logger.warning(
-                "PayPal %s %s answered %s debug_id=%s", method, path, response.status_code,
-                _debug_id(response),
+                "PayPal %s %s answered %s debug_id=%s issue=%s",
+                method, path, response.status_code, debug_id, issue,
             )
-            raise PayPalError(response.status_code, _debug_id(response))
+            raise PayPalError(response.status_code, debug_id, issue)
         return response
 
     def _client(self) -> httpx.AsyncClient:
