@@ -116,21 +116,7 @@ async def publish(
     delete_token = generate_delete_token()
     mime_type = _publish_mime_type(body.language, body.filename)
 
-    # Upload to Supabase Storage
-    client = get_admin_client()
-    try:
-        await asyncio.to_thread(
-            lambda: client.storage.from_("html-files").upload(
-                storage_path,
-                body.content.encode("utf-8"),
-                file_options={"content-type": f"{mime_type}; charset=utf-8", "upsert": "true"},
-            ),
-        )
-    except Exception as exc:
-        logger.error("Storage upload failed for slug=%s: %s", slug, exc)
-        raise HTTPException(status_code=500, detail="Failed to upload content") from exc
-
-    # Insert into shares table
+    # Everything the shares row needs is known before any write.
     # No text extraction for any encrypted row (design §4): legacy server-side
     # encryption and DXE1 rows both store ciphertext only.
     plain_text = None if body.encrypted else _plain_text(body.content, mime_type)
@@ -163,41 +149,77 @@ async def publish(
         explicit_language=body.language,
     )
 
-    try:
-        share_data: dict = {
-            "slug": slug,
-            "user_id": user.id,
-            "storage_path": storage_path,
-            "filename": filename,
-            "title": body.title,
-            "is_private": body.is_private,
-            "delete_token": delete_token,
-            "content_text": None if plain_text is None else plain_text[:5000],
-            "file_size": len(body.content.encode("utf-8")),
-            "mime_type": mime_type,
-            "source": "editor",
-            "encrypted": body.encrypted,
-            "encryption_iv": body.encryption_iv,
-            "encryption_salt": body.encryption_salt,
-            "burn_after_reading": body.burn_after_reading,
-            "one_time_download": body.one_time_download,
-            "expires_at": expires_at,
-        }
-        if detected_language:
-            share_data["language"] = detected_language
-        if body.max_downloads is not None:
-            share_data["max_downloads"] = body.max_downloads
-        if body.password:
-            share_data["password_hash"] = hash_password(body.password)
+    client = get_admin_client()
 
-        await asyncio.to_thread(
+    share_data: dict = {
+        "slug": slug,
+        "user_id": user.id,
+        "storage_path": storage_path,
+        "filename": filename,
+        "title": body.title,
+        "is_private": body.is_private,
+        "delete_token": delete_token,
+        "content_text": None if plain_text is None else plain_text[:5000],
+        "file_size": len(body.content.encode("utf-8")),
+        "mime_type": mime_type,
+        "source": "editor",
+        "encrypted": body.encrypted,
+        "encryption_iv": body.encryption_iv,
+        "encryption_salt": body.encryption_salt,
+        "burn_after_reading": body.burn_after_reading,
+        "one_time_download": body.one_time_download,
+        "expires_at": expires_at,
+    }
+    if detected_language:
+        share_data["language"] = detected_language
+    if body.max_downloads is not None:
+        share_data["max_downloads"] = body.max_downloads
+    if body.password:
+        share_data["password_hash"] = hash_password(body.password)
+
+    # Claim the slug before any storage write: shares.slug is UNIQUE, so this
+    # insert is the atomic claim. A taken slug answers 409 here, before a byte
+    # is stored — also when the slug-uniqueness check failed above and the
+    # publish proceeded optimistically, and for two requests racing for the
+    # same slug: the storage upsert that used to run first overwrote the
+    # existing share's page, and the failed insert then deleted that object.
+    try:
+        resp = await asyncio.to_thread(
             lambda: client.table("shares").insert(share_data).execute(),
         )
+        share_row = resp.data[0]
     except Exception as exc:
+        if getattr(exc, "sqlstate", None) == "23505":  # unique_violation: slug taken
+            logger.info("Publish refused, slug already taken: slug=%s", slug)
+            raise HTTPException(status_code=409, detail="Slug already taken") from exc
         logger.error("DB insert failed for slug=%s: %s", slug, db_error(exc))
-        # Compensating transaction: remove uploaded file
-        await _cleanup_storage(storage_path)
         raise HTTPException(status_code=500, detail="Failed to save share") from exc
+
+    # Upload to Supabase Storage only after the row has claimed the slug.
+    # "upsert" stays: after the claim, that path can hold only an object that
+    # no row owns. If the upload fails, remove the row this request inserted
+    # so the slug is free again.
+    try:
+        await asyncio.to_thread(
+            lambda: client.storage.from_("html-files").upload(
+                storage_path,
+                body.content.encode("utf-8"),
+                file_options={"content-type": f"{mime_type}; charset=utf-8", "upsert": "true"},
+            ),
+        )
+    except Exception as exc:
+        logger.error("Storage upload failed for slug=%s: %s", slug, exc)
+        try:
+            await asyncio.to_thread(
+                lambda: client.table("shares").delete().eq("id", share_row["id"]).execute(),
+            )
+        except Exception as del_exc:
+            logger.warning(
+                "Failed to remove the inserted share row for slug=%s: %s",
+                slug,
+                db_error(del_exc),
+            )
+        raise HTTPException(status_code=500, detail="Failed to upload content") from exc
 
     return PublishResponse(
         slug=slug,
@@ -236,22 +258,10 @@ async def _resolve_custom_slug(custom_slug: str) -> str:
         raise
     except Exception as exc:
         logger.warning("Slug uniqueness check failed: %s", exc)
-        # Proceed optimistically if check fails
+        # Proceeding is safe: the INSERT below is the real claim — a slug taken
+        # in the meantime fails there with SQLSTATE 23505 and answers 409.
 
     return custom_slug
-
-
-async def _cleanup_storage(storage_path: str) -> None:
-    """Remove uploaded file from storage (compensating transaction)."""
-    try:
-        client = get_admin_client()
-        await asyncio.to_thread(
-            lambda: client.storage.from_("html-files").remove([storage_path]),
-        )
-    except Exception:
-        logger.warning(
-            "Failed to cleanup storage path=%s", storage_path, exc_info=True
-        )
 
 
 # ---------------------------------------------------------------------------
