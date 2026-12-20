@@ -321,6 +321,7 @@ def test_t6_response_with_a_chosen_slug_matches_the_contract(client, seed):
     datetime.fromisoformat(body["expires_at"])
     assert body["password_protected"] is True
     assert body["language"] == "html"
+    seed.adopt(slug)
 
 
 def test_t6_response_without_a_chosen_slug_matches_the_contract(client, seed):
