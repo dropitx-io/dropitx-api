@@ -123,7 +123,7 @@ def _cert_for_kid(kind: _TokenKind, kid: str) -> str:
         certs = _fetch_certs(kind, force=True)
     cert = certs.get(kid)
     if not isinstance(cert, str) or not cert:
-        raise ValueError(f"No matching Firebase signing cert for kid={kid}")
+        raise ValueError(f"No matching Firebase signing cert for kid={kid[:64]!r}")
     return cert
 
 
@@ -136,9 +136,9 @@ def _cert_public_key(kid: str, cert_pem: str):
     try:
         public_key = x509.load_pem_x509_certificate(cert_pem.encode()).public_key()
     except (ValueError, TypeError):
-        raise ValueError(f"No matching Firebase signing cert for kid={kid}") from None
+        raise ValueError(f"No matching Firebase signing cert for kid={kid[:64]!r}") from None
     if not isinstance(public_key, RSAPublicKey):
-        raise ValueError(f"No matching Firebase signing cert for kid={kid}")
+        raise ValueError(f"No matching Firebase signing cert for kid={kid[:64]!r}")
     return public_key
 
 
@@ -177,8 +177,9 @@ def verify_firebase_jwt(token: str) -> dict:
 
     try:
         header = jwt.get_unverified_header(token)
-        if header.get("alg") != "RS256":
-            raise ValueError(f"Unexpected alg {header.get('alg')!r}, expected RS256")
+        alg = header.get("alg")
+        if alg != "RS256":
+            raise ValueError(f"Unexpected alg {str(alg)[:32]!r}, expected RS256")
         kid = header.get("kid")
         if not kid:
             raise ValueError("Token header missing 'kid'")

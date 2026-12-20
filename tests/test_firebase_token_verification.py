@@ -706,3 +706,44 @@ def test_pyjwt_floor_is_2_15_0():
     assert 'name = "pyjwt", extras = ["crypto"], specifier = ">=2.15.0"' in (repo / "uv.lock").read_text()
     installed = tuple(int(p) for p in importlib.metadata.version("pyjwt").split("."))
     assert installed >= (2, 15, 0)
+
+
+# ---------------------------------------------------------------------------
+# Refusal texts truncate sender-chosen values (N-1)
+# ---------------------------------------------------------------------------
+
+
+def test_refusal_text_truncates_a_huge_kid(certs, session_key):
+    from core import security
+
+    # A kid long enough to bloat the refusal text, but short enough that the
+    # whole token stays under the 8192-character cap and reaches the kid check.
+    huge_kid = "K" * 5000
+    token = jwt.encode(
+        _claims_for(SESSION_ISSUER),
+        session_key.private_pem,
+        algorithm="RS256",
+        headers={"kid": huge_kid},
+    )
+    with pytest.raises(ValueError) as exc:
+        security.verify_firebase_jwt(token)
+
+    message = str(exc.value)
+    assert message.startswith("No matching Firebase signing cert for kid=")
+    assert huge_kid[:64] in message
+    assert huge_kid not in message
+    assert len(message) < 200
+
+
+def test_refusal_text_truncates_a_long_alg(certs, session_key):
+    from core import security
+
+    long_alg = "PS" + "9" * 1000
+    token = _hand_built_token({"alg": long_alg, "typ": "JWT", "kid": KID}, _claims_for(SESSION_ISSUER))
+    with pytest.raises(ValueError) as exc:
+        security.verify_firebase_jwt(token)
+
+    message = str(exc.value)
+    assert message.startswith("Unexpected alg ")
+    assert long_alg[:32] in message
+    assert long_alg not in message
