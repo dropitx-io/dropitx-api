@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import math
 import secrets
 import threading
 import time
@@ -14,6 +15,7 @@ import bcrypt
 import httpx
 import jwt
 from cryptography import x509
+from cryptography.hazmat.primitives.asymmetric.rsa import RSAPublicKey
 
 from core.config import settings
 
@@ -32,6 +34,11 @@ _CERTS_REFETCH_MIN_INTERVAL = 60
 # out the fetch timeout.
 _CERTS_FAILURE_BACKOFF = 30
 _CLOCK_SKEW_SECONDS = 60
+# Refused before any parsing: a legitimate Firebase ID token or session cookie
+# carries the standard claims plus at most 1000 bytes of custom claims (Google
+# refuses larger claim payloads), which stays a few KB; anything bigger is a
+# hostile token that would be fully parsed before its signature is checked.
+_MAX_TOKEN_LENGTH = 8192
 
 
 @dataclass
@@ -115,20 +122,24 @@ def _cert_for_kid(kind: _TokenKind, kid: str) -> str:
     if kid not in certs:
         certs = _fetch_certs(kind, force=True)
     cert = certs.get(kid)
-    if not cert:
-        raise ValueError(f"No matching Firebase signing cert for kid={kid}")
+    if not isinstance(cert, str) or not cert:
+        raise ValueError(f"No matching Firebase signing cert for kid={kid[:64]!r}")
     return cert
 
 
 def _cert_public_key(kid: str, cert_pem: str):
     """Public key of a kid's PEM cert (Google publishes certs, not bare keys).
 
-    A cert that does not parse counts as a kid miss, with the same error text.
+    A cert that does not parse, or whose public key is not RSA, counts as a
+    kid miss, with the same error text.
     """
     try:
-        return x509.load_pem_x509_certificate(cert_pem.encode()).public_key()
-    except ValueError:
-        raise ValueError(f"No matching Firebase signing cert for kid={kid}") from None
+        public_key = x509.load_pem_x509_certificate(cert_pem.encode()).public_key()
+    except (ValueError, TypeError):
+        raise ValueError(f"No matching Firebase signing cert for kid={kid[:64]!r}") from None
+    if not isinstance(public_key, RSAPublicKey):
+        raise ValueError(f"No matching Firebase signing cert for kid={kid[:64]!r}")
+    return public_key
 
 
 def _kind_for_issuer(issuer: object) -> _TokenKind:
@@ -143,6 +154,8 @@ def _require_past_time(payload: dict, claim: str) -> None:
     value = payload.get(claim)
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"Token missing or invalid {claim!r} claim")
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError(f"Token {claim!r} is not finite")
     if value > time.time() + _CLOCK_SKEW_SECONDS:
         raise ValueError(f"Token {claim!r} is in the future")
 
@@ -155,14 +168,18 @@ def verify_firebase_jwt(token: str) -> dict:
     exp/iat/auth_time/sub claims. Returns a dict with at least 'sub' (the
     Firebase uid). Raises ValueError on any invalid/expired token.
     """
+    if not isinstance(token, (str, bytes)) or len(token) > _MAX_TOKEN_LENGTH:
+        raise ValueError("Firebase token is not a string or is too long")
+
     project_id = settings.firebase_project_id
     if not project_id:
         raise ValueError("FIREBASE_PROJECT_ID is not configured")
 
     try:
         header = jwt.get_unverified_header(token)
-        if header.get("alg") != "RS256":
-            raise ValueError(f"Unexpected alg {header.get('alg')!r}, expected RS256")
+        alg = header.get("alg")
+        if alg != "RS256":
+            raise ValueError(f"Unexpected alg {str(alg)[:32]!r}, expected RS256")
         kid = header.get("kid")
         if not kid:
             raise ValueError("Token header missing 'kid'")

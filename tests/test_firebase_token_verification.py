@@ -588,3 +588,162 @@ def test_crit_header_marker_is_not_copied_into_the_refusal(certs, session_key):
 
     assert marker not in str(exc.value)
     assert token not in str(exc.value)
+
+
+# ---------------------------------------------------------------------------
+# Cert table entries that cannot yield an RSA public key (L-1)
+# ---------------------------------------------------------------------------
+
+
+def _ec_cert_pem() -> str:
+    """A self-signed cert whose public key is EC, not RSA."""
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "test")])
+    now = datetime.datetime.now(datetime.timezone.utc)
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - datetime.timedelta(days=1))
+        .not_valid_after(now + datetime.timedelta(days=30))
+        .sign(key, hashes.SHA256())
+    )
+    return cert.public_bytes(serialization.Encoding.PEM).decode()
+
+
+@pytest.mark.parametrize("entry", ["ec_cert", "list", "object"])
+def test_cert_entry_that_cannot_yield_an_rsa_key_is_a_kid_miss(certs, session_key, entry):
+    from core import security
+
+    assert _claims(_token(session_key, SESSION_ISSUER))["sub"] == "uid-1"  # control
+    session_kind = next(k for k in security._TOKEN_KINDS if k.certs_url == SESSION_CERTS_URL)
+    session_kind.certs[KID] = {
+        "ec_cert": _ec_cert_pem,
+        "list": lambda: ["-----BEGIN CERTIFICATE-----", "not really"],
+        "object": object,
+    }[entry]()
+
+    with pytest.raises(ValueError) as exc:
+        security.verify_firebase_jwt(_token(session_key, SESSION_ISSUER))
+    assert str(exc.value).startswith("No matching Firebase signing cert for kid=")
+
+    with pytest.raises(HTTPException) as http_exc:
+        _claims(_token(session_key, SESSION_ISSUER))
+    assert http_exc.value.status_code == 401
+
+
+# ---------------------------------------------------------------------------
+# Non-finite time claims (L-2)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("claim", ["iat", "auth_time"])
+@pytest.mark.parametrize("value", [float("nan"), float("-inf")], ids=["nan", "minus_infinity"])
+def test_non_finite_time_claim_is_refused(assert_rejected, session_key, claim, value):
+    assert_rejected(_token(session_key, SESSION_ISSUER, **{claim: value}))
+
+
+# ---------------------------------------------------------------------------
+# Token type and length cap (L-3)
+# ---------------------------------------------------------------------------
+
+
+def test_token_longer_than_the_cap_is_refused(certs, session_key):
+    from core import security
+
+    token = jwt.encode(
+        _claims_for(SESSION_ISSUER, padding="x" * 9000),
+        session_key.private_pem,
+        algorithm="RS256",
+        headers={"kid": KID},
+    )
+    assert len(token) > 8192
+
+    with pytest.raises(ValueError) as exc:
+        security.verify_firebase_jwt(token)
+    assert "too long" in str(exc.value)
+
+    with pytest.raises(HTTPException) as http_exc:
+        _claims(token)
+    assert http_exc.value.status_code == 401
+
+
+@pytest.mark.parametrize("bad", [None, 123, ["token"], {"token": 1}])
+def test_token_that_is_not_a_string_or_bytes_is_refused_before_parsing(certs, session_key, bad, monkeypatch):
+    from core import security
+
+    calls = []
+    monkeypatch.setattr(jwt, "get_unverified_header", lambda t: calls.append(t))
+
+    with pytest.raises(ValueError):
+        security.verify_firebase_jwt(bad)
+    assert calls == []  # refused before any parsing
+
+
+def test_bytes_token_of_a_normal_length_still_verifies(certs, session_key):
+    from core import security
+
+    claims = security.verify_firebase_jwt(_token(session_key, SESSION_ISSUER).encode())
+    assert claims["sub"] == "uid-1"
+
+
+# ---------------------------------------------------------------------------
+# PyJWT floor (L-4)
+# ---------------------------------------------------------------------------
+
+
+def test_pyjwt_floor_is_2_15_0():
+    import importlib.metadata
+    from pathlib import Path
+
+    repo = Path(__file__).resolve().parents[1]
+    assert "pyjwt[crypto]>=2.15.0" in (repo / "requirements.txt").read_text()
+    assert "pyjwt[crypto]>=2.15.0" in (repo / "pyproject.toml").read_text()
+    assert 'name = "pyjwt", extras = ["crypto"], specifier = ">=2.15.0"' in (repo / "uv.lock").read_text()
+    installed = tuple(int(p) for p in importlib.metadata.version("pyjwt").split("."))
+    assert installed >= (2, 15, 0)
+
+
+# ---------------------------------------------------------------------------
+# Refusal texts truncate sender-chosen values (N-1)
+# ---------------------------------------------------------------------------
+
+
+def test_refusal_text_truncates_a_huge_kid(certs, session_key):
+    from core import security
+
+    # A kid long enough to bloat the refusal text, but short enough that the
+    # whole token stays under the 8192-character cap and reaches the kid check.
+    huge_kid = "K" * 5000
+    token = jwt.encode(
+        _claims_for(SESSION_ISSUER),
+        session_key.private_pem,
+        algorithm="RS256",
+        headers={"kid": huge_kid},
+    )
+    with pytest.raises(ValueError) as exc:
+        security.verify_firebase_jwt(token)
+
+    message = str(exc.value)
+    assert message.startswith("No matching Firebase signing cert for kid=")
+    assert huge_kid[:64] in message
+    assert huge_kid not in message
+    assert len(message) < 200
+
+
+def test_refusal_text_truncates_a_long_alg(certs, session_key):
+    from core import security
+
+    long_alg = "PS" + "9" * 1000
+    token = _hand_built_token({"alg": long_alg, "typ": "JWT", "kid": KID}, _claims_for(SESSION_ISSUER))
+    with pytest.raises(ValueError) as exc:
+        security.verify_firebase_jwt(token)
+
+    message = str(exc.value)
+    assert message.startswith("Unexpected alg ")
+    assert long_alg[:32] in message
+    assert long_alg not in message
