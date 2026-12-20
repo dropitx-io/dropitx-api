@@ -148,8 +148,13 @@ second time.
 
 ## Refunds
 
-Refund in PayPal's dashboard, on the transaction of the sale. Nothing is
-refunded from here: the API only reads what PayPal then sends.
+Refund in PayPal's dashboard, on the transaction of the sale, or with the
+refunds call of PayPal's payments API. Nothing is refunded from here: the API
+only reads what PayPal then sends. Which event a refund sends depends on the
+call: a refund of a sale (the dashboard, or
+`POST /v1/payments/sale/{id}/refund`) sends `PAYMENT.SALE.REFUNDED`, and a
+refund of a payment capture (`POST /v2/payments/captures/{id}/refund`) sends
+`PAYMENT.CAPTURE.REFUNDED`. Both families follow the same rules:
 
 - A **full refund** of the current period ends Pro at once. The current
   period is the newest sale of a live subscription, and the refund is full
@@ -167,8 +172,12 @@ or `false`; left empty it is `true`. With `false`, refund and reversal events
 are answered `ignored` and nothing changes. With any other value, such as
 `True` or a typo, the app refuses to start and names the setting and its value.
 
-After this deploy, run the setup command again (step 3): the webhook must
-get `PAYMENT.SALE.REFUNDED`, and the command corrects a webhook that lacks it.
+A live database gets `infra/init/11_paypal_billing.sql` applied again by hand
+before the setup command (the file is idempotent). After this deploy, run the
+setup command again (step 3): the webhook must get the four refund and
+reversal events now — `PAYMENT.SALE.REFUNDED`, `PAYMENT.SALE.REVERSED`,
+`PAYMENT.CAPTURE.REFUNDED`, `PAYMENT.CAPTURE.REVERSED` — and the command
+corrects a webhook that lacks them.
 
 ### When the log asks for a refund by hand
 
@@ -185,10 +194,11 @@ refund arrived before PayPal's event for its sale. Find that sale in PayPal.
 If the refund was full, cancel its subscription by hand in PayPal: the
 `CANCELLED` event then ends Pro.
 
-**Reversals.** PayPal can take a sale back (a chargeback is one reason):
-`PAYMENT.SALE.REVERSED` is handled like a full refund of that sale, under
-the same setting. Run the setup command again after the deploy so that the
-webhook gets both events.
+**Reversals.** PayPal can take a payment back (a chargeback is one reason):
+a reversed sale sends `PAYMENT.SALE.REVERSED`, and PayPal reversing a payment
+capture sends `PAYMENT.CAPTURE.REVERSED`. Both are handled like a full refund
+of that sale, under the same setting. Run the setup command again after the
+deploy so that the webhook gets all four refund and reversal events.
 
 ## PayPal's own go-live checklist
 
