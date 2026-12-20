@@ -34,6 +34,11 @@ _CERTS_REFETCH_MIN_INTERVAL = 60
 # out the fetch timeout.
 _CERTS_FAILURE_BACKOFF = 30
 _CLOCK_SKEW_SECONDS = 60
+# Refused before any parsing: a legitimate Firebase ID token or session cookie
+# carries the standard claims plus at most 1000 bytes of custom claims (Google
+# refuses larger claim payloads), which stays a few KB; anything bigger is a
+# hostile token that would be fully parsed before its signature is checked.
+_MAX_TOKEN_LENGTH = 8192
 
 
 @dataclass
@@ -163,6 +168,9 @@ def verify_firebase_jwt(token: str) -> dict:
     exp/iat/auth_time/sub claims. Returns a dict with at least 'sub' (the
     Firebase uid). Raises ValueError on any invalid/expired token.
     """
+    if not isinstance(token, (str, bytes)) or len(token) > _MAX_TOKEN_LENGTH:
+        raise ValueError("Firebase token is not a string or is too long")
+
     project_id = settings.firebase_project_id
     if not project_id:
         raise ValueError("FIREBASE_PROJECT_ID is not configured")

@@ -645,3 +645,47 @@ def test_cert_entry_that_cannot_yield_an_rsa_key_is_a_kid_miss(certs, session_ke
 @pytest.mark.parametrize("value", [float("nan"), float("-inf")], ids=["nan", "minus_infinity"])
 def test_non_finite_time_claim_is_refused(assert_rejected, session_key, claim, value):
     assert_rejected(_token(session_key, SESSION_ISSUER, **{claim: value}))
+
+
+# ---------------------------------------------------------------------------
+# Token type and length cap (L-3)
+# ---------------------------------------------------------------------------
+
+
+def test_token_longer_than_the_cap_is_refused(certs, session_key):
+    from core import security
+
+    token = jwt.encode(
+        _claims_for(SESSION_ISSUER, padding="x" * 9000),
+        session_key.private_pem,
+        algorithm="RS256",
+        headers={"kid": KID},
+    )
+    assert len(token) > 8192
+
+    with pytest.raises(ValueError) as exc:
+        security.verify_firebase_jwt(token)
+    assert "too long" in str(exc.value)
+
+    with pytest.raises(HTTPException) as http_exc:
+        _claims(token)
+    assert http_exc.value.status_code == 401
+
+
+@pytest.mark.parametrize("bad", [None, 123, ["token"], {"token": 1}])
+def test_token_that_is_not_a_string_or_bytes_is_refused_before_parsing(certs, session_key, bad, monkeypatch):
+    from core import security
+
+    calls = []
+    monkeypatch.setattr(jwt, "get_unverified_header", lambda t: calls.append(t))
+
+    with pytest.raises(ValueError):
+        security.verify_firebase_jwt(bad)
+    assert calls == []  # refused before any parsing
+
+
+def test_bytes_token_of_a_normal_length_still_verifies(certs, session_key):
+    from core import security
+
+    claims = security.verify_firebase_jwt(_token(session_key, SESSION_ISSUER).encode())
+    assert claims["sub"] == "uid-1"
