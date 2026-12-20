@@ -12,7 +12,8 @@ from datetime import datetime, timezone
 
 import bcrypt
 import httpx
-from jose import jwt, JWTError, JWSError
+import jwt
+from cryptography import x509
 
 from core.config import settings
 
@@ -119,6 +120,17 @@ def _cert_for_kid(kind: _TokenKind, kid: str) -> str:
     return cert
 
 
+def _cert_public_key(kid: str, cert_pem: str):
+    """Public key of a kid's PEM cert (Google publishes certs, not bare keys).
+
+    A cert that does not parse counts as a kid miss, with the same error text.
+    """
+    try:
+        return x509.load_pem_x509_certificate(cert_pem.encode()).public_key()
+    except ValueError:
+        raise ValueError(f"No matching Firebase signing cert for kid={kid}") from None
+
+
 def _kind_for_issuer(issuer: object) -> _TokenKind:
     if isinstance(issuer, str):
         for kind in _TOKEN_KINDS:
@@ -155,18 +167,22 @@ def verify_firebase_jwt(token: str) -> dict:
         if not kid:
             raise ValueError("Token header missing 'kid'")
 
-        kind = _kind_for_issuer(jwt.get_unverified_claims(token).get("iss"))
+        claims = jwt.decode(token, options={"verify_signature": False})
+        if not isinstance(claims, dict):
+            raise ValueError("Token payload is not a JSON object")
+        kind = _kind_for_issuer(claims.get("iss"))
         cert = _cert_for_kid(kind, kid)
+        public_key = _cert_public_key(kid, cert)
 
         payload = jwt.decode(
             token,
-            cert,
+            public_key,
             algorithms=["RS256"],
             audience=project_id,
             issuer=f"{kind.issuer_prefix}{project_id}",
-            options={"require_exp": True, "require_aud": True, "require_iss": True, "require_iat": True},
+            options={"require": ["exp", "aud", "iss", "iat"]},
         )
-    except (JWTError, JWSError) as exc:
+    except jwt.exceptions.PyJWTError as exc:
         raise ValueError(f"Invalid Firebase token: {exc}") from exc
 
     _require_past_time(payload, "iat")
