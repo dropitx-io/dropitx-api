@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import unicodedata
 from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.exceptions import HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from app.dependencies import User, get_client_ip, get_current_user
 from app.v1.document_helpers import content_gone_410, content_is_gone, guard_content_not_gone, share_gone_now
@@ -42,6 +43,25 @@ def _plain_text(content: str, mime_type: str) -> str:
     return extract_text_from_html(content)
 
 
+def _slug_has_unsafe_shape(slug: str) -> bool:
+    """True when a chosen slug must be refused: it carries a path separator
+    ('/' or '\\'), a character the storage delete request cannot carry, or
+    one of the other control characters. A separator would make the page
+    path name another share's object — a multi-file member lives at
+    shares/<share>/<NNN>-<filename>.
+
+    The characters the delete request cannot carry, measured on the app's
+    own StorageBucket.remove (boto3 delete_objects, core/db.py remove):
+    U+0000 to U+0008, U+000B, U+000C, U+000E to U+001F, U+FFFE and U+FFFF —
+    its XML raises MalformedXML with the illegal character code on each, so
+    an object under such a slug could never be removed again. Tab, line
+    feed and carriage return are carried unchanged (measured for all
+    three); they and the rest of Cc are refused anyway, because they are no
+    letters for a name. Every other slug stays accepted: dots, underscores,
+    upper case, characters outside ASCII, one to one hundred characters."""
+    return any(ch in "/\\\ufffe\uffff" or unicodedata.category(ch) == "Cc" for ch in slug)
+
+
 class PublishRequest(BaseModel):
     content: str = Field(..., min_length=1, max_length=PUBLISH_BYTES_MAX)
     filename: str | None = None
@@ -62,6 +82,15 @@ class PublishRequest(BaseModel):
     password: str | None = Field(default=None, max_length=128)
     # Language for syntax highlighting
     language: str | None = Field(default=None, description="Programming language for syntax highlighting")
+
+    @field_validator("custom_slug")
+    @classmethod
+    def _chosen_slug_has_a_safe_shape(cls, value: str | None) -> str | None:
+        if value is not None and _slug_has_unsafe_shape(value):
+            raise ValueError(
+                "Slug must not contain a path separator, a control character or a non-character"
+            )
+        return value
 
 
 class PublishResponse(BaseModel):
@@ -196,9 +225,10 @@ async def publish(
         raise HTTPException(status_code=500, detail="Failed to save share") from exc
 
     # Upload to Supabase Storage only after the row has claimed the slug.
-    # "upsert" stays: after the claim, that path can hold only an object that
-    # no row owns. If the upload fails, remove the row this request inserted
-    # so the slug is free again.
+    # "upsert" stays: after the claim, for a chosen slug that passes the
+    # shape check, that path can hold only an object that no row owns. If
+    # the upload fails, remove the row this request inserted so the slug is
+    # free again.
     try:
         await asyncio.to_thread(
             lambda: client.storage.from_("html-files").upload(
