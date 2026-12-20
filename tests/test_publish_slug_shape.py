@@ -191,3 +191,78 @@ def test_c_a_slug_of_exactly_100_characters_stays_accepted(client, seed):
     seed.adopt(slug)
     assert response.json()["slug"] == slug
     assert _read_back(f"shares/{slug}.html") == content.encode("utf-8")
+
+
+def _b64url(raw: bytes) -> str:
+    import base64
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def test_d_encrypted_flow_with_a_taken_slug_while_its_check_fails_answers_409(
+    client, seed, monkeypatch
+):
+    """D: the encrypted flow's slug check is made to raise, so the publish
+    proceeds onto a taken slug and the claim insert fails with SQLSTATE 23505.
+    The publish path answers 409 "Slug already taken" there; the encrypted flow
+    answered 500 "Failed to save share" for the same failure. The stub records
+    that it replaced the check and that the check raised, so a refactor that
+    silences the stub cannot turn this into a duplicate of the healthy check."""
+    from app.internal.e2ee import DXE1_MAGIC, WRAP_LEN
+
+    act_as(seed.user())
+    slug = _slug("e2ee409")
+    first = _publish(client, slug, "<!doctype html><h1>the original page</h1>")
+    assert first.status_code == 200, first.text
+    seed.adopt(slug)
+
+    admin = get_admin_client()
+    real_table = admin.table
+    replaced: list[str] = []
+    raised: list[str] = []
+
+    def table_with_failing_slug_check(name):
+        builder = real_table(name)
+        if name != "shares":
+            return builder
+        real_select = builder.select
+
+        def select(*args, **kwargs):
+            b = real_select(*args, **kwargs)
+            # The slug check is this flow's only select("slug") on the shares
+            # table (seed.adopt selects "*", the assertions select "id").
+            if args == ("slug",) and not kwargs:
+                replaced.append("select('slug') on shares")
+
+                def boom():
+                    raised.append("slug-check execute")
+                    raise RuntimeError("simulated slug-check failure")
+
+                b.execute = boom
+            return b
+
+        builder.select = select
+        return builder
+
+    monkeypatch.setattr(admin, "table", table_with_failing_slug_check)
+
+    # The server stores the container as opaque bytes; this attempt never gets
+    # as far as an upload, so the body only needs the magic the reader checks.
+    container = DXE1_MAGIC + b"\x00" * 48
+    resp = client.post(
+        "/api/encrypted",
+        files={"file": ("item.dxe", container, "application/octet-stream")},
+        data={"dek_wrapped_owner": _b64url(b"\x01" * WRAP_LEN), "custom_slug": slug},
+        headers=unique_ip(),
+    )
+
+    assert replaced == ["select('slug') on shares"], replaced
+    assert raised == ["slug-check execute"], raised
+    assert (resp.status_code, resp.json()["detail"]) == (409, "Slug already taken"), (
+        f"encrypted publish with a taken slug answered {resp.status_code} {resp.text}"
+    )
+    rows = seed.db.table("shares").select("id").eq("slug", slug).execute().data
+    assert len(rows) == 1, rows
+    # The container uploads only after the claim row exists, so the failed
+    # attempt must have stored nothing.
+    listed = get_admin_client().storage.from_("html-files").list(prefix=f"shares/{slug}/")
+    assert listed == [], listed
