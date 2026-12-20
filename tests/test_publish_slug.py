@@ -12,7 +12,10 @@ Now the shares row is inserted first: its unique slug is the atomic claim (the
 same mechanism as the CLI upload, `app/internal/cli_upload.py`). A taken slug
 answers 409 "Slug already taken" before a byte is stored — also when the check
 itself fails. If the upload fails afterwards, the row this request inserted is
-removed again and the slug is free.
+removed again and the slug is free. And for a chosen slug that passes the
+shape check (no path separator, no control character), the upload path can
+hold only an object that no row owns: a slug with no separator cannot name a
+member key of another share's multi-file upload.
 
 Runs against the real Postgres + MinIO from CI; only what a case needs is ever
 patched (the slug-check SELECT in T1, the shares insert in T5, the storage

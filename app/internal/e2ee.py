@@ -539,6 +539,9 @@ async def create_encrypted_share(
             lambda: client.table("shares").insert(row).execute()
         )
     except Exception as exc:
+        if getattr(exc, "sqlstate", None) == "23505":  # unique_violation: slug taken
+            logger.info("Encrypted publish refused, slug already taken: slug=%s", slug)
+            raise HTTPException(status_code=409, detail="Slug already taken") from exc
         logger.error("DB insert failed for slug=%s: %s", slug, db_error(exc))
         raise HTTPException(status_code=500, detail="Failed to save share") from exc
 
