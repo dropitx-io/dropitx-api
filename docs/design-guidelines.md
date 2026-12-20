@@ -124,7 +124,7 @@ Fail-closed: blocks request on rate limit check failure (security > availability
 
 ### Compensating Transactions
 When storing requires both a file upload and DB insert:
-1. Upload file to storage first
+1. Insert the DB row first when it claims a caller-chosen unique key (a chosen slug — a taken slug then answers 409 before any byte is stored, `app/internal/cli_upload.py`); otherwise upload file to storage first
 2. Insert DB record
 3. If DB insert fails: attempt to remove uploaded file
 4. Always log cleanup failures; never let cleanup errors mask the original error
