@@ -8,9 +8,10 @@ page is stored at `shares/<slug>.html`. Two shapes break that contract:
   (app/internal/multi_upload.py), so the chosen slug `S/000-a` stores exactly
   onto that member — the publish overwrites a stranger's file, and the expiry
   sweep then deletes it with the share (test A).
-- A control character (Unicode category Cc) cannot be carried by the XML of a
-  multi-object delete (core/db.py `remove`), so an object stored under such a
-  slug can never be removed again (test B).
+- A character the multi-object delete's XML cannot carry stays stuck forever:
+  `remove` (core/db.py) answers MalformedXML for U+0000 to U+0008, U+000B,
+  U+000C, U+000E to U+001F, U+FFFE and U+FFFF, so an object stored under such
+  a slug can never be removed again (test B).
 
 Since the shape check, for a chosen slug that passes the shape check the
 upload path can hold only an object that no row owns. Everything the rule does
@@ -39,7 +40,7 @@ from tests.conftest import act_as, unique_ip
 # One namespace per pytest process, own to this family (e.g. tkshb1c2d3-my-page).
 RUN = uuid.uuid4().hex[:6]
 
-SENTENCE = "Slug must not contain a path separator or a control character"
+SENTENCE = "Slug must not contain a path separator, a control character or a non-character"
 
 
 def _slug(name: str) -> str:
@@ -112,23 +113,68 @@ def test_a_slash_slug_cannot_name_a_member_file_of_another_share(client, seed):
     assert listed == [member_path], listed
 
 
-def test_b_control_character_slug_is_refused_and_stores_nothing(client, seed):
-    """B, the repro of finding 2: a chosen slug holding U+0001 is accepted on
-    main and its object cannot be removed again (XML 1.0 cannot carry U+0001,
-    and the app's only removal path is the multi-object delete). Refused, it
-    must answer 422, leave no row, and store nothing under the slug."""
+@pytest.mark.parametrize(
+    "bad", ["\x01", "\ufffe", "\uffff", "\x00"], ids=["U+0001", "U+FFFE", "U+FFFF", "U+0000"]
+)
+def test_b_a_character_the_delete_cannot_carry_is_refused_and_stores_nothing(
+    client, seed, bad
+):
+    """B, the repro of finding 2: a chosen slug holding one of the characters
+    the delete request cannot carry is accepted on main, and its object
+    cannot be removed again — the multi-object delete (the app's only removal
+    path, core/db.py `remove`) answers MalformedXML with the illegal
+    character code. Measured on the app's own StorageBucket.remove: U+0001,
+    and the two non-characters U+FFFE and U+FFFF exactly like it; U+0000
+    falls in the same XML-illegal range. Refused, each must answer 422 with
+    the sentence, leave no row, and store nothing under the slug."""
     act_as(seed.user())
-    # U+0001, the character the security review measured: MinIO stores it, the
-    # multi-object delete cannot name it.
-    slug = f"{_slug('ctrl')}\x01"
+    slug = f"{_slug('ctrl')}{bad}"
 
     bucket = get_admin_client().storage.from_("html-files")
     response = _publish(client, slug, "<!doctype html><h1>never stored</h1>")
 
     # Teardown safety: the old behaviour's row is removed by the fixture. Its
-    # object cannot go through the fixture's multi-object delete — no XML can
-    # carry U+0001, which is exactly finding 2 — so the red run leaves that
-    # object and the run's own sweep removes it; the branch stores nothing.
+    # object cannot go through the fixture's multi-object delete — the delete
+    # cannot carry this character, which is exactly finding 2 — so the old
+    # code stores the object and it stays in the bucket until a single-object
+    # delete removes it (there the key travels in a URL path, so one can).
+    # The branch stores nothing.
+    # The probes themselves cannot carry U+0000: Postgres refuses 0x00 in a
+    # text value (a row with it could never exist, so the row probe runs on
+    # the prefix before the character), and boto3 refuses it in a list
+    # prefix (the object key is compared locally instead).
+    probe = slug[:-1] if bad == "\x00" else slug
+    rows = (
+        seed.db.table("shares")
+        .select("id")
+        .like("slug", f"{_slug('ctrl')}%")
+        .execute()
+        .data
+    )
+    for row in rows:
+        seed.shares.append(row["id"])
+
+    assert response.status_code == 422, response.text
+    assert SENTENCE in response.text
+    assert rows == [], rows
+    listed = bucket.list(prefix=f"shares/{probe}")
+    if bad == "\x00":
+        assert f"shares/{slug}.html" not in listed, listed
+    else:
+        assert listed == [], listed
+
+
+def test_b_a_backslash_slug_is_refused_and_stores_nothing(client, seed):
+    """B, the second separator pinned on its own: a chosen slug holding a
+    backslash is refused — the rule has refused `\\` beside `/` since commit
+    1, and test A pins only `/`. Must answer 422 with the sentence, leave no
+    row, and store nothing under the slug."""
+    act_as(seed.user())
+    slug = f"{_slug('back')}\\slash"
+
+    bucket = get_admin_client().storage.from_("html-files")
+    response = _publish(client, slug, "<!doctype html><h1>never stored</h1>")
+
     rows = seed.db.table("shares").select("id").eq("slug", slug).execute().data
     for row in rows:
         seed.shares.append(row["id"])
@@ -136,7 +182,8 @@ def test_b_control_character_slug_is_refused_and_stores_nothing(client, seed):
     assert response.status_code == 422, response.text
     assert SENTENCE in response.text
     assert rows == [], rows
-    assert bucket.list(prefix=f"shares/{slug}") == [], bucket.list(prefix=f"shares/{slug}")
+    listed = bucket.list(prefix=f"shares/{slug}")
+    assert listed == [], listed
 
 
 @pytest.mark.parametrize("name", ["my-page", "My_Page", "page.2026", "caf\xc3\xa9"])
@@ -266,3 +313,29 @@ def test_d_encrypted_flow_with_a_taken_slug_while_its_check_fails_answers_409(
     # attempt must have stored nothing.
     listed = get_admin_client().storage.from_("html-files").list(prefix=f"shares/{slug}/")
     assert listed == [], listed
+
+
+def test_e_the_rule_refuses_every_character_the_delete_cannot_carry():
+    """E, pure — no client, no storage, no database. Over every code point
+    that exists (the surrogates U+D800 to U+DFFF name no character), the rule
+    must refuse each character the delete request cannot carry: U+0000 to
+    U+0008, U+000B, U+000C, U+000E to U+001F, U+FFFE and U+FFFF. Written in
+    code points, not with unicodedata.category: what the rule exists for is
+    the delete's set, not the category table."""
+    # Imported here so this module still collects against a tree that has no
+    # shape check at all (main): the red runs must reach the assertions.
+    from app.internal.publish import _slug_has_unsafe_shape
+
+    for cp in range(0x110000):
+        if 0xD800 <= cp <= 0xDFFF:
+            continue  # no character lives on a surrogate code point
+        cannot_carry = (
+            cp <= 0x08
+            or cp in (0x0B, 0x0C)
+            or 0x0E <= cp <= 0x1F
+            or cp in (0xFFFE, 0xFFFF)
+        )
+        if cannot_carry:
+            assert _slug_has_unsafe_shape("a" + chr(cp) + "b"), (
+                f"U+{cp:04X} is accepted, but the delete cannot carry it"
+            )

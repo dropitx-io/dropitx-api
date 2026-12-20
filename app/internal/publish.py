@@ -45,14 +45,21 @@ def _plain_text(content: str, mime_type: str) -> str:
 
 def _slug_has_unsafe_shape(slug: str) -> bool:
     """True when a chosen slug must be refused: it carries a path separator
-    ('/' or '\\') or a control character (Unicode category Cc). A separator
-    would make the page path name another share's object — a multi-file
-    member lives at shares/<share>/<NNN>-<filename> — and a control character
-    cannot be carried by the multi-object delete's XML (core/db.py remove),
-    so an object under such a slug could never be removed again. Every other
-    slug stays accepted: dots, underscores, upper case, characters outside
-    ASCII, one to one hundred characters."""
-    return any(ch in "/\\" or unicodedata.category(ch) == "Cc" for ch in slug)
+    ('/' or '\\'), a character the storage delete request cannot carry, or
+    one of the other control characters. A separator would make the page
+    path name another share's object — a multi-file member lives at
+    shares/<share>/<NNN>-<filename>.
+
+    The characters the delete request cannot carry, measured on the app's
+    own StorageBucket.remove (boto3 delete_objects, core/db.py remove):
+    U+0000 to U+0008, U+000B, U+000C, U+000E to U+001F, U+FFFE and U+FFFF —
+    its XML raises MalformedXML with the illegal character code on each, so
+    an object under such a slug could never be removed again. Tab, line
+    feed and carriage return are carried unchanged (measured for all
+    three); they and the rest of Cc are refused anyway, because they are no
+    letters for a name. Every other slug stays accepted: dots, underscores,
+    upper case, characters outside ASCII, one to one hundred characters."""
+    return any(ch in "/\\\ufffe\uffff" or unicodedata.category(ch) == "Cc" for ch in slug)
 
 
 class PublishRequest(BaseModel):
@@ -81,7 +88,7 @@ class PublishRequest(BaseModel):
     def _chosen_slug_has_a_safe_shape(cls, value: str | None) -> str | None:
         if value is not None and _slug_has_unsafe_shape(value):
             raise ValueError(
-                "Slug must not contain a path separator or a control character"
+                "Slug must not contain a path separator, a control character or a non-character"
             )
         return value
 
