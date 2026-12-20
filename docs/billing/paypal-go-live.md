@@ -17,7 +17,8 @@ for users: without the live keys the API answers "billing not available".
   `503 webhook_busy` for as long as the flood lasts.
 - The billing hardening that follows PR #41 is merged and deployed.
 - `infra/init/11_paypal_billing.sql` is applied again by hand to the live
-  database after that (step 5). The file now takes the right of PUBLIC to
+  database before this version is deployed (after that, step 5). The file
+  now takes the right of PUBLIC to
   execute `apply_paypal_event` away, locks the account inside the function,
   and lets a full refund close a subscription whatever event came before it.
 
@@ -174,11 +175,18 @@ are answered `ignored` and nothing changes. With any other value, such as
 `True` or a typo, the app refuses to start and names the setting and its value.
 
 A live database gets `infra/init/11_paypal_billing.sql` applied again by hand
-before the setup command (the file is idempotent). After this deploy, run the
+BEFORE this version of the API is deployed (the file is idempotent, and it
+changes nothing for the previous version). After this deploy, run the
 setup command again (step 3): the webhook must get the four refund and
 reversal events now — `PAYMENT.SALE.REFUNDED`, `PAYMENT.SALE.REVERSED`,
 `PAYMENT.CAPTURE.REFUNDED`, `PAYMENT.CAPTURE.REVERSED` — and the command
 corrects a webhook that lacks them.
+
+Why the order matters: until the function is updated, a full refund by the
+v2 call whose event is older than the subscription's last event is
+acknowledged as stale and does not close the subscription; a replay of that
+event answers `duplicate`, so the subscription is closed by hand, as the
+error line in the log says.
 
 ### When the log asks for a refund by hand
 
