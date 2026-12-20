@@ -689,3 +689,20 @@ def test_bytes_token_of_a_normal_length_still_verifies(certs, session_key):
 
     claims = security.verify_firebase_jwt(_token(session_key, SESSION_ISSUER).encode())
     assert claims["sub"] == "uid-1"
+
+
+# ---------------------------------------------------------------------------
+# PyJWT floor (L-4)
+# ---------------------------------------------------------------------------
+
+
+def test_pyjwt_floor_is_2_15_0():
+    import importlib.metadata
+    from pathlib import Path
+
+    repo = Path(__file__).resolve().parents[1]
+    assert "pyjwt[crypto]>=2.15.0" in (repo / "requirements.txt").read_text()
+    assert "pyjwt[crypto]>=2.15.0" in (repo / "pyproject.toml").read_text()
+    assert 'name = "pyjwt", extras = ["crypto"], specifier = ">=2.15.0"' in (repo / "uv.lock").read_text()
+    installed = tuple(int(p) for p in importlib.metadata.version("pyjwt").split("."))
+    assert installed >= (2, 15, 0)

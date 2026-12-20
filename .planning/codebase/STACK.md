@@ -47,7 +47,7 @@
 **Critical:**
 - `asyncpg>=0.30.0` — async Postgres driver; pooled in `core/db.py` (`min_size=2, max_size=10, command_timeout=30`), driven from a dedicated background event loop thread so sync `execute()` works inside `asyncio.to_thread()` callers
 - `boto3>=1.35.0` — S3/MinIO object storage client, lazily constructed per-call in `core/db.py:StorageBucket._client()` (`signature_version="s3v4"`, `region_name="us-east-1"`)
-- `pyjwt[crypto]>=2.10.0` — Firebase ID token (RS256 JWT) verification in `core/security.py:verify_firebase_jwt`
+- `pyjwt[crypto]>=2.15.0` — Firebase ID token (RS256 JWT) verification in `core/security.py:verify_firebase_jwt`
 - `bcrypt>=4.2.0` — password hashing (12 rounds) in `core/security.py`
 - `cryptography>=42.0.0` — AES-256-GCM E2E encryption + PBKDF2-SHA256 key derivation in `core/encryption.py`
 - `httpx>=0.28.0` — fetches Firebase public x509 certs (`core/security.py:_fetch_firebase_certs`)
