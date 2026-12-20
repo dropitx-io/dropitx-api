@@ -10,6 +10,7 @@ from fastapi.exceptions import HTTPException as HTTPExc
 
 from app.dependencies import get_client_ip
 from core.config import settings
+from core.object_keys import safe_object_name
 from core.rate_limit import check_upload_rate_limit, rate_limit_exceeded
 from core.supabase import get_admin_client
 
@@ -198,7 +199,7 @@ async def upload_to_file_request(
     from core.nanoid import generate_slug as gen_slug
     file_slug = gen_slug()
     ext = _ALLOWED_TYPES[content_type]
-    storage_path = f"requests/{request_id}/{file_slug}-{file.filename or f'file.{ext}'}"
+    storage_path = f"requests/{request_id}/{file_slug}-{safe_object_name(file.filename or f'file.{ext}')}"
 
     # Upload to Supabase Storage
     try:

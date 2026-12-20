@@ -13,6 +13,7 @@ from app.dependencies import User, get_client_ip, get_optional_user
 from app.public._share_auth import require_share_visible
 from core.extract_text import extract_text_from_html, extract_text_from_markdown
 from core.nanoid import generate_delete_token, generate_slug
+from core.object_keys import safe_object_name
 from core.rate_limit import check_upload_rate_limit, rate_limit_exceeded
 from core.security import hash_password
 from core.share_urls import share_page_url
@@ -126,7 +127,7 @@ async def multi_upload(
         for idx, file, content_type in prepared:
             content_bytes = await file.read()
             ext = _ALLOWED_TYPES[content_type]
-            storage_path = f"shares/{slug}/{idx:03d}-{file.filename or f'file.{ext}'}"
+            storage_path = f"shares/{slug}/{idx:03d}-{safe_object_name(file.filename or f'file.{ext}')}"
             filename = file.filename or f"upload.{ext}"
 
             # Upload to Supabase Storage
