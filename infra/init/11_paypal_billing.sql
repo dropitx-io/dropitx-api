@@ -88,8 +88,9 @@ CREATE INDEX IF NOT EXISTS idx_paypal_sales_subscription_id ON paypal_sales(subs
 -- unknown    no subscription row has that id: nothing changes
 -- stale      p_event_time is earlier than last_event_at: acknowledged, not applied
 --            (equal times apply). Never for PAYMENT.SALE.REFUNDED and
---            PAYMENT.SALE.REVERSED: those close the subscription whatever event was
---            applied before, and the row's clock does not go back for them
+--            PAYMENT.SALE.REVERSED, nor for PAYMENT.CAPTURE.REFUNDED and
+--            PAYMENT.CAPTURE.REVERSED: those close the subscription whatever
+--            event was applied before, and the row's clock does not go back for them
 -- blocked    making this row live would give the account two live subscriptions
 -- applied    the status is set. For ACTIVE, SUSPENDED, CANCELLED and EXPIRED
 --            the account's plan is written again from the account's rows: pro
@@ -137,7 +138,8 @@ BEGIN
     -- A full refund or a reversal closes the subscription whatever event was applied
     -- before it: the caller read the sale (the newest of a live subscription), so the
     -- order of events does not decide for those two.
-    IF p_event_type NOT IN ('PAYMENT.SALE.REFUNDED', 'PAYMENT.SALE.REVERSED')
+    IF p_event_type NOT IN ('PAYMENT.SALE.REFUNDED', 'PAYMENT.SALE.REVERSED',
+                            'PAYMENT.CAPTURE.REFUNDED', 'PAYMENT.CAPTURE.REVERSED')
        AND p_event_time IS NOT NULL AND (
         SELECT last_event_at FROM paypal_subscriptions WHERE id = p_subscription_id
     ) > p_event_time THEN
