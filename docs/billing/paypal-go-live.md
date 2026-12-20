@@ -150,11 +150,12 @@ second time.
 
 Refund in PayPal's dashboard, on the transaction of the sale, or with the
 refunds call of PayPal's payments API. Nothing is refunded from here: the API
-only reads what PayPal then sends. Which event a refund sends depends on the
-call: a refund of a sale (the dashboard, or
-`POST /v1/payments/sale/{id}/refund`) sends `PAYMENT.SALE.REFUNDED`, and a
-refund of a payment capture (`POST /v2/payments/captures/{id}/refund`) sends
-`PAYMENT.CAPTURE.REFUNDED`. Both families follow the same rules:
+only reads what PayPal then sends. The call decides which event arrives: the
+v1 call (`POST /v1/payments/sale/{id}/refund`) sends
+`PAYMENT.SALE.REFUNDED`, and the v2 call
+(`POST /v2/payments/captures/{id}/refund`) sends `PAYMENT.CAPTURE.REFUNDED`.
+Which of the two a refund made in PayPal's dashboard sends is not verified;
+both are handled here. Both families follow the same rules:
 
 - A **full refund** of the current period ends Pro at once. The current
   period is the newest sale of a live subscription, and the refund is full
