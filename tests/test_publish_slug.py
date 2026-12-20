@@ -90,6 +90,11 @@ def test_t1_taken_slug_while_the_slug_check_fails_answers_409_and_keeps_the_orig
     gone — the upsert overwrote it, then _cleanup_storage removed it: the lost
     bytes. The claim insert is never patched; the real UNIQUE constraint must
     decide, and the insert and the storage path run for real.
+
+    The stub records every select it replaces and every raise it made, and
+    this test asserts both happened — a refactor that stops the stub from
+    matching fails loudly here instead of silently turning T1 into a
+    duplicate of T2 (a healthy check answers 409 by itself).
     """
     act_as(seed.user())
     slug = _slug("taken")
@@ -101,6 +106,9 @@ def test_t1_taken_slug_while_the_slug_check_fails_answers_409_and_keeps_the_orig
 
     admin = get_admin_client()
     real_table = admin.table
+    # What the stub replaced, and what actually raised.
+    replaced: list[str] = []
+    raised: list[str] = []
 
     def table_with_failing_slug_check(name):
         builder = real_table(name)
@@ -110,9 +118,16 @@ def test_t1_taken_slug_while_the_slug_check_fails_answers_409_and_keeps_the_orig
 
         def select(*args, **kwargs):
             b = real_select(*args, **kwargs)
-            if getattr(b, "_columns", None) == "slug":
+            # The slug check is this flow's only select("slug") on the
+            # shares table (seed.adopt selects "*", the assertions select
+            # "id"). Key on the public call's arguments — not on a private
+            # attribute of the query builder — so a rename inside core/db.py
+            # cannot silence the stub.
+            if args == ("slug",) and not kwargs:
+                replaced.append("select('slug') on shares")
 
                 def boom():
+                    raised.append("slug-check execute")
                     raise RuntimeError("simulated slug-check failure")
 
                 b.execute = boom
@@ -127,6 +142,14 @@ def test_t1_taken_slug_while_the_slug_check_fails_answers_409_and_keeps_the_orig
     second = _publish(client, slug, second_content)
     back = _read_back(path)
 
+    # The stub must have fired: one replaced check, one raise. Without this,
+    # a silently inert stub leaves the healthy check to produce the 409 and
+    # the test guards nothing (QA finding, PR #55).
+    assert replaced == ["select('slug') on shares"], (
+        f"the slug-check stub never fired (replaced={replaced!r}); the 409 "
+        "may have come from the healthy check instead of the failing one"
+    )
+    assert raised == ["slug-check execute"], raised
     assert (second.status_code, back) == (409, first_content.encode("utf-8")), (
         f"second publish answered {second.status_code} {second.text}; "
         f"content read back from {path}: {back!r}"
