@@ -420,8 +420,14 @@ async def _process_event(event: dict) -> str:
         try:
             await paypal.cancel_subscription(subscription_id)
             ended = "It was cancelled at PayPal"
-        except PayPalError:
-            ended = "Cancelling it at PayPal failed, so cancel it there by hand"
+        except PayPalError as exc:
+            if exc.issue == "SUBSCRIPTION_STATUS_INVALID":
+                # PayPal answers this 422 when the subscription is not active or
+                # suspended there any more: a second cancel of one blocked twice.
+                # Nothing is left to cancel, so this is a success.
+                ended = "It is already cancelled at PayPal"
+            else:
+                ended = "Cancelling it at PayPal failed, so cancel it there by hand"
         logger.error(
             "PayPal event %s (%s) was blocked: subscription %s cannot go live, "
             "its account already has a live subscription. %s: its first payment "
