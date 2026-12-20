@@ -17,7 +17,8 @@ for users: without the live keys the API answers "billing not available".
   `503 webhook_busy` for as long as the flood lasts.
 - The billing hardening that follows PR #41 is merged and deployed.
 - `infra/init/11_paypal_billing.sql` is applied again by hand to the live
-  database after that (step 5). The file now takes the right of PUBLIC to
+  database before this version is deployed (after that, step 5). The file
+  now takes the right of PUBLIC to
   execute `apply_paypal_event` away, locks the account inside the function,
   and lets a full refund close a subscription whatever event came before it.
 
@@ -148,8 +149,14 @@ second time.
 
 ## Refunds
 
-Refund in PayPal's dashboard, on the transaction of the sale. Nothing is
-refunded from here: the API only reads what PayPal then sends.
+Refund in PayPal's dashboard, on the transaction of the sale, or with the
+refunds call of PayPal's payments API. Nothing is refunded from here: the API
+only reads what PayPal then sends. The call decides which event arrives: the
+v1 call (`POST /v1/payments/sale/{id}/refund`) sends
+`PAYMENT.SALE.REFUNDED`, and the v2 call
+(`POST /v2/payments/captures/{id}/refund`) sends `PAYMENT.CAPTURE.REFUNDED`.
+Which of the two a refund made in PayPal's dashboard sends is not verified;
+both are handled here. Both families follow the same rules:
 
 - A **full refund** of the current period ends Pro at once. The current
   period is the newest sale of a live subscription, and the refund is full
@@ -167,8 +174,19 @@ or `false`; left empty it is `true`. With `false`, refund and reversal events
 are answered `ignored` and nothing changes. With any other value, such as
 `True` or a typo, the app refuses to start and names the setting and its value.
 
-After this deploy, run the setup command again (step 3): the webhook must
-get `PAYMENT.SALE.REFUNDED`, and the command corrects a webhook that lacks it.
+A live database gets `infra/init/11_paypal_billing.sql` applied again by hand
+BEFORE this version of the API is deployed (the file is idempotent, and it
+changes nothing for the previous version). After this deploy, run the
+setup command again (step 3): the webhook must get the four refund and
+reversal events now — `PAYMENT.SALE.REFUNDED`, `PAYMENT.SALE.REVERSED`,
+`PAYMENT.CAPTURE.REFUNDED`, `PAYMENT.CAPTURE.REVERSED` — and the command
+corrects a webhook that lacks them.
+
+Why the order matters: until the function is updated, a full refund by the
+v2 call whose event is older than the subscription's last event is
+acknowledged as stale and does not close the subscription; a replay of that
+event answers `duplicate`, so the subscription is closed by hand, as the
+error line in the log says.
 
 ### When the log asks for a refund by hand
 
@@ -185,10 +203,11 @@ refund arrived before PayPal's event for its sale. Find that sale in PayPal.
 If the refund was full, cancel its subscription by hand in PayPal: the
 `CANCELLED` event then ends Pro.
 
-**Reversals.** PayPal can take a sale back (a chargeback is one reason):
-`PAYMENT.SALE.REVERSED` is handled like a full refund of that sale, under
-the same setting. Run the setup command again after the deploy so that the
-webhook gets both events.
+**Reversals.** PayPal can take a payment back (a chargeback is one reason):
+a reversed sale sends `PAYMENT.SALE.REVERSED`, and PayPal reversing a payment
+capture sends `PAYMENT.CAPTURE.REVERSED`. Both are handled like a full refund
+of that sale, under the same setting. Run the setup command again after the
+deploy so that the webhook gets all four refund and reversal events.
 
 ## PayPal's own go-live checklist
 

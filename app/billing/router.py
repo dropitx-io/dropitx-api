@@ -372,6 +372,23 @@ async def _process_event(event: dict) -> str:
         # The resource is the sale: when it is not on record yet, the event puts it there.
         await _record_sale(event_id, resource)
         return await _reversed(event, event_id, resource)
+    if event_type == "PAYMENT.CAPTURE.REFUNDED":
+        # The resource is the refund of PayPal's payments v2 (a refund made with
+        # POST /v2/payments/captures/{id}/refund): the sale on record is the capture
+        # of the link with rel "up", and PayPal's refunded total so far is inside
+        # seller_payable_breakdown. Nothing is recorded from it: a refund carries no
+        # billing agreement id.
+        breakdown = resource.get("seller_payable_breakdown")
+        return await _refunded(
+            event, event_id, resource,
+            sale_id=_up_link_id(resource),
+            refunded=_money(_field(breakdown if isinstance(breakdown, dict) else {},
+                                   "total_refunded_amount", "value")),
+        )
+    if event_type == "PAYMENT.CAPTURE.REVERSED":
+        # The resource is the capture of PayPal's payments v2, and its id is the
+        # sale id on record. Not _record_sale: a capture has no billing agreement id.
+        return await _reversed(event, event_id, resource)
     if event_type == "PAYMENT.SALE.COMPLETED":
         # The resource is the sale: it names the subscription it paid for.
         await _record_sale(event_id, resource)
@@ -463,14 +480,20 @@ def _as_time(value) -> datetime:
         return datetime.min.replace(tzinfo=timezone.utc)
 
 
-async def _refunded(event: dict, event_id: str | None, resource: dict) -> str:
-    """PAYMENT.SALE.REFUNDED: the resource is the refund. It names the sale and
-    says how much of that sale PayPal refunded so far. A refund of a sale that
-    is not on record is ignored with one warning."""
-    sale_id = resource.get("sale_id")
-    refunded = _money(_field(resource, "total_refunded_amount", "value"))
+async def _refunded(event: dict, event_id: str | None, resource: dict,
+                    sale_id=None, refunded: Decimal | None = None) -> str:
+    """PAYMENT.SALE.REFUNDED and PAYMENT.CAPTURE.REFUNDED: the resource is the
+    refund. It names the sale and says how much of that sale PayPal refunded
+    so far. The v1 refund carries both in the resource (`sale_id` and
+    `total_refunded_amount`); the v2 refund's come from its caller, which reads
+    the capture of the `up` link and `seller_payable_breakdown`. A refund of a
+    sale that is not on record is ignored with one warning."""
+    sale_id = sale_id if sale_id is not None else resource.get("sale_id")
+    if refunded is None:
+        refunded = _money(_field(resource, "total_refunded_amount", "value"))
     if not _is_id(sale_id) or refunded is None:
-        logger.warning("PayPal event %s (PAYMENT.SALE.REFUNDED) has no usable sale id or refunded total; ignored", event_id)
+        logger.warning("PayPal event %s (%s) has no usable sale id or refunded total; ignored",
+                       event_id, event.get("event_type"))
         return "ignored"
     sale = await _sale(sale_id)
     if sale is None:
@@ -481,15 +504,33 @@ async def _refunded(event: dict, event_id: str | None, resource: dict) -> str:
 
 
 async def _reversed(event: dict, event_id: str | None, resource: dict) -> str:
-    """PAYMENT.SALE.REVERSED: the resource is the sale, as PayPal's payments
-    v1 API documents it. A reversal is handled like a full refund of the sale."""
+    """PAYMENT.SALE.REVERSED and PAYMENT.CAPTURE.REVERSED: the resource is the
+    sale (payments v1) or the capture (payments v2), and its id is the sale id
+    on record. A reversal is handled like a full refund of the sale. The
+    reversal of an id that is not on record is ignored with one warning: a
+    capture carries no billing agreement id, so nothing could be recorded
+    from the event."""
     sale_id = resource.get("id")
     sale = await _sale(sale_id) if _is_id(sale_id) else None
     if sale is None:
-        logger.warning("PayPal reversal %s names sale %s, which is not on record and could not be recorded from the event; ignored",
-                       event_id, sale_id)
+        logger.warning("PayPal event %s (%s) names sale %s, which is not on record and could not be recorded from the event; ignored",
+                       event_id, event.get("event_type"), sale_id)
         return "ignored"
     return await _close_for_sale(event, event_id, sale, True)
+
+
+def _up_link_id(resource: dict) -> str | None:
+    """The id a payments-v2 resource names one level up: the last path segment
+    of its link with rel "up" (a v2 refund names its capture that way). None
+    when there is no such link, or its href names nothing."""
+    links = resource.get("links")
+    for link in links if isinstance(links, list) else []:
+        if not (isinstance(link, dict) and link.get("rel") == "up" and isinstance(link.get("href"), str)):
+            continue
+        segments = [s for s in urlparse(link["href"]).path.split("/") if s]
+        if segments:
+            return segments[-1]
+    return None
 
 
 def _field(resource: dict, name: str, key: str):

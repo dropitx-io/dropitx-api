@@ -102,20 +102,33 @@ automatic payment at <https://www.sandbox.paypal.com/myaccount/autopay/connect/>
 
 ## 6. Refund
 
-As the sandbox business account, find the sale of the subscription and
-refund 1.00 of it. (This guide does not name the pages or the buttons of
-the sandbox dashboard: do the action wherever yours shows it.)
+Refund 1.00 of the subscription's payment with the v2 refunds call. The
+capture id is the sale id on record (`paypal_sales.id`). Get an access token
+from the client credentials first
+(`POST https://api-m.sandbox.paypal.com/v1/oauth2/token`, basic auth with the
+client id and secret, body `grant_type=client_credentials`):
 
-The log then says the sale "was paid back in part only; nothing changes",
-and `GET /api/account` still says `plan: "pro"`.
+```bash
+curl -s -X POST https://api-m.sandbox.paypal.com/v2/payments/captures/<capture id>/refund \
+  -H "Authorization: Bearer <access token>" \
+  -H "Content-Type: application/json" \
+  -d '{"amount": {"currency_code": "USD", "value": "1.00"}, "note_to_payer": "sandbox partial refund"}'
+```
 
-Refund the rest of the sale. The log then says the subscription is closed
-after the refund event, because its newest sale "was paid back whole".
-`GET /api/account` says `plan: "free"`, and PayPal shows the subscription
-as cancelled.
+The v2 call makes PayPal send `PAYMENT.CAPTURE.REFUNDED`. The log then says
+the sale "was paid back in part only; nothing changes", and `GET /api/account`
+still says `plan: "pro"`.
+
+Refund the rest of the sale the same way. The log then says the subscription
+is closed after the refund event, because its newest sale "was paid back
+whole". `GET /api/account` says `plan: "free"`, and PayPal shows the
+subscription as cancelled.
+
+A refund made with the v1 call instead (`POST /v1/payments/sale/{id}/refund`)
+makes PayPal send `PAYMENT.SALE.REFUNDED`, and follows the same rules.
 
 The sandbox has no button and no API call that sends
-`PAYMENT.SALE.REVERSED`.
+`PAYMENT.SALE.REVERSED`, and none that sends `PAYMENT.CAPTURE.REVERSED`.
 
 ## 7. When something does not arrive
 
