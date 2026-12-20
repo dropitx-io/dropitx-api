@@ -60,8 +60,8 @@ A representative write flow — **publishing editor content** (`POST /api/publis
 1. Request enters `RequestTrackingMiddleware` (mints/reuses a request ID, sets context var) then `SecurityHeadersMiddleware`; CORS is applied last-added/first-executed.
 2. The route's `user: User = Depends(get_current_user)` dependency extracts the `Authorization: Bearer …` token, calls `verify_firebase_jwt` (Google-certs-cached in `core/security.py`) via `asyncio.to_thread`, and returns a frozen `User(id, email)` dataclass — or raises `HTTPException(401)`.
 3. Handler runs `check_upload_rate_limit(ip)` (10/min/IP, fail-open) against the Postgres RPC `check_rate_limit`, wrapped in `asyncio.to_thread`.
-4. A slug + `delete_token` are generated via `core/nanoid.py`; content is uploaded to the `html-files` bucket through `get_admin_client().storage.from_("html-files").upload(...)`.
-5. A row is inserted into the `shares` table. **If the insert fails after a successful upload, a compensating transaction removes the orphaned storage object** (`_cleanup_storage`).
+4. A slug + `delete_token` are generated via `core/nanoid.py`; every column of the shares row is computed, and the row is inserted into the `shares` table first — `shares.slug` is UNIQUE, so this insert is the atomic claim: a slug that is already taken (also when the pre-check failed, or two publishes race for it) fails with SQLSTATE 23505 and answers 409 "Slug already taken" before any byte is stored.
+5. Content is uploaded to the `html-files` bucket through `get_admin_client().storage.from_("html-files").upload(...)` (upsert is safe: after the claim, the path holds no row-owned object). **If the upload fails after the insert, a compensating transaction removes the row this request inserted** (the slug is free again); nothing is removed from storage.
 6. Fire-and-forget tasks may be spawned (e.g. thumbnail generation via `core/thumbnail.py`).
 7. The handler returns a `PublishResponse`; `RequestTrackingMiddleware` logs the structured request line and echoes `x-request-id` / `x-response-time`.
 
