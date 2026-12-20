@@ -7,10 +7,10 @@ existing share's file. Anyone who knew a slug and its file type could destroy th
 share this way, without an account, and got a 500 for it.
 
 Now the shares row is inserted first: its unique slug is the atomic claim (the
-same order as the v1 document flow). A taken slug answers 409 "Slug already
-taken" — the web publish path's contract — before any byte is stored. If the
-storage upload fails afterwards, the row this request inserted is removed again
-and the slug is free.
+same order as the encrypted share flow, `app/internal/e2ee.py`). A taken slug
+answers 409 "Slug already taken" — the web publish path's contract — before any
+byte is stored. If the storage upload fails afterwards, the row this request
+inserted is removed again and the slug is free.
 
 Runs against the real Postgres + MinIO from CI; only the storage upload and the
 shares insert are ever patched, and only in T4/T6/T7.
