@@ -62,6 +62,8 @@ PROCESSED_EVENT_TYPES = (
     "PAYMENT.SALE.COMPLETED",
     "PAYMENT.SALE.REFUNDED",
     "PAYMENT.SALE.REVERSED",
+    "PAYMENT.CAPTURE.REFUNDED",
+    "PAYMENT.CAPTURE.REVERSED",
 )
 
 FAKE_CLIENT_ID = "test-client-id"
@@ -1786,6 +1788,87 @@ def sale_reversed(sale_id: str, *, sub_id: str | None = None, total: str = "9.00
     }
 
 
+def capture_refunded(sale_id: str, *, amount: str = "1.00", total_refunded: str = "1.00",
+                     refund_id: str | None = None, event_id: str | None = None,
+                     create_time: str = "2026-12-19T09:43:53.708Z",
+                     refunded_at: str = "2026-12-19T09:43:49Z",
+                     with_up_link: bool = True, with_running_total: bool = True) -> dict:
+    """PAYMENT.CAPTURE.REFUNDED in the exact shape of the two real sandbox
+    events of 20 Dec 2026: the resource is the refund of PayPal's payments v2.
+    The sale it names is the capture of the link with rel "up", and PayPal's
+    refunded total so far is seller_payable_breakdown.total_refunded_amount.
+    The ids are made here and the payer is merchant@example.com: nothing from
+    the real sandbox events is kept."""
+    event_id = event_id or f"WH-{tag().upper()}"
+    resource = {
+        "id": refund_id or f"REFUND-{tag().upper()}",
+        "amount": {"currency_code": "USD", "value": amount},
+        "note_to_payer": "",
+        "seller_payable_breakdown": {
+            "gross_amount": {"currency_code": "USD", "value": amount},
+            "paypal_fee": {"currency_code": "USD", "value": "0.00"},
+            "net_amount": {"currency_code": "USD", "value": amount},
+        },
+        "status": "COMPLETED",
+        "create_time": refunded_at,
+        "update_time": refunded_at,
+        "payer": {"email_address": "merchant@example.com", "merchant_id": f"SHOP-{tag().upper()}"},
+    }
+    if with_running_total:
+        resource["seller_payable_breakdown"]["total_refunded_amount"] = {
+            "currency_code": "USD", "value": total_refunded,
+        }
+    links = [{"href": f"https://api.sandbox.paypal.com/v2/payments/refunds/{resource['id']}",
+              "rel": "self", "method": "GET"}]
+    if with_up_link:
+        links.append({"href": f"https://api.sandbox.paypal.com/v2/payments/captures/{sale_id}",
+                      "rel": "up", "method": "GET"})
+    resource["links"] = links
+    return {
+        "id": event_id,
+        "event_version": "1.0",
+        "create_time": create_time,
+        "resource_type": "refund",
+        "resource_version": "2.0",
+        "event_type": "PAYMENT.CAPTURE.REFUNDED",
+        "summary": f"A $ {Decimal(amount)} USD capture payment was refunded",
+        "resource": resource,
+        "links": [
+            {"href": f"https://api.sandbox.paypal.com/v1/notifications/webhooks-events/{event_id}",
+             "rel": "self", "method": "GET"},
+            {"href": f"https://api.sandbox.paypal.com/v1/notifications/webhooks-events/{event_id}/resend",
+             "rel": "resend", "method": "POST"},
+        ],
+    }
+
+
+def capture_reversed(sale_id: str, *, total: str = "9.00", event_id: str | None = None,
+                     create_time: str = "2026-12-19T09:50:00.000Z",
+                     reversed_at: str = "2026-12-19T09:50:00Z") -> dict:
+    """PAYMENT.CAPTURE.REVERSED as PayPal's payments v2 documents the capture:
+    its id, status, amount, create_time, update_time and links. The sandbox
+    cannot send this event: the shape comes from PayPal's documentation and a
+    real capture object, not from a live event."""
+    return {
+        "id": event_id or f"WH-{tag().upper()}",
+        "event_version": "1.0",
+        "create_time": create_time,
+        "resource_type": "capture",
+        "resource_version": "2.0",
+        "event_type": "PAYMENT.CAPTURE.REVERSED",
+        "summary": "A payment capture was reversed",
+        "resource": {
+            "id": sale_id,
+            "status": "COMPLETED",
+            "amount": {"currency_code": "USD", "value": total},
+            "create_time": reversed_at,
+            "update_time": reversed_at,
+            "links": [{"href": f"https://api.sandbox.paypal.com/v2/payments/captures/{sale_id}",
+                       "rel": "self", "method": "GET"}],
+        },
+    }
+
+
 def paying_subscription(db, owner) -> str:
     """An active subscription on a Pro account."""
     set_plan(db, owner.id, "pro")
@@ -2101,6 +2184,46 @@ def test_r9_setup_subscribes_the_refund_and_reversal_events_and_corrects_a_webho
     names = [e["name"] for e in fake_paypal.webhooks["WEBHOOK-OLDER"]["event_types"]]
     assert names == list(PROCESSED_EVENT_TYPES)
     assert "PAYMENT.SALE.REFUNDED" in names and "PAYMENT.SALE.REVERSED" in names
+    assert "PAYMENT.CAPTURE.REFUNDED" in names and "PAYMENT.CAPTURE.REVERSED" in names
+    assert fake_paypal.patches == [
+        {"id": "WEBHOOK-OLDER", "ops": [{"op": "replace", "path": "/event_types",
+                                          "value": [{"name": t} for t in PROCESSED_EVENT_TYPES]}]},
+    ]
+
+
+# The ten events PayPal's webhook was subscribed to before the v2 capture
+# events were handled: what a webhook created before this change has.
+TEN_OLD_EVENTS = (
+    "BILLING.SUBSCRIPTION.CREATED",
+    "BILLING.SUBSCRIPTION.ACTIVATED",
+    "BILLING.SUBSCRIPTION.UPDATED",
+    "BILLING.SUBSCRIPTION.CANCELLED",
+    "BILLING.SUBSCRIPTION.SUSPENDED",
+    "BILLING.SUBSCRIPTION.EXPIRED",
+    "BILLING.SUBSCRIPTION.PAYMENT.FAILED",
+    "PAYMENT.SALE.COMPLETED",
+    "PAYMENT.SALE.REFUNDED",
+    "PAYMENT.SALE.REVERSED",
+)
+
+
+def test_r9b_the_setup_command_corrects_a_webhook_that_has_the_ten_old_events(
+    configured, monkeypatch, fake_paypal,
+):
+    """A webhook subscribed to exactly the ten old events must be patched to the
+    twelve of PROCESSED_EVENT_TYPES: the setup command subscribes a webhook to
+    exactly WEBHOOK_EVENT_TYPES and corrects one that differs."""
+    fake_paypal.webhooks["WEBHOOK-OLDER"] = {
+        "id": "WEBHOOK-OLDER", "url": SETUP_URL,
+        "event_types": [{"name": t} for t in TEN_OLD_EVENTS],
+    }
+    monkeypatch.setattr(settings, "paypal_webhook_id", "WEBHOOK-OLDER")
+
+    assert run_setup("--webhook-url", SETUP_URL) == 0
+
+    names = [e["name"] for e in fake_paypal.webhooks["WEBHOOK-OLDER"]["event_types"]]
+    assert names == list(PROCESSED_EVENT_TYPES)
+    assert len(names) == 12
     assert fake_paypal.patches == [
         {"id": "WEBHOOK-OLDER", "ops": [{"op": "replace", "path": "/event_types",
                                           "value": [{"name": t} for t in PROCESSED_EVENT_TYPES]}]},
@@ -2254,6 +2377,208 @@ def test_r15_a_new_webhook_is_subscribed_to_the_reversal_and_the_refund_events(c
     names = [e["name"] for e in next(iter(fake_paypal.webhooks.values()))["event_types"]]
     assert "PAYMENT.SALE.REFUNDED" in names
     assert "PAYMENT.SALE.REVERSED" in names
+    assert "PAYMENT.CAPTURE.REFUNDED" in names
+    assert "PAYMENT.CAPTURE.REVERSED" in names
+
+
+# ---------------------------------------------------------------------------
+# R16 to R23: PayPal's v2 capture events follow the same rules
+#
+# A refund made with POST /v2/payments/captures/{id}/refund (the v2 call) makes
+# PayPal send PAYMENT.CAPTURE.REFUNDED, and a reversal of a capture sends
+# PAYMENT.CAPTURE.REVERSED. The refund shape below is the shape of the two real
+# sandbox events of 20 Dec 2026; the reversal shape comes from PayPal's
+# documentation and a real capture object (the sandbox cannot send it).
+# ---------------------------------------------------------------------------
+
+def test_r16_a_full_v2_refund_of_the_newest_sale_of_a_live_subscription_ends_pro(
+    client, seed, configured, fake_paypal, caplog,
+):
+    db = seed.db
+    owner = seed.user()
+    sub_id = paying_subscription(db, owner)
+    act_as(owner)
+    sale_id = f"SALE-{tag().upper()}"
+    sale_event_id = f"WH-{tag().upper()}"
+    assert post_event(client, sale_completed(sub_id, sale_id, event_id=sale_event_id)).json()["result"] == "applied"
+    refund = capture_refunded(sale_id, amount="9.00", total_refunded="9.00",
+                              create_time="2026-12-19T09:44:30.192Z")
+
+    with caplog.at_level("INFO"):
+        resp = post_event(client, refund)
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["result"] == "applied"
+    assert sub_status(db, sub_id) == "CANCELLED"
+    assert account_plan_and_limit(client) == ("free", FREE_LIMIT)
+    assert fake_paypal.cancelled == [cancel_path(sub_id)]
+    assert event_ids(db) == [sale_event_id, refund["id"]]
+    infos = [r.getMessage() for r in caplog.records if r.levelno == logging.INFO]
+    assert any(sub_id in line and sale_id in line and "paid back whole" in line for line in infos), infos
+
+    # The same event again: a replay is a duplicate, and PayPal is not called a second time.
+    again = post_event(client, refund)
+
+    assert again.status_code == 200, again.text
+    assert again.json()["result"] == "duplicate"
+    assert fake_paypal.cancelled == [cancel_path(sub_id)]
+    assert event_ids(db) == [sale_event_id, refund["id"]]
+
+
+def test_r17_a_partial_v2_refund_changes_nothing(client, seed, configured, fake_paypal, caplog):
+    db = seed.db
+    owner = seed.user()
+    sub_id = paying_subscription(db, owner)
+    act_as(owner)
+    sale_id = f"SALE-{tag().upper()}"
+    sale_event_id = f"WH-{tag().upper()}"
+    assert post_event(client, sale_completed(sub_id, sale_id, event_id=sale_event_id)).json()["result"] == "applied"
+
+    with caplog.at_level("INFO"):
+        resp = post_event(client, capture_refunded(sale_id, amount="1.00", total_refunded="1.00"))
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["result"] == "ignored"
+    assert plan_of(db, owner.id) == "pro"
+    assert sub_status(db, sub_id) == "ACTIVE"
+    assert fake_paypal.cancelled == []
+    # The refund is ignored, so only the sale's event is on record.
+    assert event_ids(db) == [sale_event_id]
+    infos = [r.getMessage() for r in caplog.records if r.levelno == logging.INFO]
+    assert any("paid back in part only" in line for line in infos), infos
+
+
+def test_r18_a_full_v2_refund_of_an_older_sale_changes_nothing(client, seed, configured, fake_paypal, caplog):
+    db = seed.db
+    owner = seed.user()
+    sub_id = paying_subscription(db, owner)
+    act_as(owner)
+    older, newer = f"SALE-{tag().upper()}", f"SALE-{tag().upper()}"
+    assert post_event(client, sale_completed(sub_id, older, create_time=SALE_EVENT_TIME, sale_at=SALE_TIME)) \
+        .json()["result"] == "applied"
+    assert post_event(client, sale_completed(sub_id, newer, create_time="2027-01-19T09:43:05.183Z",
+                                             sale_at="2027-01-19T09:43:01Z")).json()["result"] == "applied"
+
+    with caplog.at_level("INFO"):
+        resp = post_event(client, capture_refunded(older, amount="9.00", total_refunded="9.00",
+                                                   create_time="2027-01-19T10:00:00.000Z"))
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["result"] == "ignored"
+    assert plan_of(db, owner.id) == "pro"
+    assert sub_status(db, sub_id) == "ACTIVE"
+    assert fake_paypal.cancelled == []
+    assert [sale["id"] for sale in sales_of(db, sub_id)] == [older, newer]
+    infos = [r.getMessage() for r in caplog.records if r.levelno == logging.INFO]
+    assert any(older in line and "is not the newest sale of a live subscription" in line for line in infos), infos
+
+
+@pytest.mark.parametrize("setting, closes", [(None, True), ("true", True), ("false", False)])
+def test_r19_a_v2_reversal_follows_the_setting(client, seed, configured, fake_paypal, monkeypatch, setting, closes):
+    """A reversal of a capture is whole, and follows PAYPAL_FULL_REFUND_ENDS_PRO
+    like a v1 reversal: unset (the default) and `true` close the subscription;
+    `false` changes nothing."""
+    if setting is not None:
+        monkeypatch.setattr(settings, "paypal_full_refund_ends_pro", setting)
+    db = seed.db
+    owner = seed.user()
+    sub_id = paying_subscription(db, owner)
+    act_as(owner)
+    sale_id = f"SALE-{tag().upper()}"
+    assert post_event(client, sale_completed(sub_id, sale_id)).json()["result"] == "applied"
+
+    resp = post_event(client, capture_reversed(sale_id))
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["result"] == ("applied" if closes else "ignored")
+    assert sub_status(db, sub_id) == ("CANCELLED" if closes else "ACTIVE")
+    assert account_plan_and_limit(client) == (("free", FREE_LIMIT) if closes else ("pro", PRO_LIMIT))
+    assert fake_paypal.cancelled == ([cancel_path(sub_id)] if closes else [])
+
+
+def test_r20_a_v2_event_for_an_id_not_on_record_is_ignored_with_one_warning_and_no_row(
+    client, seed, configured, fake_paypal, caplog,
+):
+    db = seed.db
+    owner = seed.user()
+    sub_id = paying_subscription(db, owner)
+    act_as(owner)
+    unknown_capture = f"SALE-{tag().upper()}"
+    unknown_reversed = f"SALE-{tag().upper()}"
+
+    with caplog.at_level("WARNING"):
+        refunded = post_event(client, capture_refunded(unknown_capture, amount="9.00", total_refunded="9.00"))
+    refunded_warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        reversed_ = post_event(client, capture_reversed(unknown_reversed))
+    reversed_warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+
+    assert refunded.status_code == 200, refunded.text
+    assert reversed_.status_code == 200, reversed_.text
+    assert refunded.json()["result"] == "ignored"
+    assert reversed_.json()["result"] == "ignored"
+    assert len(refunded_warnings) == 1 and unknown_capture in refunded_warnings[0], refunded_warnings
+    assert len(reversed_warnings) == 1 and unknown_reversed in reversed_warnings[0], reversed_warnings
+    assert "PAYMENT.CAPTURE.REVERSED" in reversed_warnings[0]
+    assert plan_of(db, owner.id) == "pro"
+    assert sub_status(db, sub_id) == "ACTIVE"
+    assert fake_paypal.cancelled == []
+    assert sales_of(db, sub_id) == []
+    assert event_ids(db) == []
+
+
+def test_r21_a_v2_refund_without_an_up_link_or_without_a_running_total_is_ignored_with_one_warning(
+    client, seed, configured, fake_paypal, caplog,
+):
+    db = seed.db
+    owner = seed.user()
+    sub_id = paying_subscription(db, owner)
+    act_as(owner)
+    sale_id = f"SALE-{tag().upper()}"
+    sale_event_id = f"WH-{tag().upper()}"
+    assert post_event(client, sale_completed(sub_id, sale_id, event_id=sale_event_id)).json()["result"] == "applied"
+
+    with caplog.at_level("WARNING"):
+        without_link = post_event(client, capture_refunded(sale_id, amount="9.00", total_refunded="9.00",
+                                                           with_up_link=False))
+    link_warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        without_total = post_event(client, capture_refunded(sale_id, amount="9.00", total_refunded="9.00",
+                                                            with_running_total=False))
+    total_warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+
+    assert without_link.status_code == 200, without_link.text
+    assert without_link.json()["result"] == "ignored"
+    assert without_total.status_code == 200, without_total.text
+    assert without_total.json()["result"] == "ignored"
+    assert len(link_warnings) == 1 and len(total_warnings) == 1, (link_warnings, total_warnings)
+    assert plan_of(db, owner.id) == "pro"
+    assert sub_status(db, sub_id) == "ACTIVE"
+    assert fake_paypal.cancelled == []
+    # Both refunds are ignored, so only the sale's event is on record.
+    assert event_ids(db) == [sale_event_id]
+
+
+def test_r23_apply_paypal_event_closes_for_a_capture_refund_older_than_the_last_event(seed):
+    """The database rule of H3 covers the v2 family too: a PAYMENT.CAPTURE.REFUNDED
+    close applies even when its create_time is older than the row's
+    last_event_at, and the row's clock does not go back for it."""
+    db = seed.db
+    owner = seed.user()
+    sub_id = sub_row(db, owner.id, status="ACTIVE")
+    set_plan(db, owner.id, "pro")
+    assert apply(db, f"WH-{tag()}", "BILLING.SUBSCRIPTION.UPDATED", sub_id, "ACTIVE",
+                 "2026-12-19T11:05:00Z") == "applied"
+
+    assert apply(db, f"WH-{tag()}", "PAYMENT.CAPTURE.REFUNDED", sub_id, "CANCELLED",
+                 "2026-12-19T11:03:00Z") == "applied"
+
+    assert sub_status(db, sub_id) == "CANCELLED"
+    assert plan_of(db, owner.id) == "free"
+    last = run_sql("SELECT last_event_at FROM paypal_subscriptions WHERE id = $1", sub_id)
+    assert last[0]["last_event_at"] == datetime(2026, 12, 19, 11, 5, tzinfo=timezone.utc)
 
 
 # ---------------------------------------------------------------------------
