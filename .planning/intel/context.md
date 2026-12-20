@@ -63,7 +63,7 @@ Running notes from the 14 DOC-classified documents, keyed by topic. Verbatim/par
 - Data protection: bcrypt 12 rounds for passwords; SHA-256 for API keys; delete tokens single-use 32-char hex; service-role key never exposed.
 - Rate limiting table (same limits as elsewhere) with rationale column (fail-open = availability > security; fail-closed = security > availability).
 - Storage design: bucket strategy — `html-files` (public, upload/publish) vs `shares` (API-mediated, v1 documents); file path conventions; compensating-transaction pattern (upload → DB insert → on DB failure, remove uploaded file, log cleanup failures, never mask original error).
-- Dependencies: minimize external deps — regex-based text extraction (not BeautifulSoup/lxml), `python-jose` (not PyJWT) for JWT, `httpx` only for JWKS fetch, no ORM. No state in API beyond the 10-min JWKS cache; no sessions; all data externalized to Supabase; deployable on stateless serverless platforms.
+- Dependencies: minimize external deps — regex-based text extraction (not BeautifulSoup/lxml), `PyJWT` for JWT, `httpx` only for JWKS fetch, no ORM. No state in API beyond the 10-min JWKS cache; no sessions; all data externalized to Supabase; deployable on stateless serverless platforms.
 
 ## Code standards
 - source: docs/code-standards.md

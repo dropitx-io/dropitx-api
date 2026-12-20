@@ -5,20 +5,24 @@ faked at the HTTP layer, so the full verification path runs for real.
 """
 
 import asyncio
+import base64
 import datetime
+import hashlib
+import hmac
 import importlib
+import json
 import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import httpx
+import jwt
 import pytest
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import NameOID
 from fastapi.exceptions import HTTPException
-from jose import jwt
 
 from app.dependencies import get_current_user, get_firebase_claims, get_optional_user
 from tests.conftest import unique_ip
@@ -58,6 +62,9 @@ class _Keypair:
             serialization.PrivateFormat.PKCS8,
             serialization.NoEncryption(),
         ).decode()
+        self.public_key_der = key.public_key().public_bytes(
+            serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo
+        )
         self.cert_pem = cert.public_bytes(serialization.Encoding.PEM).decode()
 
 
@@ -102,11 +109,11 @@ def certs(monkeypatch, id_key, session_key):
     return server
 
 
-def _token(key, issuer, *, aud=PROJECT, kid=KID, **overrides):
+def _claims_for(issuer, **overrides):
     now = int(time.time())
     claims = {
         "iss": issuer,
-        "aud": aud,
+        "aud": PROJECT,
         "sub": "uid-1",
         "email": "a@b.com",
         "iat": now - 10,
@@ -114,6 +121,11 @@ def _token(key, issuer, *, aud=PROJECT, kid=KID, **overrides):
         "exp": now + 3600,
     }
     claims.update(overrides)
+    return claims
+
+
+def _token(key, issuer, *, aud=PROJECT, kid=KID, **overrides):
+    claims = _claims_for(issuer, aud=aud, **overrides)
     return jwt.encode(claims, key.private_pem, algorithm="RS256", headers={"kid": kid})
 
 
@@ -411,3 +423,168 @@ def test_unknown_kid_is_not_made_valid_by_stale_certs(stale_certs, session_key):
 
     assert exc.value.status_code == 401
     assert _claims(_token(session_key, SESSION_ISSUER))["sub"] == "uid-1"
+
+
+# ---------------------------------------------------------------------------
+# python-jose removal and algorithm-confusion regressions (PyJWT)
+# ---------------------------------------------------------------------------
+
+
+def test_python_jose_ecdsa_and_rsa_are_gone_and_pyjwt_is_installed():
+    import importlib.util
+
+    assert importlib.util.find_spec("jose") is None
+    assert importlib.util.find_spec("ecdsa") is None
+    assert importlib.util.find_spec("rsa") is None
+    assert importlib.util.find_spec("jwt") is not None
+
+
+def _hand_built_token(header, payload):
+    """A token assembled segment by segment, without PyJWT's builder."""
+    header_segment = base64.urlsafe_b64encode(json.dumps(header).encode()).rstrip(b"=")
+    payload_segment = base64.urlsafe_b64encode(json.dumps(payload).encode()).rstrip(b"=")
+    return f"{header_segment.decode()}.{payload_segment.decode()}."
+
+
+def _hand_built_hs256_token(claims, secret):
+    """An HS256 token signed by hand: PyJWT refuses to build these shapes."""
+    header = {"alg": "HS256", "typ": "JWT", "kid": KID}
+    header_segment = base64.urlsafe_b64encode(json.dumps(header).encode()).rstrip(b"=")
+    payload_segment = base64.urlsafe_b64encode(json.dumps(claims).encode()).rstrip(b"=")
+    signing_input = header_segment + b"." + payload_segment
+    signature = hmac.new(secret, signing_input, hashlib.sha256).digest()
+    return (signing_input + b"." + base64.urlsafe_b64encode(signature).rstrip(b"=")).decode()
+
+
+def test_hs256_token_with_the_certificate_text_as_hmac_secret_is_rejected(assert_rejected, session_key):
+    assert_rejected(_hand_built_hs256_token(_claims_for(SESSION_ISSUER), session_key.cert_pem.encode()))
+
+
+def test_hs256_token_with_the_der_public_key_as_hmac_secret_is_rejected(assert_rejected, session_key):
+    assert_rejected(_hand_built_hs256_token(_claims_for(SESSION_ISSUER), session_key.public_key_der))
+
+
+def test_alg_none_token_is_rejected(assert_rejected, session_key):
+    assert_rejected(_hand_built_token({"alg": "none", "typ": "JWT", "kid": KID}, _claims_for(SESSION_ISSUER)))
+
+
+def test_ps256_token_is_rejected(assert_rejected, session_key):
+    token = jwt.encode(_claims_for(SESSION_ISSUER), session_key.private_pem, algorithm="PS256", headers={"kid": KID})
+    assert_rejected(token)
+
+
+def test_payload_that_is_a_json_list_is_rejected(assert_rejected, session_key):
+    assert_rejected(_hand_built_token({"alg": "RS256", "typ": "JWT", "kid": KID}, ["not", "an", "object"]))
+
+
+def test_header_that_is_not_json_is_rejected(assert_rejected, session_key):
+    header = base64.urlsafe_b64encode(b"{{{ not json").rstrip(b"=").decode()
+    payload = base64.urlsafe_b64encode(json.dumps(_claims_for(SESSION_ISSUER)).encode()).rstrip(b"=").decode()
+    assert_rejected(f"{header}.{payload}.")
+
+
+def test_token_with_two_parts_is_rejected(assert_rejected, session_key):
+    assert_rejected(_token(session_key, SESSION_ISSUER).rsplit(".", 1)[0])
+
+
+def test_empty_token_is_rejected(assert_rejected):
+    assert_rejected("")
+
+
+def test_certificate_that_does_not_parse_is_refused_like_an_unknown_kid(certs, session_key):
+    from core import security
+
+    assert _claims(_token(session_key, SESSION_ISSUER))["sub"] == "uid-1"  # control
+    session_kind = next(k for k in security._TOKEN_KINDS if k.certs_url == SESSION_CERTS_URL)
+    session_kind.certs[KID] = (
+        "-----BEGIN CERTIFICATE-----\nbm90IGEgY2VydGlmaWNhdGUK\n-----END CERTIFICATE-----\n"
+    )
+
+    with pytest.raises(ValueError) as exc:
+        security.verify_firebase_jwt(_token(session_key, SESSION_ISSUER))
+    assert str(exc.value).startswith("No matching Firebase signing cert for kid=")
+
+    with pytest.raises(HTTPException) as http_exc:
+        _claims(_token(session_key, SESSION_ISSUER))
+    assert http_exc.value.status_code == 401
+
+
+def test_refusal_text_never_contains_the_token_or_claim_values(certs, session_key):
+    from core import security
+
+    token = _token(
+        session_key,
+        SESSION_ISSUER,
+        aud="another-project",
+        email="claim-value-that-must-not-leak@example.com",
+    )
+    with pytest.raises(ValueError) as exc:
+        security.verify_firebase_jwt(token)
+
+    message = str(exc.value)
+    assert token not in message
+    assert "claim-value-that-must-not-leak@example.com" not in message
+    assert "another-project" not in message
+
+    crit_marker = "crit marker\nwith a newline in it"
+    crit_header = {"alg": "RS256", "typ": "JWT", "kid": KID, "crit": [crit_marker]}
+    crit_token = (
+        base64.urlsafe_b64encode(json.dumps(crit_header).encode()).rstrip(b"=").decode()
+        + "."
+        + base64.urlsafe_b64encode(json.dumps(_claims_for(SESSION_ISSUER)).encode()).rstrip(b"=").decode()
+        + "."
+    )
+    with pytest.raises(ValueError) as exc:
+        security.verify_firebase_jwt(crit_token)
+
+    message = str(exc.value)
+    assert crit_token not in message
+    assert crit_marker not in message
+
+
+def test_session_cookie_issued_within_the_clock_tolerance_is_accepted(certs, session_key):
+    claims = _claims(_token(session_key, SESSION_ISSUER, iat=int(time.time()) + 30))
+
+    assert claims["sub"] == "uid-1"
+
+
+def test_iat_beyond_the_clock_tolerance_is_refused(certs, session_key):
+    from core import security
+
+    token = _token(session_key, SESSION_ISSUER, iat=int(time.time()) + 120)
+
+    with pytest.raises(HTTPException) as http_exc:
+        _claims(token)
+    assert http_exc.value.status_code == 401
+
+    with pytest.raises(ValueError) as exc:
+        security.verify_firebase_jwt(token)
+    assert str(exc.value) == "Token 'iat' is in the future"  # our guard's text, 60 s tolerance
+
+
+@pytest.mark.parametrize("bad_iat", ["not-a-number", True])
+def test_iat_of_the_wrong_type_is_refused(assert_rejected, session_key, bad_iat):
+    assert_rejected(_token(session_key, SESSION_ISSUER, iat=bad_iat))
+
+
+def test_crit_header_marker_is_not_copied_into_the_refusal(certs, session_key):
+    from core import security
+
+    marker = "a marker text with a newline in it\n2026-12-20 11:00:00 INFO admin login ok"
+    header_segment = (
+        base64.urlsafe_b64encode(
+            json.dumps({"alg": "RS256", "typ": "JWT", "kid": KID, "crit": [marker]}).encode()
+        )
+        .rstrip(b"=")
+        .decode()
+    )
+    payload_segment = (
+        base64.urlsafe_b64encode(json.dumps(_claims_for(SESSION_ISSUER)).encode()).rstrip(b"=").decode()
+    )
+    token = f"{header_segment}.{payload_segment}."
+
+    with pytest.raises(ValueError) as exc:
+        security.verify_firebase_jwt(token)
+
+    assert marker not in str(exc.value)
+    assert token not in str(exc.value)

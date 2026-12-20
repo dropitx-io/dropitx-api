@@ -137,10 +137,8 @@
 
 ## Dependencies at Risk
 
-### `python-jose` for JWT verification
-- Risk: `python-jose` is in maintenance-only mode (last release 2021, CVE history including CVE-2024-33664 for JWT alg confusion). `core/security.py` does manually pin `algorithms=["RS256"]` and asserts the header alg before decode, which mitigates the classic confusion attack, but the library is not receiving security updates.
-- Impact: a future advisory affecting jose would not be backported.
-- Migration plan: move to `pyca/cryptography`'s JWT support, or `PyJWT` (actively maintained, RS256 support), or `firebase-admin`'s built-in `verify_id_token` (which also handles cert refresh and audience for free).
+### JWT verification library
+`python-jose` was replaced with `PyJWT` on 20 Dec 2026: Dependabot alerts #18 (python-jose, CVE-2026-85394, critical) and #1 (ecdsa, CVE-2024-23342, high) had no fixed version, closing the migration to a maintained library this section used to plan.
 
 ### `boto3` synchronous calls inside async handlers
 - Risk: every storage call blocks a worker thread for the duration of the S3/MinIO round-trip. With large file uploads (up to 500 MB) this pins threads for seconds.

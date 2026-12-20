@@ -157,5 +157,5 @@ The following must exist in the configured Supabase project for the API to funct
 ## Runtime requirements
 
 - **Python:** `>=3.12` (declared in [`pyproject.toml`](../pyproject.toml)); the container image uses Python 3.12 (`python:3.12-slim`).
-- **Dependencies:** see [`requirements.txt`](../requirements.txt) (`fastapi`, `uvicorn[standard]`, `supabase`, `pydantic-settings`, `python-jose[cryptography]`, `bcrypt`, `python-multipart`, `httpx`, `qrcode[pil]`, `cryptography`, `dnspython`). A reproducible lockfile is available in `uv.lock`.
+- **Dependencies:** see [`requirements.txt`](../requirements.txt) (`fastapi`, `uvicorn[standard]`, `supabase`, `pydantic-settings`, `pyjwt[crypto]`, `bcrypt`, `python-multipart`, `httpx`, `qrcode[pil]`, `cryptography`, `dnspython`). A reproducible lockfile is available in `uv.lock`.
 - **Start command (container):** `uvicorn app.main:app --host 0.0.0.0 --port 8000` (from the [`Dockerfile`](../Dockerfile)).

@@ -43,7 +43,7 @@
 **Order** (observed in every module — keep this exact grouping):
 1. `from __future__ import annotations` (always first when present).
 2. Standard library (`asyncio`, `logging`, `hashlib`, `datetime`, `time`, `uuid`, `dataclasses`, `typing`).
-3. Third-party (`fastapi`, `pydantic`, `pydantic_settings`, `jose`, `bcrypt`, `asyncpg`, `httpx`, `boto3`).
+3. Third-party (`fastapi`, `pydantic`, `pydantic_settings`, `jwt`, `bcrypt`, `asyncpg`, `httpx`, `boto3`).
 4. Local app code (`from app.dependencies import ...`, `from core.config import settings`, `from core.supabase import get_admin_client`, `from models.share import ...`).
 
 **Path Aliases:**
