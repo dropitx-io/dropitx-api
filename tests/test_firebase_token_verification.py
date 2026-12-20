@@ -542,10 +542,16 @@ def test_refusal_text_never_contains_the_token_or_claim_values(certs, session_ke
     assert crit_marker not in message
 
 
-def test_future_iat_is_refused_by_pyjwt_before_the_clock_skew_guard(certs, session_key):
+def test_session_cookie_issued_within_the_clock_tolerance_is_accepted(certs, session_key):
+    claims = _claims(_token(session_key, SESSION_ISSUER, iat=int(time.time()) + 30))
+
+    assert claims["sub"] == "uid-1"
+
+
+def test_iat_beyond_the_clock_tolerance_is_refused(certs, session_key):
     from core import security
 
-    token = _token(session_key, SESSION_ISSUER, iat=int(time.time()) + 3600)
+    token = _token(session_key, SESSION_ISSUER, iat=int(time.time()) + 120)
 
     with pytest.raises(HTTPException) as http_exc:
         _claims(token)
@@ -553,8 +559,12 @@ def test_future_iat_is_refused_by_pyjwt_before_the_clock_skew_guard(certs, sessi
 
     with pytest.raises(ValueError) as exc:
         security.verify_firebase_jwt(token)
-    assert "ImmatureSignatureError" in str(exc.value)  # PyJWT's refusal, not our skew guard's
-    assert "not yet valid" not in str(exc.value)  # the library's own text stays out
+    assert str(exc.value) == "Token 'iat' is in the future"  # our guard's text, 60 s tolerance
+
+
+@pytest.mark.parametrize("bad_iat", ["not-a-number", True])
+def test_iat_of_the_wrong_type_is_refused(assert_rejected, session_key, bad_iat):
+    assert_rejected(_token(session_key, SESSION_ISSUER, iat=bad_iat))
 
 
 def test_crit_header_marker_is_not_copied_into_the_refusal(certs, session_key):

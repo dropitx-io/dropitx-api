@@ -180,7 +180,9 @@ def verify_firebase_jwt(token: str) -> dict:
             algorithms=["RS256"],
             audience=project_id,
             issuer=f"{kind.issuer_prefix}{project_id}",
-            options={"require": ["exp", "aud", "iss", "iat"]},
+            options={"require": ["exp", "aud", "iss", "iat"], "verify_iat": False},
+            # ^ PyJWT refuses any iat in the future; the app's own guard keeps
+            # the 60 s clock tolerance, as before the library change.
         )
     except jwt.exceptions.PyJWTError as exc:
         # Only the exception's class name goes into our message: PyJWT builds
