@@ -69,7 +69,9 @@ def _issue_of(response: httpx.Response) -> str | None:
     if not isinstance(details, list) or not details or not isinstance(details[0], dict):
         return None
     issue = details[0].get("issue")
-    if isinstance(issue, str) and _ISSUE_SHAPE.match(issue):
+    # fullmatch, not match: the $ of the pattern alone lets a final newline
+    # through, and a newline must not get into a log line.
+    if isinstance(issue, str) and _ISSUE_SHAPE.fullmatch(issue):
         return issue
     return None
 
