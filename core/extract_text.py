@@ -1,4 +1,8 @@
-"""Text extraction from HTML and Markdown content."""
+"""Text extraction from HTML and Markdown content.
+
+The result is stored text for search. This module is not an HTML sanitizer:
+nothing that renders markup may rely on it.
+"""
 
 from __future__ import annotations
 
