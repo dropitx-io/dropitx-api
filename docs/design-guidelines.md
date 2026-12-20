@@ -133,7 +133,7 @@ When storing requires both a file upload and DB insert:
 
 ### Minimize External Dependencies
 - Text extraction uses regex, not BeautifulSoup or lxml (reduces cold start time)
-- JWT verification uses python-jose (lightweight), not PyJWT
+- JWT verification uses PyJWT. python-jose was replaced on 20 Dec 2026 because of two advisories without a fix (CVE-2026-85394 in python-jose, CVE-2024-23342 in its dependency ecdsa).
 - HTTP client: httpx (only for Firebase cert fetch, not for general HTTP)
 - No ORM: direct Supabase client queries
 

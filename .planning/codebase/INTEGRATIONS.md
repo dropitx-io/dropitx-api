@@ -12,7 +12,7 @@
   - `https://securetoken.google.com/<project_id>` — expected JWT issuer (`_FIREBASE_ISSUER_PREFIX`)
 - Auth/config: `FIREBASE_PROJECT_ID` env var (verified at `verify_firebase_jwt` call time; raises if empty); used as both JWT `audience` and issuer suffix
 - Callers: `app/dependencies.py:get_firebase_claims` → `get_current_user` / `get_optional_user`; `app/auth/session.py:get_session` provisions users via `provision_firebase_user` RPC
-- Verification rules (`core/security.py`): alg must be RS256, `kid` must be present, signature/aud/iss validated by `jose.jwt.decode`, `sub` claim required
+- Verification rules (`core/security.py`): alg must be RS256, `kid` must be present, signature/aud/iss validated with PyJWT's `jwt.decode`, `sub` claim required
 
 **Supabase Cloud (LEGACY, partial):**
 - Purpose: Remnant of the pre-migration stack. `SUPABASE_URL` is now used ONLY to construct public storage object URLs; NOT used for auth (replaced by Firebase) or data/storage (replaced by local Postgres + MinIO)

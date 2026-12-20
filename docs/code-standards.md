@@ -36,7 +36,7 @@ import secrets
 
 # Third-party
 import bcrypt
-from jose import jwt
+import jwt
 
 # Local
 from core.config import settings
