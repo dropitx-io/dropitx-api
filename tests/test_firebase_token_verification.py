@@ -588,3 +588,49 @@ def test_crit_header_marker_is_not_copied_into_the_refusal(certs, session_key):
 
     assert marker not in str(exc.value)
     assert token not in str(exc.value)
+
+
+# ---------------------------------------------------------------------------
+# Cert table entries that cannot yield an RSA public key (L-1)
+# ---------------------------------------------------------------------------
+
+
+def _ec_cert_pem() -> str:
+    """A self-signed cert whose public key is EC, not RSA."""
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "test")])
+    now = datetime.datetime.now(datetime.timezone.utc)
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - datetime.timedelta(days=1))
+        .not_valid_after(now + datetime.timedelta(days=30))
+        .sign(key, hashes.SHA256())
+    )
+    return cert.public_bytes(serialization.Encoding.PEM).decode()
+
+
+@pytest.mark.parametrize("entry", ["ec_cert", "list", "object"])
+def test_cert_entry_that_cannot_yield_an_rsa_key_is_a_kid_miss(certs, session_key, entry):
+    from core import security
+
+    assert _claims(_token(session_key, SESSION_ISSUER))["sub"] == "uid-1"  # control
+    session_kind = next(k for k in security._TOKEN_KINDS if k.certs_url == SESSION_CERTS_URL)
+    session_kind.certs[KID] = {
+        "ec_cert": _ec_cert_pem,
+        "list": lambda: ["-----BEGIN CERTIFICATE-----", "not really"],
+        "object": object,
+    }[entry]()
+
+    with pytest.raises(ValueError) as exc:
+        security.verify_firebase_jwt(_token(session_key, SESSION_ISSUER))
+    assert str(exc.value).startswith("No matching Firebase signing cert for kid=")
+
+    with pytest.raises(HTTPException) as http_exc:
+        _claims(_token(session_key, SESSION_ISSUER))
+    assert http_exc.value.status_code == 401

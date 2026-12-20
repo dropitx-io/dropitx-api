@@ -14,6 +14,7 @@ import bcrypt
 import httpx
 import jwt
 from cryptography import x509
+from cryptography.hazmat.primitives.asymmetric.rsa import RSAPublicKey
 
 from core.config import settings
 
@@ -115,7 +116,7 @@ def _cert_for_kid(kind: _TokenKind, kid: str) -> str:
     if kid not in certs:
         certs = _fetch_certs(kind, force=True)
     cert = certs.get(kid)
-    if not cert:
+    if not isinstance(cert, str) or not cert:
         raise ValueError(f"No matching Firebase signing cert for kid={kid}")
     return cert
 
@@ -123,12 +124,16 @@ def _cert_for_kid(kind: _TokenKind, kid: str) -> str:
 def _cert_public_key(kid: str, cert_pem: str):
     """Public key of a kid's PEM cert (Google publishes certs, not bare keys).
 
-    A cert that does not parse counts as a kid miss, with the same error text.
+    A cert that does not parse, or whose public key is not RSA, counts as a
+    kid miss, with the same error text.
     """
     try:
-        return x509.load_pem_x509_certificate(cert_pem.encode()).public_key()
-    except ValueError:
+        public_key = x509.load_pem_x509_certificate(cert_pem.encode()).public_key()
+    except (ValueError, TypeError):
         raise ValueError(f"No matching Firebase signing cert for kid={kid}") from None
+    if not isinstance(public_key, RSAPublicKey):
+        raise ValueError(f"No matching Firebase signing cert for kid={kid}")
+    return public_key
 
 
 def _kind_for_issuer(issuer: object) -> _TokenKind:
