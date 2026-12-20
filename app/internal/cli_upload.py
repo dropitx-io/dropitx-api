@@ -41,7 +41,6 @@ from app.internal.upload import (
     _DEFAULT_EXPIRATION,
     _resolve_expiration,
     _resolve_content_type,
-    _cleanup_storage,
 )
 
 # Slug map for CLI-friendly expiration names
@@ -280,19 +279,6 @@ async def cli_upload(
         client, api_key_auth.user_id if api_key_auth else None, len(content_bytes),
     )
     
-    # Upload to Supabase Storage
-    try:
-        await asyncio.to_thread(
-            lambda: client.storage.from_("html-files").upload(
-                storage_path,
-                content_bytes,
-                file_options={"content-type": content_type, "upsert": "true"},
-            ),
-        )
-    except Exception as exc:
-        logger.error("CLI upload failed for slug=%s: %s", slug, exc)
-        raise HTTPException(status_code=500, detail="Failed to upload file") from exc
-    
     # Extract text for search
     plain_text = ""
     if content_type in _TEXT_TYPES:
@@ -301,10 +287,10 @@ async def cli_upload(
             plain_text = extract_text_from_html(content_str)
         else:
             plain_text = extract_text_from_markdown(content_str)
-    
+
     # Calculate expires_at
     expires_at = (datetime.now(timezone.utc) + timedelta(seconds=expires_seconds)).isoformat()
-    
+
     # Build row data
     row_data: dict = {
         "slug": slug,
@@ -325,16 +311,47 @@ async def cli_upload(
         "expires_at": expires_at,
         "password_hash": password_hash,
     }
-    
+
+    # Claim the slug before any storage write: shares.slug is UNIQUE, so this
+    # insert is the atomic claim. A taken slug answers 409 here, before a byte
+    # is stored — the storage upsert that used to run first overwrote the
+    # existing share's file, and the failed insert then deleted that object.
+    # Two racing requests are decided by this same insert.
     try:
         resp = await asyncio.to_thread(
             lambda: client.table("shares").insert(row_data).execute(),
         )
         share_row = resp.data[0]
     except Exception as exc:
+        if getattr(exc, "sqlstate", None) == "23505":  # unique_violation: slug taken
+            logger.info("CLI upload refused, slug already taken: slug=%s", slug)
+            raise HTTPException(status_code=409, detail="Slug already taken") from exc
         logger.error("CLI DB insert failed for slug=%s: %s", slug, db_error(exc))
-        await _cleanup_storage(storage_path)
         raise HTTPException(status_code=500, detail="Failed to save share") from exc
+
+    # Upload to storage only after the row has claimed the slug. If it fails,
+    # remove the row this request inserted so the slug is free again.
+    try:
+        await asyncio.to_thread(
+            lambda: client.storage.from_("html-files").upload(
+                storage_path,
+                content_bytes,
+                file_options={"content-type": content_type, "upsert": "true"},
+            ),
+        )
+    except Exception as exc:
+        logger.error("CLI upload failed for slug=%s: %s", slug, exc)
+        try:
+            await asyncio.to_thread(
+                lambda: client.table("shares").delete().eq("id", share_row["id"]).execute(),
+            )
+        except Exception as del_exc:
+            logger.warning(
+                "Failed to remove the inserted share row for slug=%s: %s",
+                slug,
+                db_error(del_exc),
+            )
+        raise HTTPException(status_code=500, detail="Failed to upload file") from exc
     
     # Build share URL
     share_url = f"{settings.frontend_url}/s/{slug}"
@@ -453,25 +470,12 @@ async def cli_upload_text(
         client, api_key_auth.user_id if api_key_auth else None, len(content_bytes),
     )
     
-    # Upload to Supabase Storage
-    try:
-        await asyncio.to_thread(
-            lambda: client.storage.from_("html-files").upload(
-                storage_path,
-                content_bytes,
-                file_options={"content-type": "text/plain", "upsert": "true"},
-            ),
-        )
-    except Exception as exc:
-        logger.error("CLI text upload failed for slug=%s: %s", slug, exc)
-        raise HTTPException(status_code=500, detail="Failed to upload content") from exc
-    
     # Extract text for search
     plain_text = extract_text_from_markdown(content)
-    
+
     # Calculate expires_at
     expires_at = (datetime.now(timezone.utc) + timedelta(seconds=expires_seconds)).isoformat()
-    
+
     # Build row data
     row_data: dict = {
         "slug": slug,
@@ -492,16 +496,47 @@ async def cli_upload_text(
         "expires_at": expires_at,
         "password_hash": password_hash,
     }
-    
+
+    # Claim the slug before any storage write: shares.slug is UNIQUE, so this
+    # insert is the atomic claim. A taken slug answers 409 here, before a byte
+    # is stored — the storage upsert that used to run first overwrote the
+    # existing share's file, and the failed insert then deleted that object.
+    # Two racing requests are decided by this same insert.
     try:
         resp = await asyncio.to_thread(
             lambda: client.table("shares").insert(row_data).execute(),
         )
         share_row = resp.data[0]
     except Exception as exc:
+        if getattr(exc, "sqlstate", None) == "23505":  # unique_violation: slug taken
+            logger.info("CLI text upload refused, slug already taken: slug=%s", slug)
+            raise HTTPException(status_code=409, detail="Slug already taken") from exc
         logger.error("CLI text DB insert failed for slug=%s: %s", slug, db_error(exc))
-        await _cleanup_storage(storage_path)
         raise HTTPException(status_code=500, detail="Failed to save share") from exc
+
+    # Upload to storage only after the row has claimed the slug. If it fails,
+    # remove the row this request inserted so the slug is free again.
+    try:
+        await asyncio.to_thread(
+            lambda: client.storage.from_("html-files").upload(
+                storage_path,
+                content_bytes,
+                file_options={"content-type": "text/plain", "upsert": "true"},
+            ),
+        )
+    except Exception as exc:
+        logger.error("CLI text upload failed for slug=%s: %s", slug, exc)
+        try:
+            await asyncio.to_thread(
+                lambda: client.table("shares").delete().eq("id", share_row["id"]).execute(),
+            )
+        except Exception as del_exc:
+            logger.warning(
+                "Failed to remove the inserted share row for slug=%s: %s",
+                slug,
+                db_error(del_exc),
+            )
+        raise HTTPException(status_code=500, detail="Failed to upload content") from exc
     
     # Build share URL
     share_url = f"{settings.frontend_url}/s/{slug}"
