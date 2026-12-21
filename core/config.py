@@ -24,6 +24,12 @@ class Settings(BaseSettings):
     # Root log level of the app's own logging (uvicorn.access stays INFO).
     log_level: str = "INFO"
 
+    # --- Anonymous upload limits (F-2) ---
+    # Days an upload without an account stays readable. Written at upload
+    # time only, so rows that existed before the deploy keep whatever they
+    # carry: nothing old is backdated and nothing old is deleted.
+    anon_share_expiry_days: int = 30
+
     # --- PayPal billing (Pro subscriptions). Empty values: billing is off. ---
     paypal_env: str = "sandbox"
     paypal_client_id: str = ""

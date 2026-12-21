@@ -146,6 +146,12 @@ async def _fetch_share(
         if datetime.now(timezone.utc) > expires:
             # Auto-delete expired share
             await delete_share_row(row)
+            if row.get("user_id") is None:
+                # F-2: an anonymous share past its expiry no longer exists for
+                # a visitor — the same 404 a missing share gives, so a stale
+                # link is indistinguishable from one that was never there. An
+                # owned share keeps the 410 the page knows.
+                raise HTTPException(status_code=404, detail="Share not found")
             raise HTTPException(status_code=410, detail="Share has expired")
 
     return row
@@ -482,7 +488,8 @@ async def get_share_meta(
 
     Never returns content, the password hash or the delete token, and never counts a
     view, burns the share or deletes it: it is safe to call any number of times.
-    Private shares are 404 for everyone but the owner; expired shares are 410.
+    Private shares are 404 for everyone but the owner; expired shares are 410,
+    except an anonymous one (F-2), which answers the missing-share 404.
     """
     rate = check_share_meta_rate_limit(get_client_ip(request))
     if not rate.success:
@@ -499,6 +506,9 @@ async def get_share_meta(
 
     await require_share_accessible(row, user)
     if _is_expired(row):
+        if row.get("user_id") is None:
+            # F-2: an anonymous share past its expiry answers the missing-share 404.
+            raise HTTPException(status_code=404, detail="Share not found")
         raise HTTPException(status_code=410, detail="Share has expired")
 
     group_files = await _visible_group_files(row, user) if row.get("group_id") else []
@@ -909,6 +919,11 @@ async def get_download_status(
             expires_at = datetime.fromisoformat(expires_at.replace("Z", "+00:00"))
         if datetime.now(timezone.utc) > expires_at:
             expired = True
+
+    if expired and row.get("user_id") is None:
+        # F-2: an anonymous share past its expiry answers the missing-share 404,
+        # like every other public read of it.
+        raise HTTPException(status_code=404, detail="Share not found")
 
     # Check max downloads
     max_dl = row.get("max_downloads")
