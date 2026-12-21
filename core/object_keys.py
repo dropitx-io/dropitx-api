@@ -11,6 +11,32 @@ import unicodedata
 
 _KEEP_EXTRA = frozenset({".", "-", "_"})
 
+# The code points the XML of a multi-object delete cannot carry — the set
+# safe_object_name's docstring names. An object whose key holds one of them
+# can never be removed by the app's own delete.
+UNSAFE_IN_XML_DELETE = frozenset(
+    [chr(cp) for cp in range(0x0000, 0x0009)]
+    + [chr(0x000B), chr(0x000C)]
+    + [chr(cp) for cp in range(0x000E, 0x0020)]
+    + [chr(0xFFFE), chr(0xFFFF)]
+)
+
+
+def key_has_unsafe_char(key: str) -> bool:
+    """True when the key holds a code point the app's own delete cannot carry."""
+    return any(ch in UNSAFE_IN_XML_DELETE for ch in key)
+
+
+def key_is_deeper_than_app_shapes(key: str, prefix: str) -> bool:
+    """True when the key has more than two path segments under `prefix`.
+
+    The app writes ``shares/<name>``, ``shares/<slug>/<name>`` and
+    ``requests/<id>/<name>``, so a key with three or more segments under the
+    prefix was not written by the app.
+    """
+    rel = key[len(prefix):] if key.startswith(prefix) else key
+    return len([seg for seg in rel.split("/") if seg]) > 2
+
 # One path segment of the storage holds at most this many bytes in UTF-8
 # (measured on two MinIO builds; production storage not measured).
 MAX_NAME_SEGMENT_BYTES = 255
