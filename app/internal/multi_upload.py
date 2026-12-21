@@ -12,6 +12,7 @@ from pydantic import BaseModel
 
 from app.dependencies import User, get_client_ip, get_optional_user
 from app.public._share_auth import require_share_visible
+from core.anon_quota import anon_quota_exceeded, claim_anon_quota, refund_anon_quota
 from core.config import settings
 from core.extract_text import extract_text_from_html, extract_text_from_markdown
 from core.nanoid import generate_delete_token, generate_slug
@@ -130,10 +131,16 @@ async def multi_upload(
         await file.seek(0)  # the bytes are dropped here; pass 2 re-reads
 
     # Storage capacity (PR 3) for all members at once. Anonymous uploads have
-    # no account to charge and are not checked.
+    # no account to charge; instead they claim the request's bytes against
+    # the F-2 daily ceiling for their address (nothing stored on a refusal).
+    quota_claimed: int | None = None
     if user is not None:
         from app.internal.storage import ensure_storage_capacity
         await ensure_storage_capacity(client, user.id, total_bytes)
+    else:
+        if not await asyncio.to_thread(claim_anon_quota, ip, total_bytes):
+            raise anon_quota_exceeded(ip)
+        quota_claimed = total_bytes
 
     uploaded_paths: list[str] = []
     file_records: list[dict] = []
@@ -238,11 +245,13 @@ async def multi_upload(
         # Cleanup uploaded files on failure
         for path in uploaded_paths:
             await _cleanup_storage(path)
+        await asyncio.to_thread(refund_anon_quota, ip, quota_claimed)
         raise
     except Exception as exc:
         logger.error("Multi-upload failed for slug=%s: %s", slug, db_error(exc))
         for path in uploaded_paths:
             await _cleanup_storage(path)
+        await asyncio.to_thread(refund_anon_quota, ip, quota_claimed)
         raise HTTPException(status_code=500, detail="Failed to upload files") from exc
 
     return MultiFileResponse(

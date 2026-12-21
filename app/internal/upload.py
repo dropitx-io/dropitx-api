@@ -10,6 +10,7 @@ from fastapi.exceptions import HTTPException
 from pydantic import BaseModel
 
 from app.dependencies import User, get_client_ip, get_optional_user
+from core.anon_quota import anon_quota_exceeded, claim_anon_quota, refund_anon_quota
 from core.config import settings
 from core.extract_text import extract_text_from_html, extract_text_from_markdown
 from core.language_detect import detect_language, get_all_languages
@@ -252,11 +253,17 @@ async def upload(
     )
 
     # Storage capacity (PR 3), before anything is stored. Anonymous uploads
-    # have no account to charge and are not checked.
+    # have no account to charge; instead they claim their bytes against the
+    # F-2 daily ceiling for their address (nothing stored on a refusal).
     client = get_admin_client()
+    quota_claimed: int | None = None
     if user is not None:
         from app.internal.storage import ensure_storage_capacity
         await ensure_storage_capacity(client, user.id, len(content_bytes))
+    else:
+        if not await asyncio.to_thread(claim_anon_quota, ip, len(content_bytes)):
+            raise anon_quota_exceeded(ip)
+        quota_claimed = len(content_bytes)
 
     # Upload to Supabase Storage
     try:
@@ -269,6 +276,7 @@ async def upload(
         )
     except Exception as exc:
         logger.error("Storage upload failed for slug=%s: %s", slug, exc)
+        await asyncio.to_thread(refund_anon_quota, ip, quota_claimed)
         raise HTTPException(status_code=500, detail="Failed to upload file") from exc
 
     # Extract plain text for search (only for text-based files, skip if encrypted)
@@ -321,6 +329,7 @@ async def upload(
     except Exception as exc:
         logger.error("DB insert failed for slug=%s: %s", slug, db_error(exc))
         await _cleanup_storage(storage_path)
+        await asyncio.to_thread(refund_anon_quota, ip, quota_claimed)
         raise HTTPException(status_code=500, detail="Failed to save share") from exc
 
     # Generate thumbnail for images (fire-and-forget). A thumbnail is a public
@@ -407,10 +416,16 @@ async def upload_batch(
         await file.seek(0)  # the bytes are dropped here; pass 2 re-reads
 
     # Storage capacity (PR 3) for the whole group. Anonymous uploads have no
-    # account to charge and are not checked.
+    # account to charge; instead they claim the group's bytes against the
+    # F-2 daily ceiling for their address (nothing stored on a refusal).
+    quota_claimed: int | None = None
     if user is not None:
         from app.internal.storage import ensure_storage_capacity
         await ensure_storage_capacity(client, user.id, total_bytes)
+    else:
+        if not await asyncio.to_thread(claim_anon_quota, ip, total_bytes):
+            raise anon_quota_exceeded(ip)
+        quota_claimed = total_bytes
 
     # Create share_groups record (A1)
     from datetime import datetime, timezone, timedelta
@@ -451,6 +466,7 @@ async def upload_batch(
         except Exception as exc:
             logger.error("Storage upload failed for slug=%s: %s", slug, exc)
             await _cleanup_batch(uploaded_paths, group_slug, client)
+            await asyncio.to_thread(refund_anon_quota, ip, quota_claimed)
             raise HTTPException(status_code=500, detail=f"Failed to upload {file.filename}") from exc
 
         uploaded_paths.append(storage_path)
@@ -494,6 +510,7 @@ async def upload_batch(
         except Exception as exc:
             logger.error("DB insert failed for slug=%s: %s", slug, db_error(exc))
             await _cleanup_batch(uploaded_paths, group_slug, client)
+            await asyncio.to_thread(refund_anon_quota, ip, quota_claimed)
             raise HTTPException(status_code=500, detail=f"Failed to save {file.filename}") from exc
 
         # Generate thumbnail for images (fire-and-forget); thumbnails are public

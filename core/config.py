@@ -29,6 +29,14 @@ class Settings(BaseSettings):
     # time only, so rows that existed before the deploy keep whatever they
     # carry: nothing old is backdated and nothing old is deleted.
     anon_share_expiry_days: int = 30
+    # 1 GB a day per address (calendar days in UTC) for uploads without an
+    # account. The count lives in the database, keyed by an HMAC of the
+    # address, so it survives a restart and counts across pods.
+    anon_daily_quota_enabled: bool = True
+    anon_daily_quota_bytes: int = 1073741824
+    # HMAC-SHA256 key under which an address is counted. The address itself
+    # is never stored, and the quota is active only while this key is set.
+    anon_quota_ip_hmac_key: str = ""
 
     # --- PayPal billing (Pro subscriptions). Empty values: billing is off. ---
     paypal_env: str = "sandbox"
@@ -90,6 +98,29 @@ class Settings(BaseSettings):
             # Past the signed 32-bit ceiling the rate-limit RPC fails on every
             # post and the setting fails open (an operator typo, silently off).
             raise ValueError(f"PAYPAL_WEBHOOK_POSTS_PER_MINUTE must be at most 2147483647, not {value}")
+        return value
+
+    @field_validator("anon_share_expiry_days")
+    @classmethod
+    def _anon_expiry_is_at_least_one_day(cls, value):
+        if value < 1:
+            raise ValueError(f"ANON_SHARE_EXPIRY_DAYS must be 1 or more, not {value}")
+        return value
+
+    @field_validator("anon_daily_quota_bytes")
+    @classmethod
+    def _anon_quota_bytes_range(cls, value):
+        if value < 1:
+            # A ceiling of zero would refuse every anonymous upload with a
+            # 429 and no word of why.
+            raise ValueError(f"ANON_DAILY_QUOTA_BYTES must be 1 or more, not {value}")
+        if value > 9223372036854775807:
+            # Past the signed 64-bit ceiling the quota RPC's bigint arg fails
+            # on every claim and the quota fails open (an operator typo,
+            # silently off).
+            raise ValueError(
+                f"ANON_DAILY_QUOTA_BYTES must be at most 9223372036854775807, not {value}"
+            )
         return value
 
     @property
