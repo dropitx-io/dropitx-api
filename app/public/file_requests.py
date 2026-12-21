@@ -250,6 +250,15 @@ async def upload_to_file_request(
         at_most = MAX_NAME_SEGMENT_BYTES - len(key_prefix.encode("utf-8"))
         raise HTTPExc(status_code=400, detail=f"File name is too long (at most {at_most} bytes).")
 
+    # Low-2 (the PR #62 security review): a NUL in an uploader field fails the
+    # row insert with SQLSTATE 22021 and would answer 500 after the object was
+    # stored. Refused here, beside the file-name check, before anything is
+    # stored.
+    if uploader_name and "\x00" in uploader_name:
+        raise HTTPExc(status_code=400, detail="Uploader name contains a NUL character.")
+    if uploader_email and "\x00" in uploader_email:
+        raise HTTPExc(status_code=400, detail="Uploader email contains a NUL character.")
+
     # Upload to Supabase Storage
     try:
         await asyncio.to_thread(
