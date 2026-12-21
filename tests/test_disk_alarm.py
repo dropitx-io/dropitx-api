@@ -66,6 +66,10 @@ def test_health_shows_free_space_only_while_the_alarm_holds(client, monkeypatch)
     assert body["status"] == "ok"
     assert body["disk_free_percent"] == pytest.approx(10.0, abs=0.1)
     assert body["disk_free_bytes"] == 100
+    assert body["disk_total_bytes"] == 1000
+    assert "disk_path" not in body, (
+        "the watched path is not public: it stays in the alarm's log line"
+    )
 
     monkeypatch.setattr(shutil, "disk_usage", lambda path: _usage(1000, 600))
     disk_watch.check_disk_free()

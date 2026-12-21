@@ -88,7 +88,7 @@ Uploads **without an account** are limited in three ways, each tunable by enviro
 
 Which address is counted: the app trusts `CF-Connecting-IP` — set by Cloudflare's edge for every proxied request and forwarded untouched by Traefik — and falls back to the connection's peer. That is the same address the existing per-minute upload limit keys on, so behind Cloudflare the quota counts the visitor's real address. A request that bypasses Cloudflare and reaches the origin directly can forge the header; the existing limits accept the same trade.
 
-The disk alarm watches the filesystem the pod writes to (`DISK_WATCH_PATH`, default: the process temp directory). While free space is under `DISK_FREE_ALARM_PERCENT` (default `15.0`), the app logs at most one ERROR per `DISK_ALARM_LOG_INTERVAL_SECS` (default `60` — one line a minute, never one per request), and `/health` carries `disk_free_percent`, `disk_free_bytes`, `disk_total_bytes` and `disk_path` — only while the alarm holds.
+The disk alarm watches the filesystem the pod writes to (`DISK_WATCH_PATH`, default: the process temp directory). While free space is under `DISK_FREE_ALARM_PERCENT` (default `15.0`), the app logs at most one ERROR per `DISK_ALARM_LOG_INTERVAL_SECS` (default `60` — one line a minute, never one per request), and `/health` carries `disk_free_percent`, `disk_free_bytes` and `disk_total_bytes` — only while the alarm holds. The watched path itself is never in the response; it stays in the log line.
 
 Live database, before the deploy (after a backup; idempotent, safe to re-run):
 
