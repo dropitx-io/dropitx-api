@@ -233,11 +233,11 @@ async def upload(
 
     # Validate expires_in (A4)
     expires_seconds = _resolve_expiration(expires_in)
-    # F-2: an upload without an account defaults to the anonymous expiry
-    # instead of the fixed upload default, so the operator can tune how long
-    # an anonymous share lives. An explicit expires_in from the client wins.
-    if user is None and expires_in is None:
-        expires_seconds = settings.anon_share_expiry_days * 86400
+    # F-2: an upload without an account lives at most ANON_SHARE_EXPIRY_DAYS,
+    # so the operator can tune how long an anonymous share lives. An explicit
+    # expires_in can ask for less, never for more: the setting is a ceiling.
+    if user is None:
+        expires_seconds = min(expires_seconds, settings.anon_share_expiry_days * 86400)
 
     # Generate identifiers
     slug = generate_slug()
@@ -382,6 +382,10 @@ async def upload_batch(
 
     # Validate expires_in (A4)
     expires_seconds = _resolve_expiration(expires_in)
+    # F-2: ANON_SHARE_EXPIRY_DAYS is the ceiling for uploads without an
+    # account: an explicit expires_in can ask for less, never for more.
+    if user is None:
+        expires_seconds = min(expires_seconds, settings.anon_share_expiry_days * 86400)
 
     client = get_admin_client()
     group_slug = generate_slug()

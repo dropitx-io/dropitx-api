@@ -142,6 +142,73 @@ def test_an_authenticated_upload_keeps_no_anon_default_expiry_change(client, see
     assert row["expires_at"] is None
 
 
+def test_batch_anon_expiry_follows_the_setting(client, seed, monkeypatch):
+    """The batch route reads ANON_SHARE_EXPIRY_DAYS for uploads without an
+    account, like the single and multi routes — not the fixed 30-day default."""
+    if not hasattr(settings, "anon_share_expiry_days"):
+        pytest.fail("settings.anon_share_expiry_days is missing: the F-2 expiry is not on this branch")
+    monkeypatch.setattr(settings, "anon_share_expiry_days", 1)
+    act_as(None)
+    resp = _raw_post(
+        client, "/api/upload/batch",
+        [("files", "a.html", b"<p>1</p>", "text/html")],
+    )
+    assert resp.status_code == 200, resp.text
+    batch = resp.json()
+    seed.groups.append(batch["group_slug"])
+    slug = batch["files"][0]["slug"]
+    seed.adopt(slug)
+
+    row = seed.db.table("shares").select("expires_at, user_id").eq("slug", slug).execute().data[0]
+    assert row["user_id"] is None
+    expires = datetime.fromisoformat(row["expires_at"].replace("Z", "+00:00"))
+    delta = expires - datetime.now(timezone.utc)
+    assert timedelta(days=1) - timedelta(minutes=5) <= delta <= timedelta(days=1) + timedelta(minutes=5)
+
+
+def test_single_anon_upload_clamps_an_explicit_expiry_at_the_setting(client, seed, monkeypatch):
+    """ANON_SHARE_EXPIRY_DAYS is a ceiling for uploads without an account on
+    the single route: an explicit expires_in can ask for less, never for more."""
+    if not hasattr(settings, "anon_share_expiry_days"):
+        pytest.fail("settings.anon_share_expiry_days is missing: the F-2 expiry is not on this branch")
+    monkeypatch.setattr(settings, "anon_share_expiry_days", 1)
+    act_as(None)
+    resp = client.post(
+        "/api/upload",
+        files=[("file", ("p.html", b"<p>hi</p>", "text/html"))],
+        data={"expires_in": "30d"},
+        headers=unique_ip(),
+    )
+    assert resp.status_code == 200, resp.text
+    seed.adopt(resp.json()["slug"])
+
+    row = seed.db.table("shares").select("expires_at").eq("slug", resp.json()["slug"]).execute().data[0]
+    expires = datetime.fromisoformat(row["expires_at"].replace("Z", "+00:00"))
+    delta = expires - datetime.now(timezone.utc)
+    assert timedelta(days=1) - timedelta(minutes=5) <= delta <= timedelta(days=1) + timedelta(minutes=5)
+
+
+def test_single_anon_upload_keeps_a_shorter_explicit_expiry(client, seed, monkeypatch):
+    """A shorter ask stays: the ceiling never lengthens a share."""
+    if not hasattr(settings, "anon_share_expiry_days"):
+        pytest.fail("settings.anon_share_expiry_days is missing: the F-2 expiry is not on this branch")
+    monkeypatch.setattr(settings, "anon_share_expiry_days", 30)
+    act_as(None)
+    resp = client.post(
+        "/api/upload",
+        files=[("file", ("p.html", b"<p>hi</p>", "text/html"))],
+        data={"expires_in": "24h"},
+        headers=unique_ip(),
+    )
+    assert resp.status_code == 200, resp.text
+    seed.adopt(resp.json()["slug"])
+
+    row = seed.db.table("shares").select("expires_at").eq("slug", resp.json()["slug"]).execute().data[0]
+    expires = datetime.fromisoformat(row["expires_at"].replace("Z", "+00:00"))
+    delta = expires - datetime.now(timezone.utc)
+    assert timedelta(hours=24) - timedelta(minutes=5) <= delta <= timedelta(hours=24) + timedelta(minutes=5)
+
+
 # ---------------------------------------------------------------------------
 # An expired anonymous share is no longer readable: 404 on every public read
 # ---------------------------------------------------------------------------
