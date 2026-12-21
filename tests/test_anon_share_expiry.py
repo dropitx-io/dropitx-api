@@ -249,6 +249,41 @@ def test_expired_owned_share_keeps_the_410(client, seed):
 
 
 # ---------------------------------------------------------------------------
+# Expiry is checked first: burned or consumed changes nothing once expired
+# ---------------------------------------------------------------------------
+
+def test_an_expired_burned_anon_share_answers_404_on_content(client, seed):
+    """A share burned and then expired is, for a visitor, the same missing
+    share — not the burned tombstone."""
+    seeded = _seed_expired_anon_share(seed)
+    seed.db.table("shares").update({"burned": True}).eq("id", seeded["row"]["id"]).execute()
+    act_as(None)
+    resp = client.get(f"/api/shares/{seeded['row']['slug']}/content", headers=unique_ip())
+    assert resp.status_code == 404, resp.text
+    assert resp.json()["detail"] == "Share not found"
+
+
+def test_an_expired_consumed_anon_share_answers_404_on_content(client, seed):
+    """A used-up one-time link that then expired answers the missing-share 404."""
+    seeded = _seed_expired_anon_share(seed)
+    seed.db.table("shares").update({
+        "one_time_download": True, "download_count": 1,
+    }).eq("id", seeded["row"]["id"]).execute()
+    act_as(None)
+    resp = client.get(f"/api/shares/{seeded['row']['slug']}/content", headers=unique_ip())
+    assert resp.status_code == 404, resp.text
+
+
+def test_an_expired_burned_anon_share_answers_404_on_download_status(client, seed):
+    seeded = _seed_expired_anon_share(seed)
+    seed.db.table("shares").update({"burned": True}).eq("id", seeded["row"]["id"]).execute()
+    act_as(None)
+    resp = client.get(f"/api/shares/{seeded['row']['slug']}/download-status", headers=unique_ip())
+    assert resp.status_code == 404, resp.text
+    assert resp.json()["detail"] == "Share not found"
+
+
+# ---------------------------------------------------------------------------
 # The cleanup loop removes the row, the children and every object
 # ---------------------------------------------------------------------------
 
