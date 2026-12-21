@@ -12,6 +12,7 @@ from fastapi.exceptions import HTTPException
 from pydantic import BaseModel, Field, field_validator
 
 from app.dependencies import User, get_client_ip, get_current_user
+from app.internal.cancelled_upload import upload_with_cancel_rollback
 from app.v1.document_helpers import content_gone_410, content_is_gone, guard_content_not_gone, share_gone_now
 from core.extract_text import extract_text_from_html, extract_text_from_markdown
 from core.language_detect import detect_language
@@ -230,12 +231,16 @@ async def publish(
     # the upload fails, remove the row this request inserted so the slug is
     # free again.
     try:
-        await asyncio.to_thread(
+        await upload_with_cancel_rollback(
             lambda: client.storage.from_("html-files").upload(
                 storage_path,
                 body.content.encode("utf-8"),
                 file_options={"content-type": f"{mime_type}; charset=utf-8", "upsert": "true"},
             ),
+            bucket="html-files",
+            key=storage_path,
+            row_id=share_row["id"],
+            slug=slug,
         )
     except Exception as exc:
         logger.error("Storage upload failed for slug=%s: %s", slug, exc)

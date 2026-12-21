@@ -32,6 +32,7 @@ from app.dependencies import (
     get_client_ip,
     get_optional_user,
 )
+from app.internal.cancelled_upload import upload_with_cancel_rollback
 from app.internal.storage import ensure_storage_capacity
 from app.v1.document_helpers import content_gone_410, content_is_gone, guard_content_not_gone, share_gone_now
 from core.nanoid import generate_delete_token, generate_slug
@@ -546,7 +547,17 @@ async def create_encrypted_share(
         raise HTTPException(status_code=500, detail="Failed to save share") from exc
 
     try:
-        await _upload_container(container_path, container)
+        await upload_with_cancel_rollback(
+            lambda: get_admin_client().storage.from_("html-files").upload(
+                container_path,
+                container,
+                file_options={"content-type": "application/octet-stream", "upsert": "true"},
+            ),
+            bucket="html-files",
+            key=container_path,
+            row_id=(created.data or [{}])[0].get("id", ""),
+            slug=slug,
+        )
     except Exception as exc:
         logger.error("Storage upload failed for slug=%s: %s", slug, exc)
         # The claim row exists but has no container: remove the row, and best

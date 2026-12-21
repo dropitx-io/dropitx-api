@@ -1,0 +1,274 @@
+"""Regression tests: a cancelled upload leaves nothing behind (the four
+row-first flows: cli_upload, cli_upload_text, publish, create_encrypted_share).
+
+Driven with plain asyncio: the route function runs in ``asyncio.create_task``
+and is cancelled with ``task.cancel()`` while ``StorageBucket.upload`` blocks
+on a threading.Event. The brief warns against driving these through a test
+client or anyio — a cancel scope cancels again and again inside its scope, so
+the handler would always take the "second cancel" road. The first draft of
+this file drove the routes through httpx's ASGI transport and did exactly
+that: the helper logged "its end was not awaited" on a single cancel (the
+brief was right; that draft was discarded).
+
+On main all four kept the row (``asyncio.CancelledError`` is not an
+``Exception``, so the rollback never ran).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import io
+import logging
+import threading
+import uuid
+
+import pytest
+from fastapi.datastructures import UploadFile
+from starlette.requests import Request
+
+from app.dependencies import User
+from app.internal.cli_upload import cli_upload, cli_upload_text
+from app.internal.e2ee import AccountIdentity, create_encrypted_share
+from app.internal.publish import PublishRequest, publish
+from core.db import StorageBucket, StorageRemoveError
+from core.supabase import get_admin_client
+from tests.conftest import seed  # noqa: F401 — fixtures come from conftest
+
+LOG_NAME = "app.internal.cancelled_upload"
+
+
+def _fake_request(ip: str) -> Request:
+    return Request(
+        scope={
+            "type": "http",
+            "client": (ip, 5000),
+            "headers": [],
+            "method": "POST",
+            "path": "/",
+            "query_string": b"",
+        }
+    )
+
+
+def _gate_upload(monkeypatch):
+    """StorageBucket.upload blocks on the event, then stores for real."""
+    gate = threading.Event()
+    real_upload = StorageBucket.upload
+
+    def blocking_upload(self, path, file, file_options=None):
+        if not gate.wait(timeout=30):
+            raise RuntimeError("the gate never opened")
+        return real_upload(self, path, file, file_options=file_options)
+
+    monkeypatch.setattr(StorageBucket, "upload", blocking_upload)
+    return gate
+
+
+def _fail_after_gate_upload(monkeypatch):
+    gate = threading.Event()
+
+    def failing_upload(self, path, file, file_options=None):
+        if not gate.wait(timeout=30):
+            raise RuntimeError("the gate never opened")
+        raise OSError("simulated storage failure after the cancel")
+
+    monkeypatch.setattr(StorageBucket, "upload", failing_upload)
+    return gate
+
+
+def _row_for(slug: str):
+    rows = get_admin_client().table("shares").select("*").eq("slug", slug).execute().data
+    return rows[0] if rows else None
+
+
+async def _wait_for_row(slug: str) -> dict:
+    for _ in range(50):
+        row = _row_for(slug)
+        if row:
+            return row
+        await asyncio.sleep(0.1)
+    raise AssertionError(f"the share row for slug={slug} never appeared")
+
+
+def _key_empty(key: str) -> bool:
+    return not get_admin_client().storage.from_("html-files").list(prefix=key)
+
+
+def _publish_call(user: User, slug: str, ip: str):
+    async def run():
+        return await publish(
+            PublishRequest(content="<h1>cancelled</h1>", custom_slug=slug),
+            _fake_request(ip),
+            user=user,
+        )
+
+    return run
+
+
+def _cli_text_call(slug: str, ip: str):
+    async def run():
+        return await cli_upload_text(
+            _fake_request(ip),
+            content="cancelled text",
+            filename=None,
+            password=None,
+            expires=None,
+            burn=False,
+            slug=slug,
+            x_api_key=None,
+        )
+
+    return run
+
+
+def _cli_file_call(slug: str, ip: str):
+    async def run():
+        return await cli_upload(
+            _fake_request(ip),
+            file=UploadFile(file=io.BytesIO(b"<p>cancelled</p>"), filename="x.html"),
+            password=None,
+            expires=None,
+            burn=False,
+            slug=slug,
+            x_api_key=None,
+        )
+
+    return run
+
+
+def _e2ee_call(user: User, slug: str, ip: str):
+    async def run():
+        return await create_encrypted_share(
+            _fake_request(ip),
+            file=UploadFile(file=io.BytesIO(b"DXE1" + b"\x00" * 60), filename="x.dxe1"),
+            dek_wrapped_owner=base64.urlsafe_b64encode(b"\x01" * 60).decode(),
+            is_private=False,
+            expires_in=None,
+            burn_after_reading=False,
+            one_time_download=False,
+            password=None,
+            max_downloads=None,
+            custom_slug=slug,
+            identity=AccountIdentity(user_id=user.id, key=None),
+        )
+
+    return run
+
+
+async def _cancelled_x1(call, slug: str, gate, caplog) -> dict:
+    """Start the call, cancel it while the upload blocks, release, await."""
+    caplog.set_level(logging.WARNING, logger=LOG_NAME)
+    task = asyncio.create_task(call())
+    row = await _wait_for_row(slug)
+    task.cancel()
+    await asyncio.sleep(0.3)
+    assert _row_for(slug) is not None, "the handler stopped waiting for its thread"
+    gate.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert _row_for(slug) is None
+    assert _key_empty(row["storage_path"])
+    assert slug in caplog.text
+    return row
+
+
+# ---------------------------------------------------------------------------
+# X1 — cancelled, then the thread succeeds: nothing left (per flow)
+# ---------------------------------------------------------------------------
+
+async def test_x1_publish_cancelled_leaves_nothing(client, seed, monkeypatch, caplog):
+    gate = _gate_upload(monkeypatch)
+    slug = f"cx-{uuid.uuid4().hex[:10]}"
+    await _cancelled_x1(_publish_call(seed.user(), slug, "10.41.1.9"), slug, gate, caplog)
+
+
+async def test_x1_cli_text_cancelled_leaves_nothing(client, seed, monkeypatch, caplog):
+    gate = _gate_upload(monkeypatch)
+    slug = f"cx-{uuid.uuid4().hex[:10]}"
+    await _cancelled_x1(_cli_text_call(slug, "10.41.2.9"), slug, gate, caplog)
+
+
+async def test_x1_cli_file_cancelled_leaves_nothing(client, seed, monkeypatch, caplog):
+    gate = _gate_upload(monkeypatch)
+    slug = f"cx-{uuid.uuid4().hex[:10]}"
+    await _cancelled_x1(_cli_file_call(slug, "10.41.3.9"), slug, gate, caplog)
+
+
+async def test_x1_e2ee_cancelled_leaves_nothing(client, seed, monkeypatch, caplog):
+    gate = _gate_upload(monkeypatch)
+    slug = f"cx-{uuid.uuid4().hex[:10]}"
+    await _cancelled_x1(_e2ee_call(seed.user(), slug, "10.41.4.9"), slug, gate, caplog)
+
+
+# ---------------------------------------------------------------------------
+# X2 — cancelled, then the thread fails: nothing left (publish)
+# ---------------------------------------------------------------------------
+
+async def test_x2_publish_cancelled_thread_fails_leaves_nothing(client, seed, monkeypatch, caplog):
+    user = seed.user()
+    slug = f"cx-{uuid.uuid4().hex[:10]}"
+    gate = _fail_after_gate_upload(monkeypatch)
+    caplog.set_level(logging.WARNING, logger=LOG_NAME)
+    task = asyncio.create_task(_publish_call(user, slug, "10.42.1.9")())
+    row = await _wait_for_row(slug)
+    task.cancel()
+    gate.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert _row_for(slug) is None
+    assert _key_empty(row["storage_path"])
+    assert slug in caplog.text
+
+
+# ---------------------------------------------------------------------------
+# X3 — the cleanup fails: the row is kept (publish)
+# ---------------------------------------------------------------------------
+
+async def test_x3_publish_cancelled_cleanup_failure_keeps_the_row(client, seed, monkeypatch, caplog):
+    user = seed.user()
+    slug = f"cx-{uuid.uuid4().hex[:10]}"
+    gate = _gate_upload(monkeypatch)
+
+    def failing_remove(self, paths):
+        raise StorageRemoveError(self._bucket, list(paths))
+
+    monkeypatch.setattr(StorageBucket, "remove", failing_remove)
+    caplog.set_level(logging.ERROR, logger=LOG_NAME)
+    task = asyncio.create_task(_publish_call(user, slug, "10.43.1.9")())
+    row = await _wait_for_row(slug)
+    task.cancel()
+    gate.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert _row_for(slug) is not None, "a failed cleanup must keep the row"
+    assert slug in caplog.text
+    # Leave the pair as the rule wants: clean both here for the test run.
+    monkeypatch.undo()
+    get_admin_client().storage.from_("html-files").remove([row["storage_path"]])
+    get_admin_client().table("shares").delete().eq("slug", slug).execute()
+
+
+# ---------------------------------------------------------------------------
+# X4 — a second cancel while the handler waits: the row is kept (publish)
+# ---------------------------------------------------------------------------
+
+async def test_x4_publish_second_cancel_keeps_the_row(client, seed, monkeypatch, caplog):
+    user = seed.user()
+    slug = f"cx-{uuid.uuid4().hex[:10]}"
+    gate = _gate_upload(monkeypatch)
+    caplog.set_level(logging.WARNING, logger=LOG_NAME)
+    task = asyncio.create_task(_publish_call(user, slug, "10.44.1.9")())
+    row = await _wait_for_row(slug)
+    task.cancel()
+    await asyncio.sleep(0.3)  # the handler now waits for the thread
+    task.cancel()  # the second cancel, as at the end of a graceful shutdown
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    gate.set()  # release the stub at the end
+    await asyncio.sleep(0.5)
+    assert _row_for(slug) is not None, "the row must be kept when the end was not awaited"
+    assert "was not awaited" in caplog.text
+    # The thread stored the object before failing; clean the pair here.
+    get_admin_client().storage.from_("html-files").remove([row["storage_path"]])
+    get_admin_client().table("shares").delete().eq("slug", slug).execute()
