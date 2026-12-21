@@ -19,7 +19,7 @@ The API is a stateless FastAPI process. To run it locally you need Python 3.12+,
    pip install -r requirements.txt
    pip install -e ".[dev]"   # adds pytest, pytest-asyncio, httpx
    ```
-   A reproducible lockfile (`uv.lock`) is committed — `uv sync` is an acceptable alternative to the `pip` steps if you use [uv](https://docs.astral.sh/uv/).
+   A reproducible lockfile (`uv.lock`) is committed — `uv sync --extra dev` is an acceptable alternative to the `pip` steps if you use [uv](https://docs.astral.sh/uv/): it also installs the `dev` extra (`pytest`, `pytest-asyncio`, `httpx`), and it uses the Python version pinned in `.python-version` (3.12, the version CI and the image use).
 3. Copy `.env.example` to `.env` and fill in real values. Three variables are **required** for startup (`Settings` has no defaults for them; Pydantic raises `ValidationError` at import time if any is missing):
    - `SUPABASE_URL`
    - `SUPABASE_ANON_KEY`
