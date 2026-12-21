@@ -287,20 +287,31 @@ def test_two_ipv6_addresses_of_one_prefix_share_one_hmac(monkeypatch):
     # address as before the /64 grouping.
     assert _address_hmac("10.1.2.3") == _hmac_for("10.1.2.3")
     assert _address_hmac("10.1.2.3") != _address_hmac("10.1.2.4")
+    # Something that is not an address at all keeps per-address hashing:
+    # clustering strangers into one bucket is worse than under-counting.
+    assert _address_hmac("not-an-address") == _hmac_for("not-an-address")
 
 
 def test_two_addresses_of_one_ipv6_prefix_share_one_ceiling(client, seed, monkeypatch):
     _require_settings(monkeypatch, daily_bytes=16)
     act_as(None)
+    # A /64 of the documentation prefix, fresh per run: the shared test
+    # database keeps the count rows of earlier runs, and a fixed prefix
+    # would meet its own leftovers.
+    hex4 = uuid.uuid4().hex[:4]
+    first_ip = f"2001:db8:{hex4}::1"
+    # Same /64, spelled out long (an address with "::0:" does not parse and
+    # would fall back to per-address hashing — pinned in the unit test).
+    second_ip = f"2001:db8:{hex4}:0:ffff:ffff:ffff:ffff"
 
-    first = _raw_post(client, "/api/upload", body=b"<p>1</p>", ip={"cf-connecting-ip": "2001:db8:aaaa::1"})
+    first = _raw_post(client, "/api/upload", body=b"<p>1</p>", ip={"cf-connecting-ip": first_ip})
     assert first.status_code == 200, first.text
     seed.adopt(first.json()["slug"])
 
     # Another address of the same /64 must land in the same bucket.
     second = _raw_post(
         client, "/api/upload", body=b"<p>22</p>",
-        ip={"cf-connecting-ip": "2001:db8:aaaa:0:ffff:ffff:ffff:ffff"},
+        ip={"cf-connecting-ip": second_ip},
     )
     assert second.status_code == 429, second.text
     assert "Daily anonymous upload limit reached" in second.json()["detail"]
