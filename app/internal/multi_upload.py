@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from datetime import datetime, timedelta, timezone
 from typing import List
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
@@ -11,6 +12,8 @@ from pydantic import BaseModel
 
 from app.dependencies import User, get_client_ip, get_optional_user
 from app.public._share_auth import require_share_visible
+from core.anon_quota import anon_quota_exceeded, claim_anon_quota, refund_anon_quota
+from core.config import settings
 from core.extract_text import extract_text_from_html, extract_text_from_markdown
 from core.nanoid import generate_delete_token, generate_slug
 from core.object_keys import MAX_NAME_SEGMENT_BYTES, object_name_problem, safe_display_name, safe_object_name
@@ -128,10 +131,16 @@ async def multi_upload(
         await file.seek(0)  # the bytes are dropped here; pass 2 re-reads
 
     # Storage capacity (PR 3) for all members at once. Anonymous uploads have
-    # no account to charge and are not checked.
+    # no account to charge; instead they claim the request's bytes against
+    # the F-2 daily ceiling for their address (nothing stored on a refusal).
+    quota_claimed: int | None = None
     if user is not None:
         from app.internal.storage import ensure_storage_capacity
         await ensure_storage_capacity(client, user.id, total_bytes)
+    else:
+        if not await asyncio.to_thread(claim_anon_quota, ip, total_bytes):
+            raise anon_quota_exceeded(ip)
+        quota_claimed = total_bytes
 
     uploaded_paths: list[str] = []
     file_records: list[dict] = []
@@ -177,23 +186,31 @@ async def multi_upload(
         first_file = file_records[0]
         share_url = share_page_url(slug)
 
+        # F-2: an upload without an account expires after the anonymous
+        # window. Without this the row carries no expires_at, so neither the
+        # read path nor the cleanup loop ever retires it. An owned upload
+        # keeps the no-expiry shape it had.
+        share_row: dict = {
+            "slug": slug,
+            "user_id": user.id if user else None,
+            "storage_path": first_file["storage_path"],
+            "filename": first_file["filename"],
+            "title": title,
+            "is_private": is_private,
+            "delete_token": delete_token,
+            "content_text": combined_text[:5000],
+            "file_size": sum(f["file_size"] for f in file_records),
+            "mime_type": first_file["mime_type"],
+            "source": "upload",
+            "password_hash": hash_password(password) if password else None,
+        }
+        if user is None:
+            share_row["expires_at"] = (
+                datetime.now(timezone.utc) + timedelta(days=settings.anon_share_expiry_days)
+            ).isoformat()
+
         await asyncio.to_thread(
-            lambda: client.table("shares").insert(
-                {
-                    "slug": slug,
-                    "user_id": user.id if user else None,
-                    "storage_path": first_file["storage_path"],
-                    "filename": first_file["filename"],
-                    "title": title,
-                    "is_private": is_private,
-                    "delete_token": delete_token,
-                    "content_text": combined_text[:5000],
-                    "file_size": sum(f["file_size"] for f in file_records),
-                    "mime_type": first_file["mime_type"],
-                    "source": "upload",
-                    "password_hash": hash_password(password) if password else None,
-                }
-            ).execute(),
+            lambda: client.table("shares").insert(share_row).execute(),
         )
 
         # Insert share_files rows (skip first if only 1 file — backward compat)
@@ -228,11 +245,13 @@ async def multi_upload(
         # Cleanup uploaded files on failure
         for path in uploaded_paths:
             await _cleanup_storage(path)
+        await asyncio.to_thread(refund_anon_quota, ip, quota_claimed)
         raise
     except Exception as exc:
         logger.error("Multi-upload failed for slug=%s: %s", slug, db_error(exc))
         for path in uploaded_paths:
             await _cleanup_storage(path)
+        await asyncio.to_thread(refund_anon_quota, ip, quota_claimed)
         raise HTTPException(status_code=500, detail="Failed to upload files") from exc
 
     return MultiFileResponse(
@@ -242,6 +261,20 @@ async def multi_upload(
         files=file_records,
         file_count=len(file_records),
     )
+
+
+def _anon_expired(row: dict) -> bool:
+    """True for an anonymous row past its expires_at (F-2).
+
+    An owned row is never decided here: its expiry keeps the owned-share
+    answers, not the anonymous 404.
+    """
+    expires = row.get("expires_at")
+    if not expires or row.get("user_id") is not None:
+        return False
+    if isinstance(expires, str):
+        expires = datetime.fromisoformat(expires.replace("Z", "+00:00"))
+    return datetime.now(timezone.utc) > expires
 
 
 @router.get(
@@ -259,7 +292,7 @@ async def list_share_files(
     # Get share ID
     share_resp = await asyncio.to_thread(
         lambda: client.table("shares")
-        .select("id, is_private, user_id, enc_version")
+        .select("id, is_private, user_id, enc_version, expires_at")
         .eq("slug", slug)
         .execute()
     )
@@ -270,6 +303,10 @@ async def list_share_files(
     # Visibility first, so a stranger reads the same 404 a private plain share
     # gives — the encrypted 409 would set an encrypted share apart.
     require_share_visible(share, user)
+    if _anon_expired(share):
+        # F-2: an anonymous share past its expiry no longer exists for a
+        # visitor — the same 404 a missing share gives.
+        raise HTTPException(status_code=404, detail="Share not found")
     if share.get("enc_version") is not None:
         # An encrypted share has exactly one opaque member (its container);
         # its member-file list would be a lie, so it does not exist.

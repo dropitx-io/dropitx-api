@@ -834,7 +834,7 @@ async def test_d1_startup_runs_logging_and_the_cleanup_loop(monkeypatch):
     import asyncio
     from app.main import lifespan
 
-    calls = {"setup": 0, "loops": 0}
+    calls = {"setup": 0, "loops": 0, "disk": 0}
 
     def fake_setup(*args, **kwargs):
         calls["setup"] += 1
@@ -847,8 +847,17 @@ async def test_d1_startup_runs_logging_and_the_cleanup_loop(monkeypatch):
             calls["cancelled"] = True
             raise
 
+    async def fake_disk_loop():
+        calls["disk"] += 1
+        try:
+            await asyncio.sleep(3600)
+        except asyncio.CancelledError:
+            calls["disk_cancelled"] = True
+            raise
+
     monkeypatch.setattr("core.logging_config.setup_logging", fake_setup)
     monkeypatch.setattr("app.services.cleanup.run_cleanup_loop", fake_cleanup_loop)
+    monkeypatch.setattr("app.services.disk_watch.run_disk_watch_loop", fake_disk_loop)
 
     saved = os.environ.pop("PYTEST_CURRENT_URL", None)
     try:
@@ -856,10 +865,12 @@ async def test_d1_startup_runs_logging_and_the_cleanup_loop(monkeypatch):
         async with lifespan(None):
             now = set(asyncio.all_tasks()) - before - {asyncio.current_task()}
             assert calls["setup"] == 1
-            assert len(now) == 1, now
+            assert len(now) == 2, now
             await asyncio.sleep(0)
             assert calls["loops"] == 1
+            assert calls["disk"] == 1
         assert calls.get("cancelled") is True
+        assert calls.get("disk_cancelled") is True
     finally:
         if saved is not None:
             os.environ["PYTEST_CURRENT_URL"] = saved

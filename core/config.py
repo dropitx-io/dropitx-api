@@ -24,6 +24,33 @@ class Settings(BaseSettings):
     # Root log level of the app's own logging (uvicorn.access stays INFO).
     log_level: str = "INFO"
 
+    # --- Anonymous upload limits (F-2) ---
+    # Days an upload without an account stays readable. Written at upload
+    # time only, so rows that existed before the deploy keep whatever they
+    # carry: nothing old is backdated and nothing old is deleted.
+    anon_share_expiry_days: int = 30
+    # 1 GB a day per address (calendar days in UTC) for uploads without an
+    # account. The count lives in the database, keyed by an HMAC of the
+    # address, so it survives a restart and counts across pods.
+    anon_daily_quota_enabled: bool = True
+    anon_daily_quota_bytes: int = 1073741824
+    # HMAC-SHA256 key under which an address is counted. The address itself
+    # is never stored, and the quota is active only while this key is set.
+    anon_quota_ip_hmac_key: str = ""
+
+    # --- Disk alarm (F-2) ---
+    # The alarm holds while the watched filesystem has less than this percent
+    # free; /health then carries the free space and the log carries one ERROR
+    # per interval. Between 0 and 100 only: the endpoints make 0 or 100
+    # meaningless.
+    disk_free_alarm_percent: float = 15.0
+    # At most one alarm ERROR per this many seconds, however many requests
+    # arrive.
+    disk_alarm_log_interval_secs: int = 60
+    # The filesystem watched. Empty means the directory the process writes
+    # its temporary files in (where an in-flight upload spools).
+    disk_watch_path: str = ""
+
     # --- PayPal billing (Pro subscriptions). Empty values: billing is off. ---
     paypal_env: str = "sandbox"
     paypal_client_id: str = ""
@@ -84,6 +111,47 @@ class Settings(BaseSettings):
             # Past the signed 32-bit ceiling the rate-limit RPC fails on every
             # post and the setting fails open (an operator typo, silently off).
             raise ValueError(f"PAYPAL_WEBHOOK_POSTS_PER_MINUTE must be at most 2147483647, not {value}")
+        return value
+
+    @field_validator("anon_share_expiry_days")
+    @classmethod
+    def _anon_expiry_is_at_least_one_day(cls, value):
+        if value < 1:
+            raise ValueError(f"ANON_SHARE_EXPIRY_DAYS must be 1 or more, not {value}")
+        return value
+
+    @field_validator("anon_daily_quota_bytes")
+    @classmethod
+    def _anon_quota_bytes_range(cls, value):
+        if value < 1:
+            # A ceiling of zero would refuse every anonymous upload with a
+            # 429 and no word of why.
+            raise ValueError(f"ANON_DAILY_QUOTA_BYTES must be 1 or more, not {value}")
+        if value > 9223372036854775807:
+            # Past the signed 64-bit ceiling the quota RPC's bigint arg fails
+            # on every claim and the quota fails open (an operator typo,
+            # silently off).
+            raise ValueError(
+                f"ANON_DAILY_QUOTA_BYTES must be at most 9223372036854775807, not {value}"
+            )
+        return value
+
+    @field_validator("disk_alarm_log_interval_secs")
+    @classmethod
+    def _disk_interval_is_at_least_one(cls, value):
+        if value < 1:
+            raise ValueError(
+                f"DISK_ALARM_LOG_INTERVAL_SECS must be 1 or more, not {value}"
+            )
+        return value
+
+    @field_validator("disk_free_alarm_percent")
+    @classmethod
+    def _disk_percent_is_a_share(cls, value):
+        if not (0.0 < value < 100.0):
+            raise ValueError(
+                f"DISK_FREE_ALARM_PERCENT must be between 0 and 100 (exclusive), not {value}"
+            )
         return value
 
     @property
