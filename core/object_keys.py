@@ -1,10 +1,34 @@
-"""Safe storage-key names for caller-supplied file names."""
+"""Safe storage-key names for caller-supplied file names.
+
+A second concern lives beside ``safe_object_name``: the name shown to a human
+(the row's ``filename``) must not carry the 42 invisible direction and C1
+control code points, which ``safe_display_name`` replaces.
+"""
 
 from __future__ import annotations
 
 import unicodedata
 
 _KEEP_EXTRA = frozenset({".", "-", "_"})
+
+# DEL + the C1 controls (U+007F-U+009F), the bidi embedding controls
+# (U+202A-U+202E) and the bidi isolates (U+2066-U+2069): 42 code points that
+# change how the rest of a displayed line renders.
+_HIDDEN_DISPLAY_CHARS = frozenset(
+    [chr(cp) for cp in range(0x007F, 0x00A0)]
+    + [chr(cp) for cp in range(0x202A, 0x202F)]
+    + [chr(cp) for cp in range(0x2066, 0x206A)]
+)
+
+
+def safe_display_name(name: str) -> str:
+    """Replace the 42 invisible direction and C1 control code points with `_`.
+
+    A direction control in a displayed name can flip how the rest of the line
+    renders, so a stranger's uploaded name cannot hide one. Replace, never
+    refuse: every other character stays as sent and the length is unchanged.
+    """
+    return "".join("_" if ch in _HIDDEN_DISPLAY_CHARS else ch for ch in name)
 
 
 def safe_object_name(name: str) -> str:

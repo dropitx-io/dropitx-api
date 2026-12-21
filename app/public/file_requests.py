@@ -10,7 +10,7 @@ from fastapi.exceptions import HTTPException as HTTPExc
 
 from app.dependencies import get_client_ip
 from core.config import settings
-from core.object_keys import safe_object_name
+from core.object_keys import safe_display_name, safe_object_name
 from core.rate_limit import check_upload_rate_limit, rate_limit_exceeded
 from core.supabase import get_admin_client
 
@@ -215,7 +215,7 @@ async def upload_to_file_request(
         raise HTTPExc(status_code=500, detail="Failed to upload file") from exc
 
     # Insert upload record
-    filename = file.filename or f"upload.{ext}"
+    filename = safe_display_name(file.filename or f"upload.{ext}")
     upload_data = {
         "file_request_id": request_id,
         "storage_path": storage_path,
