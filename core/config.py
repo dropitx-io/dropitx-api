@@ -38,6 +38,19 @@ class Settings(BaseSettings):
     # is never stored, and the quota is active only while this key is set.
     anon_quota_ip_hmac_key: str = ""
 
+    # --- Disk alarm (F-2) ---
+    # The alarm holds while the watched filesystem has less than this percent
+    # free; /health then carries the free space and the log carries one ERROR
+    # per interval. Between 0 and 100 only: the endpoints make 0 or 100
+    # meaningless.
+    disk_free_alarm_percent: float = 15.0
+    # At most one alarm ERROR per this many seconds, however many requests
+    # arrive.
+    disk_alarm_log_interval_secs: int = 60
+    # The filesystem watched. Empty means the directory the process writes
+    # its temporary files in (where an in-flight upload spools).
+    disk_watch_path: str = ""
+
     # --- PayPal billing (Pro subscriptions). Empty values: billing is off. ---
     paypal_env: str = "sandbox"
     paypal_client_id: str = ""
@@ -120,6 +133,24 @@ class Settings(BaseSettings):
             # silently off).
             raise ValueError(
                 f"ANON_DAILY_QUOTA_BYTES must be at most 9223372036854775807, not {value}"
+            )
+        return value
+
+    @field_validator("disk_alarm_log_interval_secs")
+    @classmethod
+    def _disk_interval_is_at_least_one(cls, value):
+        if value < 1:
+            raise ValueError(
+                f"DISK_ALARM_LOG_INTERVAL_SECS must be 1 or more, not {value}"
+            )
+        return value
+
+    @field_validator("disk_free_alarm_percent")
+    @classmethod
+    def _disk_percent_is_a_share(cls, value):
+        if not (0.0 < value < 100.0):
+            raise ValueError(
+                f"DISK_FREE_ALARM_PERCENT must be between 0 and 100 (exclusive), not {value}"
             )
         return value
 

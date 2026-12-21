@@ -29,6 +29,7 @@ async def lifespan(app: FastAPI):
     they were: the app's own lines are new, nothing written today is lost."""
     under_pytest = "PYTEST_CURRENT_URL" in os.environ
     task: asyncio.Task | None = None
+    disk_task: asyncio.Task | None = None
     if not under_pytest:
         from core.logging_config import sanitize_uvicorn_error_handler, setup_logging
 
@@ -42,17 +43,20 @@ async def lifespan(app: FastAPI):
         # prints its row on the server's own path.
         sanitize_uvicorn_error_handler()
         from app.services.cleanup import run_cleanup_loop
+        from app.services.disk_watch import run_disk_watch_loop
 
         task = asyncio.create_task(run_cleanup_loop())
+        disk_task = asyncio.create_task(run_disk_watch_loop())
     try:
         yield
     finally:
-        if task is not None:
-            task.cancel()
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
+        for started in (task, disk_task):
+            if started is not None:
+                started.cancel()
+                try:
+                    await started
+                except asyncio.CancelledError:
+                    pass
 
 
 _tags_metadata = [
@@ -224,4 +228,15 @@ app.include_router(billing_router, prefix="/api")
 
 @app.get("/health", tags=["Health"])
 async def health_check():
-    return {"status": "ok"}
+    body: dict = {"status": "ok"}
+    # F-2: the free space appears only while the disk alarm holds — a healthy
+    # disk answers exactly what it always answered.
+    from app.services.disk_watch import alarm_state
+
+    alarm = alarm_state()
+    if alarm:
+        body["disk_free_percent"] = round(alarm["free_percent"], 2)
+        body["disk_free_bytes"] = alarm["free_bytes"]
+        body["disk_total_bytes"] = alarm["total_bytes"]
+        body["disk_path"] = alarm["path"]
+    return body
