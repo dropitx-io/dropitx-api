@@ -15,6 +15,7 @@ from core.config import settings
 from core.extract_text import extract_text_from_html, extract_text_from_markdown
 from core.language_detect import detect_language, get_all_languages
 from core.nanoid import generate_delete_token, generate_slug
+from core.object_keys import object_name_problem
 from core.rate_limit import check_upload_rate_limit, rate_limit_exceeded
 from core.security import hash_password
 from core.share_urls import share_page_url
@@ -214,6 +215,16 @@ async def upload(
         raise HTTPException(
             status_code=400,
             detail="Unsupported file type.",
+        )
+
+    # A name the row cannot carry is refused before anything is stored —
+    # the same check the multi and file-request routes have. A raw NUL in
+    # the name fails the shares insert with SQLSTATE 22021 (a 500 today).
+    problem = object_name_problem(file.filename or "", "")
+    if problem == "a NUL character":
+        raise HTTPException(
+            status_code=400,
+            detail="The file has a name with a NUL character.",
         )
 
     # Read and validate size
