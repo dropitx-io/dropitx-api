@@ -19,6 +19,7 @@ from fastapi.exceptions import HTTPException
 from fastapi.responses import JSONResponse
 
 from app.dependencies import ApiKeyAuth, User, ensure_scope, get_client_ip, get_optional_user
+from app.internal.cancelled_upload import upload_with_cancel_rollback
 from core.config import settings
 from core.extract_text import extract_text_from_html, extract_text_from_markdown
 from core.nanoid import generate_delete_token, generate_slug
@@ -332,12 +333,16 @@ async def cli_upload(
     # Upload to storage only after the row has claimed the slug. If it fails,
     # remove the row this request inserted so the slug is free again.
     try:
-        await asyncio.to_thread(
+        await upload_with_cancel_rollback(
             lambda: client.storage.from_("html-files").upload(
                 storage_path,
                 content_bytes,
                 file_options={"content-type": content_type, "upsert": "true"},
             ),
+            bucket="html-files",
+            key=storage_path,
+            row_id=share_row["id"],
+            slug=slug,
         )
     except Exception as exc:
         logger.error("CLI upload failed for slug=%s: %s", slug, exc)
@@ -517,12 +522,16 @@ async def cli_upload_text(
     # Upload to storage only after the row has claimed the slug. If it fails,
     # remove the row this request inserted so the slug is free again.
     try:
-        await asyncio.to_thread(
+        await upload_with_cancel_rollback(
             lambda: client.storage.from_("html-files").upload(
                 storage_path,
                 content_bytes,
                 file_options={"content-type": "text/plain", "upsert": "true"},
             ),
+            bucket="html-files",
+            key=storage_path,
+            row_id=share_row["id"],
+            slug=slug,
         )
     except Exception as exc:
         logger.error("CLI text upload failed for slug=%s: %s", slug, exc)

@@ -42,6 +42,8 @@ Create a Firebase project and note its **Project ID** from the Firebase console 
 
 ### Storage buckets
 
+`scripts/check_object_keys.py` counts, per prefix (`shares/`, `requests/`, or `--prefix`), the objects whose key holds a character the app's own delete cannot carry, and keys with more path levels than the app writes. It only lists and prints counts, never a key, and it writes nothing. Run it once before a go-live against the production storage with the app's own settings; it exits 1 when a count is above zero, which does not block a deploy. The app's own delete cannot carry a counted key, so such an object is taken out by an operator with a single-object delete after checking that no live row points at it.
+
 The object store is reached through `S3_ENDPOINT`, `S3_ACCESS_KEY` and `S3_SECRET_KEY`. Exactly **two** buckets must exist:
 
 | Bucket | Public | Used by | Purpose |

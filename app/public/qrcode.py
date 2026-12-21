@@ -9,6 +9,7 @@ import logging
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import Response
 
+from core.content_disposition import content_disposition
 from core.supabase import get_admin_client
 
 logger = logging.getLogger(__name__)
@@ -68,6 +69,6 @@ async def get_qr_code(slug: str):
         media_type="image/png",
         headers={
             "Cache-Control": "public, max-age=86400",
-            "Content-Disposition": f'inline; filename="qr-{slug}.png"',
+            "Content-Disposition": content_disposition(f"qr-{slug}.png", kind="inline"),
         },
     )

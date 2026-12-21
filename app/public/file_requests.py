@@ -10,7 +10,7 @@ from fastapi.exceptions import HTTPException as HTTPExc
 
 from app.dependencies import get_client_ip
 from core.config import settings
-from core.object_keys import safe_object_name
+from core.object_keys import MAX_NAME_SEGMENT_BYTES, object_name_problem, safe_display_name, safe_object_name
 from core.rate_limit import check_upload_rate_limit, rate_limit_exceeded
 from core.supabase import get_admin_client
 
@@ -114,13 +114,51 @@ async def get_file_request_public(slug: str) -> dict:
     }
 
 
+_MAX_CLAIM_ROUNDS = 20
+
+
+async def _claim_file_request_slot(client, request_id: str, file_bytes: int) -> dict | None:
+    """Atomically claim one upload slot; None when the request is already full.
+
+    Compare-and-set on the count: the UPDATE's WHERE compares the count that
+    was read, so of two uploads that read the same count only one changes the
+    row (the changed row comes back in ``resp.data``). No schema change, no
+    SQL file — the increment is written as a read-modify-write with the old
+    value in the WHERE clause.
+    """
+    for _ in range(_MAX_CLAIM_ROUNDS):
+        resp = await asyncio.to_thread(
+            lambda: client.table("file_requests")
+            .select("upload_count, total_size_bytes, max_files")
+            .eq("id", request_id)
+            .execute(),
+        )
+        rows = resp.data or []
+        if not rows:
+            raise HTTPExc(status_code=404, detail="File request not found")
+        row = rows[0]
+        count = row["upload_count"]
+        if count >= row["max_files"]:
+            return None
+        claimed = await asyncio.to_thread(
+            lambda c=count, t=row["total_size_bytes"]: client.table("file_requests")
+            .update({"upload_count": c + 1, "total_size_bytes": t + file_bytes})
+            .eq("id", request_id)
+            .eq("upload_count", c)
+            .execute(),
+        )
+        if claimed.data:
+            return claimed.data[0]
+    raise RuntimeError(f"Could not claim an upload slot for file request {request_id}")
+
+
 @router.post("/requests/{slug}/upload", tags=["File Requests"], summary="Upload a file to a request (anonymous)")
 async def upload_to_file_request(
     request: Request,
     slug: str,
     file: UploadFile,
-    uploader_name: str | None = Form(default=None),
-    uploader_email: str | None = Form(default=None),
+    uploader_name: str | None = Form(default=None, max_length=200),
+    uploader_email: str | None = Form(default=None, max_length=300),
 ) -> dict:
     """Upload a file to a file request. No authentication required."""
     # Rate limit
@@ -201,6 +239,17 @@ async def upload_to_file_request(
     ext = _ALLOWED_TYPES[content_type]
     storage_path = f"requests/{request_id}/{file_slug}-{safe_object_name(file.filename or f'file.{ext}')}"
 
+    # A name the storage cannot carry is refused with a 400 and a message
+    # (a raw NUL fails the row insert with SQLSTATE 22021; one key segment
+    # holds at most 255 bytes in UTF-8), before anything is stored.
+    key_prefix = f"{file_slug}-"
+    problem = object_name_problem(file.filename or "", key_prefix)
+    if problem == "a NUL character":
+        raise HTTPExc(status_code=400, detail="File name contains a NUL character.")
+    if problem == "too long":
+        at_most = MAX_NAME_SEGMENT_BYTES - len(key_prefix.encode("utf-8"))
+        raise HTTPExc(status_code=400, detail=f"File name is too long (at most {at_most} bytes).")
+
     # Upload to Supabase Storage
     try:
         await asyncio.to_thread(
@@ -215,7 +264,7 @@ async def upload_to_file_request(
         raise HTTPExc(status_code=500, detail="Failed to upload file") from exc
 
     # Insert upload record
-    filename = file.filename or f"upload.{ext}"
+    filename = safe_display_name(file.filename or f"upload.{ext}")
     upload_data = {
         "file_request_id": request_id,
         "storage_path": storage_path,
@@ -241,21 +290,48 @@ async def upload_to_file_request(
             pass
         raise HTTPExc(status_code=500, detail="Failed to save upload") from exc
 
-    # Update request stats
-    try:
-        await asyncio.to_thread(
-            lambda: client.table("file_requests")
-            .update({
-                "upload_count": req["upload_count"] + 1,
-                "total_size_bytes": req["total_size_bytes"] + len(content_bytes),
-            })
-            .eq("id", request_id)
-            .execute(),
-        )
-    except Exception as exc:
-        logger.warning("Failed to update file request stats: %s", exc)
-
     upload_row = upload_resp.data[0] if upload_resp.data else upload_data
+
+    # Claim one slot of the request atomically. The upload row was inserted,
+    # so a failed claim undoes it: a limit that can be lost is no limit.
+    try:
+        claimed = await _claim_file_request_slot(client, request_id, len(content_bytes))
+    except HTTPExc:
+        raise
+    except Exception as exc:
+        logger.error(
+            "Slot claim failed for file request upload %s (%s): %s",
+            upload_row.get("id", ""),
+            storage_path,
+            exc,
+        )
+        claimed = "error"
+    if claimed is None or claimed == "error":
+        try:
+            await asyncio.to_thread(
+                lambda: client.table("file_request_uploads")
+                .delete()
+                .eq("id", upload_row["id"])
+                .execute(),
+            )
+        except Exception as undo_exc:
+            logger.error(
+                "Undo of upload %s (%s) failed: %s", upload_row.get("id", ""), storage_path, undo_exc
+            )
+        try:
+            await asyncio.to_thread(
+                lambda: client.storage.from_("html-files").remove([storage_path]),
+            )
+        except Exception as undo_exc:
+            logger.error(
+                "Undo of object %s for upload %s failed: %s",
+                storage_path,
+                upload_row.get("id", ""),
+                undo_exc,
+            )
+        if claimed == "error":
+            raise HTTPExc(status_code=500, detail="Failed to save upload")
+        raise HTTPExc(status_code=400, detail=f"Maximum {req['max_files']} files allowed for this request")
 
     return {
         "id": upload_row.get("id", ""),

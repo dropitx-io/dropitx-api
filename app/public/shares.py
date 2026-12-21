@@ -21,6 +21,7 @@ from app.public._share_auth import (
     require_share_accessible,
     viewer_access,
 )
+from core.content_disposition import content_disposition
 from core.rate_limit import (
     check_password_rate_limit,
     check_public_read_rate_limit,
@@ -817,7 +818,7 @@ async def download_share(
         io.BytesIO(content_bytes),
         media_type=mime_type,
         headers={
-            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Content-Disposition": content_disposition(filename),
             "Content-Length": str(len(content_bytes)),
             # The bytes must arrive as stored: no CDN rewriting (e.g. injected scripts).
             "Cache-Control": "no-transform",

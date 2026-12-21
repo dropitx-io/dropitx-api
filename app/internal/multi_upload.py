@@ -13,7 +13,7 @@ from app.dependencies import User, get_client_ip, get_optional_user
 from app.public._share_auth import require_share_visible
 from core.extract_text import extract_text_from_html, extract_text_from_markdown
 from core.nanoid import generate_delete_token, generate_slug
-from core.object_keys import safe_object_name
+from core.object_keys import MAX_NAME_SEGMENT_BYTES, object_name_problem, safe_display_name, safe_object_name
 from core.rate_limit import check_upload_rate_limit, rate_limit_exceeded
 from core.security import hash_password
 from core.share_urls import share_page_url
@@ -92,6 +92,21 @@ async def multi_upload(
     prepared: list[tuple[int, UploadFile, str]] = []
     total_bytes = 0
     for idx, file in enumerate(files):
+        # A name the storage cannot carry is refused here, in pass 1, so
+        # nothing is stored when one member of the batch is bad.
+        key_prefix = f"{idx:03d}-"
+        problem = object_name_problem(file.filename or "", key_prefix)
+        if problem is not None:
+            if problem == "a NUL character":
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"File {idx + 1} has a name with a NUL character.",
+                )
+            at_most = MAX_NAME_SEGMENT_BYTES - len(key_prefix.encode("utf-8"))
+            raise HTTPException(
+                status_code=400,
+                detail=f"File {idx + 1} has a name that is too long (at most {at_most} bytes).",
+            )
         content_type = _resolve_content_type(file)
         if not content_type:
             raise HTTPException(
@@ -128,7 +143,7 @@ async def multi_upload(
             content_bytes = await file.read()
             ext = _ALLOWED_TYPES[content_type]
             storage_path = f"shares/{slug}/{idx:03d}-{safe_object_name(file.filename or f'file.{ext}')}"
-            filename = file.filename or f"upload.{ext}"
+            filename = safe_display_name(file.filename or f"upload.{ext}")
 
             # Upload to Supabase Storage
             await asyncio.to_thread(

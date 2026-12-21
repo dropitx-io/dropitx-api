@@ -313,6 +313,13 @@ def _event_id_of(event: dict) -> str | None:
     return event_id if isinstance(event_id, str) else None
 
 
+def _log_id(value: str | None) -> str | None:
+    """At most the first 64 characters of an id for a log line."""
+    if value is None:
+        return None
+    return value[:64]
+
+
 def _is_id(value) -> bool:
     return isinstance(value, str) and value != ""
 
@@ -441,11 +448,18 @@ async def _process_event(event: dict) -> str:
 
 
 async def _sale(sale_id: str) -> dict | None:
-    """The sale on record with that id, or None."""
-    rows = await asyncio.to_thread(
-        lambda: get_admin_client().table("paypal_sales").select("id, subscription_id, amount_value")
-        .eq("id", sale_id).limit(1).execute()
-    )
+    """The sale on record with that id, or None.
+
+    An id the database client cannot carry (a NUL gives SQLSTATE 22021, a
+    lone surrogate a DataError) is no sale on record, not a 500.
+    """
+    try:
+        rows = await asyncio.to_thread(
+            lambda: get_admin_client().table("paypal_sales").select("id, subscription_id, amount_value")
+            .eq("id", sale_id).limit(1).execute()
+        )
+    except (asyncpg.PostgresError, UnicodeEncodeError):
+        return None
     return (rows.data or [None])[0]
 
 
@@ -504,7 +518,7 @@ async def _refunded(event: dict, event_id: str | None, resource: dict,
     sale = await _sale(sale_id)
     if sale is None:
         logger.warning("PayPal refund %s names sale %s, which is not on record; ignored",
-                       resource.get("id") if _is_id(resource.get("id")) else "without an id", sale_id)
+                       _log_id(resource.get("id") if _is_id(resource.get("id")) else None) or "without an id", _log_id(sale_id))
         return "ignored"
     return await _close_for_sale(event, event_id, sale, refunded >= Decimal(str(sale["amount_value"])))
 
@@ -533,7 +547,13 @@ def _up_link_id(resource: dict) -> str | None:
     for link in links if isinstance(links, list) else []:
         if not (isinstance(link, dict) and link.get("rel") == "up" and isinstance(link.get("href"), str)):
             continue
-        segments = [s for s in urlparse(link["href"]).path.split("/") if s]
+        # An href urlparse refuses (an unmatched "[", or a character that
+        # NFKC-normalises to one of "/#?@:[") counts as no `up` link, so the
+        # event is ignored with the usual one warning instead of a 500.
+        try:
+            segments = [s for s in urlparse(link["href"]).path.split("/") if s]
+        except ValueError:
+            continue
         if segments:
             return segments[-1]
     return None
