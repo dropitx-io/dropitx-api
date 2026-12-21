@@ -213,3 +213,38 @@ async def test_prune_removes_days_older_than_two(seed):
     finally:
         seed.db.table("anon_upload_quota").delete().eq("ip_hmac", old_hmac).execute()
         seed.db.table("anon_upload_quota").delete().eq("ip_hmac", young_hmac).execute()
+
+
+# ---------------------------------------------------------------------------
+# One /64 is one address (the IPv6 prefix low of the PR #63 review)
+# ---------------------------------------------------------------------------
+
+def test_two_ipv6_addresses_of_one_prefix_share_one_hmac(monkeypatch):
+    _require_settings(monkeypatch, key="test-key")
+    from core.anon_quota import _address_hmac
+
+    # One /64 is one bucket: the HMAC is taken over the /64 prefix.
+    assert _address_hmac("2001:db8:aaaa::1") == _address_hmac("2001:db8:aaaa:0:ffff::9")
+    # Another /64 is another bucket.
+    assert _address_hmac("2001:db8:aaaa::1") != _address_hmac("2001:db8:bbbb::1")
+    # IPv4 stays counted per address, stored as the same HMAC of the literal
+    # address as before the /64 grouping.
+    assert _address_hmac("10.1.2.3") == _hmac_for("10.1.2.3")
+    assert _address_hmac("10.1.2.3") != _address_hmac("10.1.2.4")
+
+
+def test_two_addresses_of_one_ipv6_prefix_share_one_ceiling(client, seed, monkeypatch):
+    _require_settings(monkeypatch, daily_bytes=16)
+    act_as(None)
+
+    first = _raw_post(client, "/api/upload", body=b"<p>1</p>", ip={"cf-connecting-ip": "2001:db8:aaaa::1"})
+    assert first.status_code == 200, first.text
+    seed.adopt(first.json()["slug"])
+
+    # Another address of the same /64 must land in the same bucket.
+    second = _raw_post(
+        client, "/api/upload", body=b"<p>22</p>",
+        ip={"cf-connecting-ip": "2001:db8:aaaa:0:ffff:ffff:ffff:ffff"},
+    )
+    assert second.status_code == 429, second.text
+    assert "Daily anonymous upload limit reached" in second.json()["detail"]
