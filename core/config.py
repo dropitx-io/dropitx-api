@@ -80,6 +80,10 @@ class Settings(BaseSettings):
     def _webhook_ceiling_is_at_least_one(cls, value):
         if value < 1:
             raise ValueError(f"PAYPAL_WEBHOOK_POSTS_PER_MINUTE must be 1 or more, not {value}")
+        if value > 2147483647:
+            # Past the signed 32-bit ceiling the rate-limit RPC fails on every
+            # post and the setting fails open (an operator typo, silently off).
+            raise ValueError(f"PAYPAL_WEBHOOK_POSTS_PER_MINUTE must be at most 2147483647, not {value}")
         return value
 
     @property
