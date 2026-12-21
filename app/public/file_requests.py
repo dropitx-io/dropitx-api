@@ -157,8 +157,8 @@ async def upload_to_file_request(
     request: Request,
     slug: str,
     file: UploadFile,
-    uploader_name: str | None = Form(default=None),
-    uploader_email: str | None = Form(default=None),
+    uploader_name: str | None = Form(default=None, max_length=200),
+    uploader_email: str | None = Form(default=None, max_length=300),
 ) -> dict:
     """Upload a file to a file request. No authentication required."""
     # Rate limit
