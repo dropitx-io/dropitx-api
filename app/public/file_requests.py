@@ -114,6 +114,44 @@ async def get_file_request_public(slug: str) -> dict:
     }
 
 
+_MAX_CLAIM_ROUNDS = 20
+
+
+async def _claim_file_request_slot(client, request_id: str, file_bytes: int) -> dict | None:
+    """Atomically claim one upload slot; None when the request is already full.
+
+    Compare-and-set on the count: the UPDATE's WHERE compares the count that
+    was read, so of two uploads that read the same count only one changes the
+    row (the changed row comes back in ``resp.data``). No schema change, no
+    SQL file — the increment is written as a read-modify-write with the old
+    value in the WHERE clause.
+    """
+    for _ in range(_MAX_CLAIM_ROUNDS):
+        resp = await asyncio.to_thread(
+            lambda: client.table("file_requests")
+            .select("upload_count, total_size_bytes, max_files")
+            .eq("id", request_id)
+            .execute(),
+        )
+        rows = resp.data or []
+        if not rows:
+            raise HTTPExc(status_code=404, detail="File request not found")
+        row = rows[0]
+        count = row["upload_count"]
+        if count >= row["max_files"]:
+            return None
+        claimed = await asyncio.to_thread(
+            lambda c=count, t=row["total_size_bytes"]: client.table("file_requests")
+            .update({"upload_count": c + 1, "total_size_bytes": t + file_bytes})
+            .eq("id", request_id)
+            .eq("upload_count", c)
+            .execute(),
+        )
+        if claimed.data:
+            return claimed.data[0]
+    raise RuntimeError(f"Could not claim an upload slot for file request {request_id}")
+
+
 @router.post("/requests/{slug}/upload", tags=["File Requests"], summary="Upload a file to a request (anonymous)")
 async def upload_to_file_request(
     request: Request,
@@ -241,21 +279,48 @@ async def upload_to_file_request(
             pass
         raise HTTPExc(status_code=500, detail="Failed to save upload") from exc
 
-    # Update request stats
-    try:
-        await asyncio.to_thread(
-            lambda: client.table("file_requests")
-            .update({
-                "upload_count": req["upload_count"] + 1,
-                "total_size_bytes": req["total_size_bytes"] + len(content_bytes),
-            })
-            .eq("id", request_id)
-            .execute(),
-        )
-    except Exception as exc:
-        logger.warning("Failed to update file request stats: %s", exc)
-
     upload_row = upload_resp.data[0] if upload_resp.data else upload_data
+
+    # Claim one slot of the request atomically. The upload row was inserted,
+    # so a failed claim undoes it: a limit that can be lost is no limit.
+    try:
+        claimed = await _claim_file_request_slot(client, request_id, len(content_bytes))
+    except HTTPExc:
+        raise
+    except Exception as exc:
+        logger.error(
+            "Slot claim failed for file request upload %s (%s): %s",
+            upload_row.get("id", ""),
+            storage_path,
+            exc,
+        )
+        claimed = "error"
+    if claimed is None or claimed == "error":
+        try:
+            await asyncio.to_thread(
+                lambda: client.table("file_request_uploads")
+                .delete()
+                .eq("id", upload_row["id"])
+                .execute(),
+            )
+        except Exception as undo_exc:
+            logger.error(
+                "Undo of upload %s (%s) failed: %s", upload_row.get("id", ""), storage_path, undo_exc
+            )
+        try:
+            await asyncio.to_thread(
+                lambda: client.storage.from_("html-files").remove([storage_path]),
+            )
+        except Exception as undo_exc:
+            logger.error(
+                "Undo of object %s for upload %s failed: %s",
+                storage_path,
+                upload_row.get("id", ""),
+                undo_exc,
+            )
+        if claimed == "error":
+            raise HTTPExc(status_code=500, detail="Failed to save upload")
+        raise HTTPExc(status_code=400, detail=f"Maximum {req['max_files']} files allowed for this request")
 
     return {
         "id": upload_row.get("id", ""),

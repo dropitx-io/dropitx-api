@@ -64,6 +64,14 @@ def _mocked_upload_client(request_row=None, upload_row=None):
             builder.select.return_value.eq.return_value.execute.return_value = MagicMock(
                 data=[request_row] if request_row is not None else []
             )
+            # The atomic slot claim (commit 3): a select(...).single() read and
+            # the compare-and-set update, which returns the claimed row.
+            builder.select.return_value.eq.return_value.single.return_value.execute.return_value = MagicMock(
+                data=request_row if request_row is not None else {}
+            )
+            builder.update.return_value.eq.return_value.eq.return_value.execute.return_value = MagicMock(
+                data=[request_row] if request_row is not None else []
+            )
             builder.update.return_value.eq.return_value.execute.return_value = MagicMock()
         elif name == "account_plans":
             builder.select.return_value.eq.return_value.execute.return_value = MagicMock(data=[])
