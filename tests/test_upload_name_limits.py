@@ -75,6 +75,7 @@ def test_s1_object_name_problem_prefixes_and_nul():
 def test_s2_multi_route_too_long_name_is_refused_with_400(client, seed):
     owner = seed.user()
     act_as(owner)
+    before_count = seed.db.table("shares").select("slug").execute().count
     bad_name = "x" * 248 + ".html"  # 252 bytes cleaned; the key prefix adds 4
     resp = _raw_post(
         client,
@@ -84,8 +85,10 @@ def test_s2_multi_route_too_long_name_is_refused_with_400(client, seed):
     )
     assert resp.status_code == 400, resp.text
     assert resp.json()["detail"] == "File 1 has a name that is too long (at most 251 bytes)."
-    # Nothing was stored: no share row exists during this test.
-    assert seed.db.table("shares").select("*").limit(1000).execute().data == []
+    # Nothing was stored: the number of share rows is unchanged (the suite
+    # runs against a shared database, so the table is not empty here).
+    after = seed.db.table("shares").select("slug").execute()
+    assert after.count == before_count
 
 
 def test_s2_multi_route_nul_name_is_refused_with_400(client, seed):
@@ -118,6 +121,7 @@ def test_s2_multi_route_251_byte_name_is_accepted(client, seed):
 def test_s2_multi_route_one_bad_name_among_three_stores_nothing(client, seed):
     owner = seed.user()
     act_as(owner)
+    before_count = seed.db.table("shares").select("slug").execute().count
     resp = _raw_post(
         client,
         "/api/upload/multi",
@@ -130,8 +134,8 @@ def test_s2_multi_route_one_bad_name_among_three_stores_nothing(client, seed):
     )
     assert resp.status_code == 400, resp.text
     assert resp.json()["detail"] == "File 2 has a name that is too long (at most 251 bytes)."
-    # Nothing was stored: no share row exists during this test.
-    assert seed.db.table("shares").select("*").limit(1000).execute().data == []
+    after = seed.db.table("shares").select("slug").execute()
+    assert after.count == before_count
 
 
 # ---------------------------------------------------------------------------

@@ -1531,10 +1531,12 @@ def test_a_failed_upload_after_the_insert_leaves_no_row_and_no_object(client, se
     owner = seed.user()
     act_as(owner)
 
-    async def broken_upload(slug, container):
+    # The upload seam of create_encrypted_share is sync (it runs through
+    # upload_with_cancel_rollback's thread): the stub is a plain def.
+    def broken_upload(path, container):
         raise RuntimeError("storage unavailable")
 
-    monkeypatch.setattr("app.internal.e2ee._upload_container", broken_upload)
+    monkeypatch.setattr("app.internal.e2ee._upload_container_sync", broken_upload)
     resp = _post_encrypted(client, {"custom_slug": "qa-n5-failed-upload"})
     assert resp.status_code == 500
 
