@@ -216,6 +216,62 @@ async def test_prune_removes_days_older_than_two(seed):
 
 
 # ---------------------------------------------------------------------------
+# Fail-open, and the refund after a failed storage write
+# ---------------------------------------------------------------------------
+
+def test_a_missing_hmac_key_fails_open_and_counts_nothing(client, seed, monkeypatch):
+    """ANON_DAILY_QUOTA_ENABLED on but ANON_QUOTA_IP_HMAC_KEY empty: the
+    quota stays off — the upload is allowed and no count row is written."""
+    _require_settings(monkeypatch, enabled=True, key="", daily_bytes=1)
+    act_as(None)
+    before = len(_quota_rows(seed))
+    resp = _raw_post(client, "/api/upload", ip=unique_ip())
+    assert resp.status_code == 200, resp.text
+    seed.adopt(resp.json()["slug"])
+    assert len(_quota_rows(seed)) == before
+
+
+def test_a_database_error_fails_open(monkeypatch):
+    """A failing quota RPC must never refuse an upload: the claim (and the
+    refund) swallow the error and the upload proceeds."""
+    _require_settings(monkeypatch, daily_bytes=1)
+    from core import anon_quota
+
+    def broken_client():
+        raise RuntimeError("database down")
+
+    monkeypatch.setattr(anon_quota, "get_admin_client", broken_client)
+    assert anon_quota.claim_anon_quota("10.130.0.1", 100) is True
+    anon_quota.refund_anon_quota("10.130.0.1", 100)  # must not raise
+
+
+def test_a_failed_storage_write_refunds_the_claimed_bytes(client, seed, monkeypatch):
+    """The bytes are claimed, the storage write fails, the claim is given
+    back: the address-day total is what it was before the upload."""
+    from core.db import StorageBucket
+
+    _require_settings(monkeypatch, daily_bytes=16)
+    act_as(None)
+    ip = unique_ip()
+    expected_hmac = _hmac_for(next(iter(ip.values())))
+
+    def failing_upload(self, path, file, file_options=None):
+        raise OSError("simulated storage failure")
+
+    monkeypatch.setattr(StorageBucket, "upload", failing_upload)
+    resp = _raw_post(client, "/api/upload", ip=ip)
+    assert resp.status_code == 500, resp.text
+
+    today = datetime.now(timezone.utc).date().isoformat()
+    rows = [
+        r for r in _quota_rows(seed)
+        if r["ip_hmac"] == expected_hmac and str(r["day"]) == today
+    ]
+    assert rows and rows[0]["bytes"] == 0, "the refund did not land"
+    seed.db.table("anon_upload_quota").delete().eq("ip_hmac", expected_hmac).execute()
+
+
+# ---------------------------------------------------------------------------
 # One /64 is one address (the IPv6 prefix low of the PR #63 review)
 # ---------------------------------------------------------------------------
 

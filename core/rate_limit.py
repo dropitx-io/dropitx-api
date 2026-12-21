@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import math
 import time
@@ -13,6 +14,12 @@ from fastapi import HTTPException
 from core.supabase import get_admin_client
 
 logger = logging.getLogger(__name__)
+
+
+def _hashed_key(key: str) -> str:
+    """A log-safe form of a rate-limit key: the keys carry the visitor's
+    address in the clear (``upload:<ip>``), and a log line never does."""
+    return hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
 
 
 @dataclass
@@ -93,7 +100,7 @@ def _check_rpc(
         )
 
     except Exception:
-        logger.warning("Rate limit RPC failed for key=%s", key, exc_info=True)
+        logger.warning("Rate limit RPC failed for key=%s", _hashed_key(key), exc_info=True)
         return default
 
 
