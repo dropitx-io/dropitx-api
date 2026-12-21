@@ -10,7 +10,7 @@ from fastapi.exceptions import HTTPException as HTTPExc
 
 from app.dependencies import get_client_ip
 from core.config import settings
-from core.object_keys import safe_display_name, safe_object_name
+from core.object_keys import MAX_NAME_SEGMENT_BYTES, object_name_problem, safe_display_name, safe_object_name
 from core.rate_limit import check_upload_rate_limit, rate_limit_exceeded
 from core.supabase import get_admin_client
 
@@ -238,6 +238,17 @@ async def upload_to_file_request(
     file_slug = gen_slug()
     ext = _ALLOWED_TYPES[content_type]
     storage_path = f"requests/{request_id}/{file_slug}-{safe_object_name(file.filename or f'file.{ext}')}"
+
+    # A name the storage cannot carry is refused with a 400 and a message
+    # (a raw NUL fails the row insert with SQLSTATE 22021; one key segment
+    # holds at most 255 bytes in UTF-8), before anything is stored.
+    key_prefix = f"{file_slug}-"
+    problem = object_name_problem(file.filename or "", key_prefix)
+    if problem == "a NUL character":
+        raise HTTPExc(status_code=400, detail="File name contains a NUL character.")
+    if problem == "too long":
+        at_most = MAX_NAME_SEGMENT_BYTES - len(key_prefix.encode("utf-8"))
+        raise HTTPExc(status_code=400, detail=f"File name is too long (at most {at_most} bytes).")
 
     # Upload to Supabase Storage
     try:

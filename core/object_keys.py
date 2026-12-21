@@ -11,6 +11,26 @@ import unicodedata
 
 _KEEP_EXTRA = frozenset({".", "-", "_"})
 
+# One path segment of the storage holds at most this many bytes in UTF-8
+# (measured on two MinIO builds; production storage not measured).
+MAX_NAME_SEGMENT_BYTES = 255
+
+
+def object_name_problem(name: str, key_prefix: str) -> str | None:
+    """Why a member cannot be stored under a key whose name part starts with
+    ``key_prefix``: ``"a NUL character"``, ``"too long"``, or ``None``.
+
+    A raw NUL in a key fails the row insert with SQLSTATE 22021, and one path
+    segment of the storage holds at most 255 bytes in UTF-8 (measured on two
+    MinIO builds). The check runs on ``key_prefix + safe_object_name(name)``
+    — the exact bytes the app would write.
+    """
+    if "\x00" in name:
+        return "a NUL character"
+    if len((key_prefix + safe_object_name(name)).encode("utf-8")) > MAX_NAME_SEGMENT_BYTES:
+        return "too long"
+    return None
+
 # DEL + the C1 controls (U+007F-U+009F), the bidi embedding controls
 # (U+202A-U+202E) and the bidi isolates (U+2066-U+2069): 42 code points that
 # change how the rest of a displayed line renders.
