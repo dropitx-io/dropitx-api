@@ -51,11 +51,28 @@ ALTER TABLE account_keys ADD COLUMN IF NOT EXISTS share_privkey_wrapped TEXT;
 
 DO $$
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'account_keys_share_key_shape') THEN
+    -- The first A1 round pinned lengths only; a database that already has
+    -- that weaker constraint gets it replaced with the canonical shape.
+    IF EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conrelid = 'account_keys'::regclass
+          AND conname = 'account_keys_share_key_shape'
+          AND pg_get_constraintdef(oid) NOT LIKE '%~%'
+    ) THEN
+        ALTER TABLE account_keys DROP CONSTRAINT account_keys_share_key_shape;
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conrelid = 'account_keys'::regclass
+          AND conname = 'account_keys_share_key_shape'
+    ) THEN
         ALTER TABLE account_keys ADD CONSTRAINT account_keys_share_key_shape CHECK (
-            (public_key IS NULL OR length(public_key) = 43)
-            AND (previous_public_key IS NULL OR length(previous_public_key) = 43)
-            AND (share_privkey_wrapped IS NULL OR length(share_privkey_wrapped) = 80)
+            (public_key IS NULL OR (length(public_key) = 43
+                AND public_key ~ '^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$'))
+            AND (previous_public_key IS NULL OR (length(previous_public_key) = 43
+                AND previous_public_key ~ '^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$'))
+            AND (share_privkey_wrapped IS NULL OR (length(share_privkey_wrapped) = 80
+                AND share_privkey_wrapped ~ '^[A-Za-z0-9_-]{80}$'))
         );
     END IF;
 END $$;

@@ -184,14 +184,17 @@ def _e2ee_schema_state() -> list[tuple]:
         conn = await asyncpg.connect(os.environ["DATABASE_URL"])
         try:
             constraints = await conn.fetch(
-                "SELECT conrelid::regclass::text AS tbl, conname FROM pg_constraint "
-                "WHERE conname IN ('shares_e2ee_ciphertext_only', 'share_versions_e2ee_ciphertext_only') "
+                "SELECT conrelid::regclass::text AS tbl, conname, pg_get_constraintdef(oid) AS def "
+                "FROM pg_constraint "
+                "WHERE conname IN ('shares_e2ee_ciphertext_only', 'share_versions_e2ee_ciphertext_only', "
+                "'account_keys_share_key_shape') "
                 "ORDER BY 1, 2"
             )
             columns = await conn.fetch(
                 "SELECT table_name, column_name, data_type FROM information_schema.columns "
                 "WHERE table_name IN ('account_keys', 'shares', 'share_versions') "
-                "AND column_name IN ('enc_version', 'dek_wrapped_owner', 'file_size', 'user_id') "
+                "AND column_name IN ('enc_version', 'dek_wrapped_owner', 'file_size', 'user_id', "
+                "'public_key', 'previous_public_key', 'share_privkey_wrapped') "
                 "ORDER BY 1, 2"
             )
             guards = await conn.fetch(
@@ -234,6 +237,15 @@ def test_08_e2ee_sql_applied_twice_changes_nothing():
     assert (tbl := [c for c in second[0] if c[1] == "shares_e2ee_ciphertext_only"]) and len(tbl) == 1
     assert (ver := [c for c in second[0] if c[1] == "share_versions_e2ee_ciphertext_only"]) and len(ver) == 1
     assert ("account_keys", "user_id") in {(c[0], c[1]) for c in second[1]}
+    # Stage 3: the three share key columns exist, and the shape CHECK is the
+    # canonical-base64url one (not the length-only first round, PR #65 review
+    # Low-1/Low-2 S2).
+    cols = {(c[0], c[1]) for c in second[1]}
+    for column in ("public_key", "previous_public_key", "share_privkey_wrapped"):
+        assert ("account_keys", column) in cols
+    shape = [c for c in second[0] if c[1] == "account_keys_share_key_shape"]
+    assert len(shape) == 1
+    assert "~" in shape[0][2]
     for viewdef in second[2]:
         assert "enc_version" in viewdef[1]
     assert "enc_version" in second[3][0][0]
