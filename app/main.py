@@ -238,5 +238,4 @@ async def health_check():
         body["disk_free_percent"] = round(alarm["free_percent"], 2)
         body["disk_free_bytes"] = alarm["free_bytes"]
         body["disk_total_bytes"] = alarm["total_bytes"]
-        body["disk_path"] = alarm["path"]
     return body

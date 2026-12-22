@@ -13,6 +13,8 @@ Which address: the same one every per-address limit here uses —
 falls back to the connection's peer. Behind Cloudflare that is the visitor's
 real address. A request that bypasses Cloudflare and reaches the origin
 directly can forge the header; the existing limits accept the same trade.
+One /64 IPv6 prefix counts as one address (a visitor picks any address of
+its prefix), so the HMAC is taken over the prefix; IPv4 stays per address.
 
 Fail-open, like every limit here: with the quota switched off, without the
 HMAC key, on a database error, or when the request's address could not be
@@ -23,6 +25,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import ipaddress
 import logging
 from datetime import datetime, timedelta, timezone
 
@@ -54,11 +57,31 @@ def anon_quota_active() -> bool:
     return True
 
 
+def _bucket_address(ip: str) -> str:
+    """The address a quota bucket is cut for.
+
+    A visitor on an IPv6 network picks any address of its /64 at will, so
+    one /64 prefix counts as one address: the HMAC is taken over the prefix.
+    An IPv4-mapped address (::ffff:a.b.c.d) counts as the IPv4 address it
+    carries, and plain IPv4 stays counted per address.
+    """
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:
+        return ip
+    if addr.version == 6:
+        mapped = addr.ipv4_mapped
+        if mapped is not None:
+            return str(mapped)
+        return str(ipaddress.ip_network(f"{addr}/64", strict=False).network_address)
+    return ip
+
+
 def _address_hmac(ip: str) -> str:
     """The stored form of an address: never the address itself."""
     return hmac.new(
         settings.anon_quota_ip_hmac_key.encode("utf-8"),
-        ip.encode("utf-8"),
+        _bucket_address(ip).encode("utf-8"),
         hashlib.sha256,
     ).hexdigest()
 

@@ -213,3 +213,105 @@ async def test_prune_removes_days_older_than_two(seed):
     finally:
         seed.db.table("anon_upload_quota").delete().eq("ip_hmac", old_hmac).execute()
         seed.db.table("anon_upload_quota").delete().eq("ip_hmac", young_hmac).execute()
+
+
+# ---------------------------------------------------------------------------
+# Fail-open, and the refund after a failed storage write
+# ---------------------------------------------------------------------------
+
+def test_a_missing_hmac_key_fails_open_and_counts_nothing(client, seed, monkeypatch):
+    """ANON_DAILY_QUOTA_ENABLED on but ANON_QUOTA_IP_HMAC_KEY empty: the
+    quota stays off — the upload is allowed and no count row is written."""
+    _require_settings(monkeypatch, enabled=True, key="", daily_bytes=1)
+    act_as(None)
+    before = len(_quota_rows(seed))
+    resp = _raw_post(client, "/api/upload", ip=unique_ip())
+    assert resp.status_code == 200, resp.text
+    seed.adopt(resp.json()["slug"])
+    assert len(_quota_rows(seed)) == before
+
+
+def test_a_database_error_fails_open(monkeypatch):
+    """A failing quota RPC must never refuse an upload: the claim (and the
+    refund) swallow the error and the upload proceeds."""
+    _require_settings(monkeypatch, daily_bytes=1)
+    from core import anon_quota
+
+    def broken_client():
+        raise RuntimeError("database down")
+
+    monkeypatch.setattr(anon_quota, "get_admin_client", broken_client)
+    assert anon_quota.claim_anon_quota("10.130.0.1", 100) is True
+    anon_quota.refund_anon_quota("10.130.0.1", 100)  # must not raise
+
+
+def test_a_failed_storage_write_refunds_the_claimed_bytes(client, seed, monkeypatch):
+    """The bytes are claimed, the storage write fails, the claim is given
+    back: the address-day total is what it was before the upload."""
+    from core.db import StorageBucket
+
+    _require_settings(monkeypatch, daily_bytes=16)
+    act_as(None)
+    ip = unique_ip()
+    expected_hmac = _hmac_for(next(iter(ip.values())))
+
+    def failing_upload(self, path, file, file_options=None):
+        raise OSError("simulated storage failure")
+
+    monkeypatch.setattr(StorageBucket, "upload", failing_upload)
+    resp = _raw_post(client, "/api/upload", ip=ip)
+    assert resp.status_code == 500, resp.text
+
+    today = datetime.now(timezone.utc).date().isoformat()
+    rows = [
+        r for r in _quota_rows(seed)
+        if r["ip_hmac"] == expected_hmac and str(r["day"]) == today
+    ]
+    assert rows and rows[0]["bytes"] == 0, "the refund did not land"
+    seed.db.table("anon_upload_quota").delete().eq("ip_hmac", expected_hmac).execute()
+
+
+# ---------------------------------------------------------------------------
+# One /64 is one address (the IPv6 prefix low of the PR #63 review)
+# ---------------------------------------------------------------------------
+
+def test_two_ipv6_addresses_of_one_prefix_share_one_hmac(monkeypatch):
+    _require_settings(monkeypatch, key="test-key")
+    from core.anon_quota import _address_hmac
+
+    # One /64 is one bucket: the HMAC is taken over the /64 prefix.
+    assert _address_hmac("2001:db8:aaaa::1") == _address_hmac("2001:db8:aaaa:0:ffff::9")
+    # Another /64 is another bucket.
+    assert _address_hmac("2001:db8:aaaa::1") != _address_hmac("2001:db8:bbbb::1")
+    # IPv4 stays counted per address, stored as the same HMAC of the literal
+    # address as before the /64 grouping.
+    assert _address_hmac("10.1.2.3") == _hmac_for("10.1.2.3")
+    assert _address_hmac("10.1.2.3") != _address_hmac("10.1.2.4")
+    # Something that is not an address at all keeps per-address hashing:
+    # clustering strangers into one bucket is worse than under-counting.
+    assert _address_hmac("not-an-address") == _hmac_for("not-an-address")
+
+
+def test_two_addresses_of_one_ipv6_prefix_share_one_ceiling(client, seed, monkeypatch):
+    _require_settings(monkeypatch, daily_bytes=16)
+    act_as(None)
+    # A /64 of the documentation prefix, fresh per run: the shared test
+    # database keeps the count rows of earlier runs, and a fixed prefix
+    # would meet its own leftovers.
+    hex4 = uuid.uuid4().hex[:4]
+    first_ip = f"2001:db8:{hex4}::1"
+    # Same /64, spelled out long (an address with "::0:" does not parse and
+    # would fall back to per-address hashing — pinned in the unit test).
+    second_ip = f"2001:db8:{hex4}:0:ffff:ffff:ffff:ffff"
+
+    first = _raw_post(client, "/api/upload", body=b"<p>1</p>", ip={"cf-connecting-ip": first_ip})
+    assert first.status_code == 200, first.text
+    seed.adopt(first.json()["slug"])
+
+    # Another address of the same /64 must land in the same bucket.
+    second = _raw_post(
+        client, "/api/upload", body=b"<p>22</p>",
+        ip={"cf-connecting-ip": second_ip},
+    )
+    assert second.status_code == 429, second.text
+    assert "Daily anonymous upload limit reached" in second.json()["detail"]

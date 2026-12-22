@@ -182,3 +182,25 @@ def test_s3_file_request_route_limits(client, seed):
         headers=unique_ip(),
     )
     assert ok.status_code == 200, ok.text
+
+
+# ---------------------------------------------------------------------------
+# S4 — the single-file route: a NUL name answers 400 before anything is stored
+# ---------------------------------------------------------------------------
+
+def test_s4_single_route_nul_name_is_refused_with_400(client, seed):
+    """The single upload route runs the same check the multi and
+    file-request routes run: a NUL in the name is refused before it reaches
+    the row insert a raw NUL fails with SQLSTATE 22021 (a 500 today)."""
+    act_as(None)
+    before_count = seed.db.table("shares").select("slug").execute().count
+    resp = _raw_post(
+        client,
+        "/api/upload",
+        [("file", "a\x00b.html", b"<p>x</p>", "text/html")],
+        headers=unique_ip(),
+    )
+    assert resp.status_code == 400, resp.text
+    assert resp.json()["detail"] == "The file has a name with a NUL character."
+    after = seed.db.table("shares").select("slug").execute()
+    assert after.count == before_count

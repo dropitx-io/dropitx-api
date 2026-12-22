@@ -15,6 +15,7 @@ from core.config import settings
 from core.extract_text import extract_text_from_html, extract_text_from_markdown
 from core.language_detect import detect_language, get_all_languages
 from core.nanoid import generate_delete_token, generate_slug
+from core.object_keys import object_name_problem
 from core.rate_limit import check_upload_rate_limit, rate_limit_exceeded
 from core.security import hash_password
 from core.share_urls import share_page_url
@@ -216,6 +217,16 @@ async def upload(
             detail="Unsupported file type.",
         )
 
+    # A name the row cannot carry is refused before anything is stored —
+    # the same check the multi and file-request routes have. A raw NUL in
+    # the name fails the shares insert with SQLSTATE 22021 (a 500 today).
+    problem = object_name_problem(file.filename or "", "")
+    if problem == "a NUL character":
+        raise HTTPException(
+            status_code=400,
+            detail="The file has a name with a NUL character.",
+        )
+
     # Read and validate size
     content_bytes = await file.read()
     is_binary = content_type not in _TEXT_TYPES
@@ -233,11 +244,11 @@ async def upload(
 
     # Validate expires_in (A4)
     expires_seconds = _resolve_expiration(expires_in)
-    # F-2: an upload without an account defaults to the anonymous expiry
-    # instead of the fixed upload default, so the operator can tune how long
-    # an anonymous share lives. An explicit expires_in from the client wins.
-    if user is None and expires_in is None:
-        expires_seconds = settings.anon_share_expiry_days * 86400
+    # F-2: an upload without an account lives at most ANON_SHARE_EXPIRY_DAYS,
+    # so the operator can tune how long an anonymous share lives. An explicit
+    # expires_in can ask for less, never for more: the setting is a ceiling.
+    if user is None:
+        expires_seconds = min(expires_seconds, settings.anon_share_expiry_days * 86400)
 
     # Generate identifiers
     slug = generate_slug()
@@ -382,6 +393,10 @@ async def upload_batch(
 
     # Validate expires_in (A4)
     expires_seconds = _resolve_expiration(expires_in)
+    # F-2: ANON_SHARE_EXPIRY_DAYS is the ceiling for uploads without an
+    # account: an explicit expires_in can ask for less, never for more.
+    if user is None:
+        expires_seconds = min(expires_seconds, settings.anon_share_expiry_days * 86400)
 
     client = get_admin_client()
     group_slug = generate_slug()

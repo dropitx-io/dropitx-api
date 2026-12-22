@@ -111,8 +111,11 @@ async def _fetch_share(
     owns it. With ``owner_check`` (the caller and the delete token they presented)
     the caller must be authorized to modify the share. Both checks run before the
     burned/expired checks so a caller who may not see the share cannot tell it from a
-    missing one by status code. With ``allow_consumed`` a burned share or a consumed
-    one-time download is returned instead of answering 410, so its owner can delete it.
+    missing one by status code. The expiry is checked before the burned/consumed
+    checks, so an expired anonymous share (F-2) answers the missing-share 404
+    even when it was burned or consumed before it expired. With ``allow_consumed``
+    a burned share or a consumed one-time download is returned instead of answering
+    410, so its owner can delete it.
     """
     client = get_admin_client()
     resp = await asyncio.to_thread(
@@ -132,13 +135,9 @@ async def _fetch_share(
     if owner_check is not None:
         authorize_owner(row, *owner_check)
 
-    if not allow_consumed:
-        if row.get("burned"):
-            raise HTTPException(status_code=410, detail="Share has been burned")
-        if row.get("one_time_download") and (row.get("download_count", 0) >= 1):
-            raise HTTPException(status_code=410, detail="One-time download link has been consumed")
-
-    # Check expiration
+    # F-2: the expiry is checked before the burned/consumed checks, so a
+    # share that was burned or used up and then expired answers, to a
+    # visitor, the same missing-share 404 an expired share always gave.
     if row.get("expires_at"):
         expires = row["expires_at"]
         if isinstance(expires, str):
@@ -153,6 +152,12 @@ async def _fetch_share(
                 # owned share keeps the 410 the page knows.
                 raise HTTPException(status_code=404, detail="Share not found")
             raise HTTPException(status_code=410, detail="Share has expired")
+
+    if not allow_consumed:
+        if row.get("burned"):
+            raise HTTPException(status_code=410, detail="Share has been burned")
+        if row.get("one_time_download") and (row.get("download_count", 0) >= 1):
+            raise HTTPException(status_code=410, detail="One-time download link has been consumed")
 
     return row
 
@@ -883,6 +888,19 @@ async def get_download_status(
     row = rows[0]
     await require_share_accessible(row, user)
 
+    # F-2: the expiry is checked first — an expired anonymous share is the
+    # missing-share 404 even when it was burned or consumed before it
+    # expired, like every other public read of it.
+    expired = False
+    if row.get("expires_at"):
+        expires_at = row["expires_at"]
+        if isinstance(expires_at, str):
+            expires_at = datetime.fromisoformat(expires_at.replace("Z", "+00:00"))
+        if datetime.now(timezone.utc) > expires_at:
+            expired = True
+    if expired and row.get("user_id") is None:
+        raise HTTPException(status_code=404, detail="Share not found")
+
     # Check if burned
     if row.get("burned"):
         return {
@@ -910,20 +928,6 @@ async def get_download_status(
             "burn_after_reading": row.get("burn_after_reading", False),
             "expired": False,
         }
-
-    # Check expiration
-    expired = False
-    if row.get("expires_at"):
-        expires_at = row["expires_at"]
-        if isinstance(expires_at, str):
-            expires_at = datetime.fromisoformat(expires_at.replace("Z", "+00:00"))
-        if datetime.now(timezone.utc) > expires_at:
-            expired = True
-
-    if expired and row.get("user_id") is None:
-        # F-2: an anonymous share past its expiry answers the missing-share 404,
-        # like every other public read of it.
-        raise HTTPException(status_code=404, detail="Share not found")
 
     # Check max downloads
     max_dl = row.get("max_downloads")
