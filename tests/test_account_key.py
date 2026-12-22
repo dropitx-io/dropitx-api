@@ -479,3 +479,109 @@ def test_the_database_refuses_a_share_key_that_is_not_canonical_base64url(client
     assert read.json()["public_key"] == good_key
     assert read.json()["previous_public_key"] is None
     assert read.json()["share_privkey_wrapped"] is None
+
+
+def test_the_sql_block_replaces_the_length_only_constraint(client, seed):
+    """A database that saw the first A1 round holds the length-only CHECK; the
+    Stage 3 block in migrations/010 must replace it with the canonical one,
+    and applying it twice changes nothing further (PR #65 review, round 2)."""
+    import asyncio
+    from pathlib import Path
+
+    import asyncpg
+
+    migration = (
+        Path(__file__).resolve().parent.parent
+        / "migrations"
+        / "010_e2ee_account_keys_encrypted_items.sql"
+    )
+    dsn = settings.database_url
+
+    async def probe():
+        conn = await asyncpg.connect(dsn)
+        try:
+            # Plant the first round's weaker constraint.
+            await conn.execute(
+                "ALTER TABLE account_keys DROP CONSTRAINT account_keys_share_key_shape"
+            )
+            await conn.execute(
+                "ALTER TABLE account_keys ADD CONSTRAINT account_keys_share_key_shape CHECK ("
+                "(public_key IS NULL OR length(public_key) = 43))"
+            )
+            weak = await conn.fetchval(
+                "SELECT pg_get_constraintdef(oid) FROM pg_constraint "
+                "WHERE conrelid = 'account_keys'::regclass "
+                "AND conname = 'account_keys_share_key_shape'"
+            )
+            assert "~" not in weak
+
+            # The migration replaces it, and a second application is a no-op.
+            for _ in range(2):
+                await conn.execute(migration.read_text())
+                definition = await conn.fetchval(
+                    "SELECT pg_get_constraintdef(oid) FROM pg_constraint "
+                    "WHERE conrelid = 'account_keys'::regclass "
+                    "AND conname = 'account_keys_share_key_shape'"
+                )
+                assert "~" in definition
+                assert "AEIMQUYcgkosw048" in definition
+        finally:
+            await conn.close()
+
+    asyncio.run(probe())
+
+
+def test_the_shape_check_covers_previous_and_the_wrap_alphabet(client, seed):
+    """previous_public_key pins the same canonical last character as
+    public_key, and the wrap's alphabet refuses '+' and '/' (PR #65 review,
+    round 2 low)."""
+    import asyncio
+
+    import asyncpg
+
+    act_as(seed.user())
+    owner = seed.user()
+    act_as(owner)
+    dsn = settings.database_url
+    canonical_previous = b64url(os.urandom(32))
+    canonical_wrap = b64url(os.urandom(60))
+
+    async def probe():
+        conn = await asyncpg.connect(dsn)
+        try:
+            await conn.execute(
+                "INSERT INTO account_keys "
+                "(user_id, kdf_id, kdf_iterations, salt, mk_wrapped_pass, mk_wrapped_recovery) "
+                "VALUES ($1, 'PBKDF2-SHA256', 600000, $2, $3, $4)",
+                owner.id, b64url(os.urandom(16)), b64url(os.urandom(60)), b64url(os.urandom(60)),
+            )
+            with pytest.raises(asyncpg.exceptions.CheckViolationError):
+                await conn.execute(
+                    "UPDATE account_keys SET previous_public_key = $1 WHERE user_id = $2",
+                    "A" * 42 + "_", owner.id,
+                )
+            with pytest.raises(asyncpg.exceptions.CheckViolationError):
+                await conn.execute(
+                    "UPDATE account_keys SET share_privkey_wrapped = $1 WHERE user_id = $2",
+                    "+" + "A" * 78, owner.id,
+                )
+            with pytest.raises(asyncpg.exceptions.CheckViolationError):
+                await conn.execute(
+                    "UPDATE account_keys SET share_privkey_wrapped = $1 WHERE user_id = $2",
+                    "/" + "A" * 78, owner.id,
+                )
+            canonical_previous_value = canonical_previous
+            canonical_wrap_value = canonical_wrap
+            await conn.execute(
+                "UPDATE account_keys SET previous_public_key = $1, share_privkey_wrapped = $2 "
+                "WHERE user_id = $3",
+                canonical_previous_value, canonical_wrap_value, owner.id,
+            )
+        finally:
+            await conn.close()
+
+    asyncio.run(probe())
+
+    read = client.get("/api/account/key")
+    assert read.json()["previous_public_key"] == canonical_previous
+    assert read.json()["share_privkey_wrapped"] == canonical_wrap

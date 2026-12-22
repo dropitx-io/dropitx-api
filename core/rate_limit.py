@@ -114,6 +114,11 @@ def check_password_rate_limit(ip: str, slug: str) -> RateLimitResult:
     return _check_rpc(f"pwd:{ip}:{slug}", max_attempts=5, window_secs=600, fail_open=False)
 
 
+def check_share_key_rate_limit(ip: str) -> RateLimitResult:
+    """30 share-key lookups per minute per IP. Fail-open."""
+    return _check_rpc(f"sharekey:{ip}", max_attempts=30, window_secs=60, fail_open=True)
+
+
 def check_oembed_rate_limit(ip: str) -> RateLimitResult:
     """60 oEmbed requests per minute per IP. Fail-open."""
     return _check_rpc(f"oembed:{ip}", max_attempts=60, window_secs=60, fail_open=True)
