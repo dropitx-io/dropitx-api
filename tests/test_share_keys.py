@@ -197,3 +197,42 @@ def test_lookups_are_rate_limited(client, seed):
     ]
     assert codes[:30] == [404] * 30
     assert codes[30] == 429
+
+
+def test_no_store_on_401_403_and_429(client, seed):
+    """The middleware covers the answers raised before the handler: without
+    credentials, with a team key, and past the rate limit (PR #66 review F-1)."""
+    requester = seed.user()
+    act_as(requester)
+    slug = f"acl-team-{uuid.uuid4().hex[:10]}"
+    team = seed.db.table("teams").insert(
+        {"name": "ACL team", "slug": slug, "owner_id": requester.id}
+    ).execute().data[0]
+    seed.teams.append(team["id"])
+    seed.db.table("team_members").insert(
+        {"team_id": team["id"], "user_id": requester.id, "role": "owner"}
+    ).execute()
+    team_raw = seed.api_key(requester, "team", team_id=team["id"])
+    act_as(None)
+
+    anonymous = _lookup(client, "someuser")
+    assert anonymous.status_code == 401
+    assert anonymous.headers["cache-control"] == "no-store"
+
+    team_got = _lookup(client, "someuser", headers={"Authorization": f"Bearer {team_raw}"})
+    assert team_got.status_code == 403
+    assert team_got.headers["cache-control"] == "no-store"
+
+    reader = seed.user()
+    reader_raw = seed.api_key(reader, "reader", scopes=["read"])
+    # One IP, 31 lookups: the 31st is the 429, and it carries no-store too.
+    same_ip = {"cf-connecting-ip": f"10.{uuid.uuid4().int % 250}.9.9"}
+    codes = []
+    last = None
+    for _ in range(31):
+        last = _lookup(client, "someuser", headers={"Authorization": f"Bearer {reader_raw}", **same_ip})
+        codes.append(last.status_code)
+    assert codes[:30] == [404] * 30
+    assert codes[30] == 429
+    assert last.headers["cache-control"] == "no-store"
+    assert last.headers.get("retry-after")

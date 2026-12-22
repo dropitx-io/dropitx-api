@@ -177,6 +177,12 @@ _VAULT_NO_STORE_PREFIX = "/api/vaults"
 # hold it; the webhook is PayPal's and has no reason to be cached. The public
 # plans (GET /api/billing/plans) are the exception: prices, cacheable for 5 minutes.
 _BILLING_NO_STORE_PATHS = frozenset({"/api/billing/subscriptions", "/api/webhooks/paypal"})
+# Stage 3 sharing: a share-key lookup answer is another user's wrapped key
+# material with a rotation behind it; no cache may hold any of it past a
+# rotation — any status, errors included (401 without credentials, 403 for a
+# team key, 429 from the lookup rate limit).
+_SHARE_KEY_NO_STORE_PREFIX = "/api/users/"
+_SHARE_KEY_NO_STORE_SUFFIX = "/share-key"
 
 
 def _is_no_store_path(path: str) -> bool:
@@ -186,6 +192,10 @@ def _is_no_store_path(path: str) -> bool:
         or path in _BILLING_NO_STORE_PATHS
         or path == _VAULT_NO_STORE_PREFIX
         or path.startswith(_VAULT_NO_STORE_PREFIX + "/")
+        or (
+            path.startswith(_SHARE_KEY_NO_STORE_PREFIX)
+            and path.endswith(_SHARE_KEY_NO_STORE_SUFFIX)
+        )
     )
 
 
