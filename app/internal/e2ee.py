@@ -51,6 +51,7 @@ MIN_ITERATIONS = 600_000
 MAX_ITERATIONS = 10_000_000
 SALT_LEN = 16  # bytes
 WRAP_LEN = 60  # bytes: 12-byte IV + 32-byte key + 16-byte GCM tag
+PUBLIC_KEY_LEN = 32  # bytes: the X25519 share public key (canonical base64url: 43 chars)
 
 _B64URL_ALPHABET = frozenset(
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
@@ -160,6 +161,9 @@ def _account_key_payload(row: dict) -> dict:
         "salt": row["salt"],
         "mk_wrapped_pass": row["mk_wrapped_pass"],
         "mk_wrapped_recovery": row["mk_wrapped_recovery"],
+        "public_key": row.get("public_key"),
+        "previous_public_key": row.get("previous_public_key"),
+        "share_privkey_wrapped": row.get("share_privkey_wrapped"),
         "updated_at": updated_at,
     }
 
@@ -193,11 +197,25 @@ def _validate_account_key_body(body: Any) -> dict:
     decode_b64url(body.get("mk_wrapped_pass"), expected_len=WRAP_LEN, field="mk_wrapped_pass")
     decode_b64url(body.get("mk_wrapped_recovery"), expected_len=WRAP_LEN, field="mk_wrapped_recovery")
 
+    # Optional share key material (Stage 3). Absent or null keeps the stored
+    # value: the server never clears a share key, and a client that round-trips
+    # a record it read — public_key null on an account that never set one —
+    # stays valid. previous_public_key is server-managed and never read from
+    # the body.
+    public_key = body.get("public_key")
+    if public_key is not None:
+        decode_b64url(public_key, expected_len=PUBLIC_KEY_LEN, field="public_key")
+    share_privkey_wrapped = body.get("share_privkey_wrapped")
+    if share_privkey_wrapped is not None:
+        decode_b64url(share_privkey_wrapped, expected_len=WRAP_LEN, field="share_privkey_wrapped")
+
     return {
         "kdf_iterations": iterations,
         "salt": body.get("salt"),
         "mk_wrapped_pass": body.get("mk_wrapped_pass"),
         "mk_wrapped_recovery": body.get("mk_wrapped_recovery"),
+        "public_key": public_key,
+        "share_privkey_wrapped": share_privkey_wrapped,
     }
 
 
@@ -264,6 +282,10 @@ async def put_account_key(
         # race and answers 409.
         insert_row: dict = {"user_id": identity.user_id}
         insert_row.update(update_values)
+        if fields["public_key"] is not None:
+            insert_row["public_key"] = fields["public_key"]
+        if fields["share_privkey_wrapped"] is not None:
+            insert_row["share_privkey_wrapped"] = fields["share_privkey_wrapped"]
         try:
             created = await asyncio.to_thread(
                 lambda: client.table("account_keys").insert(insert_row).execute()
@@ -284,6 +306,19 @@ async def put_account_key(
     prev = body.get("prev_updated_at")
     if prev is None or not _same_timestamp(prev, existing.get("updated_at")):
         raise HTTPException(status_code=409, detail={"code": "account_key_conflict"})
+
+    # A changed public key is a rotation: the old value is kept one version in
+    # previous_public_key, so a peer can tell that a key it cached was rotated.
+    # The same value again is not a rotation, and an absent value keeps the
+    # stored key (an old client's rewrap changes nothing). The share private
+    # key wrap is bound to the master key, which never changes, so an absent
+    # value keeps it too.
+    new_public_key = fields["public_key"]
+    if new_public_key is not None and new_public_key != existing.get("public_key"):
+        update_values["public_key"] = new_public_key
+        update_values["previous_public_key"] = existing.get("public_key")
+    if fields["share_privkey_wrapped"] is not None:
+        update_values["share_privkey_wrapped"] = fields["share_privkey_wrapped"]
 
     # Compare-and-swap on updated_at: the guard re-checks the value the caller
     # saw, so a concurrent replace answers 409 instead of overwriting blindly.
