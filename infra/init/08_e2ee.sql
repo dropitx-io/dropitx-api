@@ -32,6 +32,52 @@ CREATE TRIGGER trigger_account_keys_updated_at BEFORE UPDATE ON account_keys
     FOR EACH ROW EXECUTE FUNCTION generic_updated_at();
 
 -- =========================================================================
+-- Stage 3 sharing: per-user share key columns on account_keys
+-- =========================================================================
+-- public_key            — the user's share public key: canonical base64url of
+--                         exactly 32 bytes (43 characters), NULL until the
+--                         user enables sharing. Written only by
+--                         PUT /api/account/key.
+-- previous_public_key   — the public_key the row held before the last
+--                         rotation; server-managed, NULL until the first
+--                         rotation.
+-- share_privkey_wrapped — the share private key wrapped under the master key:
+--                         canonical base64url of exactly 60 bytes (80
+--                         characters), the same shape as mk_wrapped_pass. The
+--                         server never sees the private key itself.
+ALTER TABLE account_keys ADD COLUMN IF NOT EXISTS public_key TEXT;
+ALTER TABLE account_keys ADD COLUMN IF NOT EXISTS previous_public_key TEXT;
+ALTER TABLE account_keys ADD COLUMN IF NOT EXISTS share_privkey_wrapped TEXT;
+
+DO $$
+BEGIN
+    -- The first A1 round pinned lengths only; a database that already has
+    -- that weaker constraint gets it replaced with the canonical shape.
+    IF EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conrelid = 'account_keys'::regclass
+          AND conname = 'account_keys_share_key_shape'
+          AND pg_get_constraintdef(oid) NOT LIKE '%~%'
+    ) THEN
+        ALTER TABLE account_keys DROP CONSTRAINT account_keys_share_key_shape;
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conrelid = 'account_keys'::regclass
+          AND conname = 'account_keys_share_key_shape'
+    ) THEN
+        ALTER TABLE account_keys ADD CONSTRAINT account_keys_share_key_shape CHECK (
+            (public_key IS NULL OR (length(public_key) = 43
+                AND public_key ~ '^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$'))
+            AND (previous_public_key IS NULL OR (length(previous_public_key) = 43
+                AND previous_public_key ~ '^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$'))
+            AND (share_privkey_wrapped IS NULL OR (length(share_privkey_wrapped) = 80
+                AND share_privkey_wrapped ~ '^[A-Za-z0-9_-]{80}$'))
+        );
+    END IF;
+END $$;
+
+-- =========================================================================
 -- shares / share_versions — encrypted-item columns
 -- =========================================================================
 -- enc_version is the DXE1 container version (1). NULL means the row is a plain
