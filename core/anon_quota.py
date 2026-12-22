@@ -32,7 +32,7 @@ from datetime import datetime, timedelta, timezone
 from fastapi import HTTPException
 
 from core.config import settings
-from core.rate_limit import RateLimitResult, rate_limit_exceeded
+from core.rate_limit import RateLimitResult, bucket_address, rate_limit_exceeded
 from core.supabase import get_admin_client
 
 logger = logging.getLogger(__name__)
@@ -57,31 +57,14 @@ def anon_quota_active() -> bool:
     return True
 
 
-def _bucket_address(ip: str) -> str:
-    """The address a quota bucket is cut for.
-
-    A visitor on an IPv6 network picks any address of its /64 at will, so
-    one /64 prefix counts as one address: the HMAC is taken over the prefix.
-    An IPv4-mapped address (::ffff:a.b.c.d) counts as the IPv4 address it
-    carries, and plain IPv4 stays counted per address.
-    """
-    try:
-        addr = ipaddress.ip_address(ip)
-    except ValueError:
-        return ip
-    if addr.version == 6:
-        mapped = addr.ipv4_mapped
-        if mapped is not None:
-            return str(mapped)
-        return str(ipaddress.ip_network(f"{addr}/64", strict=False).network_address)
-    return ip
-
-
 def _address_hmac(ip: str) -> str:
-    """The stored form of an address: never the address itself."""
+    """The HMAC over the /64-folded address, keyed by ANON_QUOTA_IP_HMAC_KEY.
+
+    The fold lives in `core.rate_limit.bucket_address` — the same rule the
+    lookup and grant buckets apply (the PR #66 review, Low-4)."""
     return hmac.new(
         settings.anon_quota_ip_hmac_key.encode("utf-8"),
-        _bucket_address(ip).encode("utf-8"),
+        bucket_address(ip).encode("utf-8"),
         hashlib.sha256,
     ).hexdigest()
 

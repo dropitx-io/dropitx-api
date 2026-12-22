@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import logging
 import math
 import time
@@ -20,6 +21,27 @@ def _hashed_key(key: str) -> str:
     """A log-safe form of a rate-limit key: the keys carry the visitor's
     address in the clear (``upload:<ip>``), and a log line never does."""
     return hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
+
+
+def bucket_address(ip: str) -> str:
+    """The address a rate-limit bucket is cut for.
+
+    A visitor on an IPv6 network picks any address of its /64 at will, so
+    one /64 prefix counts as one address (the PR #66 review, Low-4 — the
+    same rule the anonymous quota applies, whose helper this used to be).
+    An IPv4-mapped address (::ffff:a.b.c.d) counts as the IPv4 address it
+    carries, and plain IPv4 stays counted per address.
+    """
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:
+        return ip
+    if addr.version == 6:
+        mapped = addr.ipv4_mapped
+        if mapped is not None:
+            return str(mapped)
+        return str(ipaddress.ip_network(f"{addr}/64", strict=False).network_address)
+    return ip
 
 
 @dataclass
@@ -115,13 +137,15 @@ def check_password_rate_limit(ip: str, slug: str) -> RateLimitResult:
 
 
 def check_share_key_rate_limit(ip: str) -> RateLimitResult:
-    """30 share-key lookups per minute per IP. Fail-open."""
-    return _check_rpc(f"sharekey:{ip}", max_attempts=30, window_secs=60, fail_open=True)
+    """30 share-key lookups per minute per address. Fail-open. IPv6 folds to
+    its /64 (the anon-quota rule, PR #66 review Low-4): a visitor can pick
+    any address of its /64, so one prefix is one address."""
+    return _check_rpc(f"sharekey:{bucket_address(ip)}", max_attempts=30, window_secs=60, fail_open=True)
 
 
 def check_grant_rate_limit(ip: str) -> RateLimitResult:
-    """30 share-grant writes per minute per IP. Fail-open."""
-    return _check_rpc(f"grant:{ip}", max_attempts=30, window_secs=60, fail_open=True)
+    """30 share-grant writes per minute per address, IPv6 folded to /64. Fail-open."""
+    return _check_rpc(f"grant:{bucket_address(ip)}", max_attempts=30, window_secs=60, fail_open=True)
 
 
 def check_oembed_rate_limit(ip: str) -> RateLimitResult:

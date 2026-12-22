@@ -15,12 +15,23 @@ import uuid
 
 import pytest
 
+import core.db as dbm
+from app.internal.share_keys import _decodes_to_low_order_point
 from app.main import app  # noqa: F401 — the app fixture wires the routes
 from tests.conftest import act_as, unique_ip
 
 
 def b64url(raw: bytes) -> str:
     return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def _owner_with_key(client, seed, name=None, key=None) -> str:
+    """A user with a profile and a share public key set through the real PUT."""
+    owner = seed.user()
+    act_as(owner)
+    name = seed.username(owner, name)
+    assert _put_key(client, key_body(public_key=key or b64url(os.urandom(32)))).status_code == 201
+    return name
 
 
 def key_body(**overrides) -> dict:
@@ -185,13 +196,80 @@ def test_a_read_scope_key_can_lookup(client, seed):
     assert got.json()["public_key"] == key
 
 
-def test_a_nul_in_the_username_is_a_miss(client, seed):
-    """A NUL cannot occur in a claimed username and the database refuses it in
-    text — it must answer the same 404, not a 500 (PR #66 review, Low-3)."""
+def test_a_nul_in_the_username_is_the_same_404(client, seed):
+    """A malformed username answers 404 share_key_unavailable whatever bytes it
+    carries — a NUL reached the database as a 500 before the control-character
+    refusal (Mamori's PR #66 review, Low-3)."""
+    requester = seed.user()
+    act_as(requester)
+    got = client.get("/api/users/alice%00/share-key", headers=unique_ip())
+    assert got.status_code == 404, got.text
+    assert got.json() == {"detail": {"code": "share_key_unavailable"}}
+    assert got.headers["cache-control"] == "no-store"
+
+
+def test_an_unknown_username_costs_the_same_statements_as_a_profile_without_a_key(client, seed, monkeypatch):
+    """The answer is the same, and so is the work: an unknown username reads
+    account_keys as well (with an id that matches no row), so the time of the
+    answer does not tell a profile from no profile (PR #66 review, Low-2)."""
+    requester = seed.user()
+    act_as(requester)
+    items: list[tuple[str, str]] = []
+    original = dbm.QueryBuilder.execute
+
+    def execute(self):
+        items.append((self._table, self._op))
+        return original(self)
+
+    monkeypatch.setattr(dbm.QueryBuilder, "execute", execute)
+    unknown = f"n0such{uuid.uuid4().hex[:8]}"
+    assert _lookup(client, unknown).status_code == 404
+    assert ("account_keys", "select") in items, items
+
+
+def test_the_lookup_serves_previous_public_key_as_stored_comparison_only(client, seed):
+    """The ruling on the PR #66 review (Low-1, Kaito accepted): clients never
+    run a key agreement with previous_public_key — it is served as stored for
+    comparison only, even when it holds a low-order point. A client wraps
+    content only against public_key. Revisit this test and the docs line in
+    docs/API.md before any client wraps against a previous key."""
+    owner = seed.user()
+    act_as(owner)
+    name = seed.username(owner)
+    low = b64url(b"\x00" * 32)  # the identity point: unusable for sharing
+    created = client.put("/api/account/key", json=key_body(public_key=low), headers=unique_ip())
+    assert created.status_code == 201
+    current = client.get("/api/account/key").json()["updated_at"]
+    rotated = client.put(
+        "/api/account/key",
+        json={**key_body(), "public_key": b64url(os.urandom(32)), "prev_updated_at": current},
+        headers=unique_ip(),
+    )
+    assert rotated.status_code == 200, rotated.text
     act_as(seed.user())
-    resp = client.get("/api/users/ab%00cd/share-key", headers=unique_ip())
-    assert resp.status_code == 404
-    assert resp.json()["detail"] == {"code": "share_key_unavailable"}
+    got = _lookup(client, name)
+    assert got.status_code == 200, got.text
+    body = got.json()
+    assert body["previous_public_key"] == low  # comparison-only: served as stored
+    assert _decodes_to_low_order_point(body["previous_public_key"]) is True
+    assert _decodes_to_low_order_point(body["public_key"]) is False
+
+
+def test_two_addresses_of_one_ipv6_slash_64_share_one_bucket(client, seed):
+    """The lookup limit folds IPv6 to its /64 (the anon-quota rule, PR #66
+    review Low-4): a visitor can pick any address of its /64, so 30 lookups
+    from the prefix leave a second address of the same prefix refused."""
+    requester = seed.user()
+    name = _owner_with_key(client, seed)
+    act_as(requester)
+    first = {"cf-connecting-ip": "2001:db8:a0b:12f0::1"}
+    second = {"cf-connecting-ip": "2001:db8:a0b:12f0:9::7"}
+    codes = [_lookup(client, name, headers=first).status_code for _ in range(30)]
+    assert codes == [200] * 30
+    assert _lookup(client, name, headers=first).status_code == 429
+    assert _lookup(client, name, headers=second).status_code == 429
+    other = {"cf-connecting-ip": "2001:db8:a0b:12f1::1"}
+    assert _lookup(client, name, headers=other).status_code == 200
 
 
 def test_lookups_are_rate_limited(client, seed):
