@@ -185,6 +185,15 @@ def test_a_read_scope_key_can_lookup(client, seed):
     assert got.json()["public_key"] == key
 
 
+def test_a_nul_in_the_username_is_a_miss(client, seed):
+    """A NUL cannot occur in a claimed username and the database refuses it in
+    text — it must answer the same 404, not a 500 (PR #66 review, Low-3)."""
+    act_as(seed.user())
+    resp = client.get("/api/users/ab%00cd/share-key", headers=unique_ip())
+    assert resp.status_code == 404
+    assert resp.json()["detail"] == {"code": "share_key_unavailable"}
+
+
 def test_lookups_are_rate_limited(client, seed):
     requester = seed.user()
     act_as(requester)

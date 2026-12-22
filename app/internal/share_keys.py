@@ -71,7 +71,14 @@ def resolve_share_target(client, username: str) -> tuple[str, str, str | None] |
     lookup and the grant flow refuse identically."""
 
     wanted = (username or "").strip().lower()
-    if not wanted or len(wanted) > _MAX_USERNAME:
+    # A NUL (or other unthinkable character) must be a miss, not a 500: the
+    # database refuses NUL in text. Control characters cannot occur in a
+    # claimed username (core/usernames.py), so refusing early leaks nothing.
+    if (
+        not wanted
+        or len(wanted) > _MAX_USERNAME
+        or any(ord(ch) < 32 or ch == "\x7f" for ch in wanted)
+    ):
         return None
     profile = (
         client.table("user_profiles")
@@ -81,15 +88,19 @@ def resolve_share_target(client, username: str) -> tuple[str, str, str | None] |
         .execute()
     )
     profiles = profile.data or []
-    if not profiles:
-        return None
+    # Both miss paths run the same two statements, so a caller cannot time a
+    # known username against an unknown one (PR #66 review, Low-2).
+    key_rows = []
+    user_id = profiles[0]["user_id"] if profiles else wanted
     keys = (
         client.table("account_keys")
         .select("public_key, previous_public_key")
-        .eq("user_id", profiles[0]["user_id"])
+        .eq("user_id", user_id)
         .execute()
     )
     key_rows = keys.data or []
+    if not profiles:
+        return None
     public_key = key_rows[0].get("public_key") if key_rows else None
     if not public_key or _decodes_to_low_order_point(public_key):
         return None
