@@ -63,6 +63,39 @@ def _decodes_to_low_order_point(public_key: str) -> bool:
     return False
 
 
+def resolve_share_target(client, username: str) -> tuple[str, str, str | None] | None:
+    """The recipient behind an exact username: (user_id, public_key,
+    previous_public_key), or None for any miss — unknown or malformed
+    username, no profile, no key row, null key, or a key that is a low-order
+    point. The callers own the 404 semantics; this answers None, so both the
+    lookup and the grant flow refuse identically."""
+
+    wanted = (username or "").strip().lower()
+    if not wanted or len(wanted) > _MAX_USERNAME:
+        return None
+    profile = (
+        client.table("user_profiles")
+        .select("user_id, username")
+        .eq("username", wanted)
+        .limit(1)
+        .execute()
+    )
+    profiles = profile.data or []
+    if not profiles:
+        return None
+    keys = (
+        client.table("account_keys")
+        .select("public_key, previous_public_key")
+        .eq("user_id", profiles[0]["user_id"])
+        .execute()
+    )
+    key_rows = keys.data or []
+    public_key = key_rows[0].get("public_key") if key_rows else None
+    if not public_key or _decodes_to_low_order_point(public_key):
+        return None
+    return profiles[0]["user_id"], public_key, (key_rows[0].get("previous_public_key") if key_rows else None)
+
+
 @router.get("/{username}/share-key", tags=["Share keys"])
 async def get_share_key(
     username: str,
@@ -74,53 +107,27 @@ async def get_share_key(
     if not rate.success:
         raise rate_limit_exceeded(rate)
 
-    wanted = username.lower()
-    if not wanted or len(wanted) > _MAX_USERNAME:
-        raise HTTPException(status_code=404, detail=_NOT_FOUND, headers=_NO_STORE)
-
     client = get_admin_client()
     try:
-        profile = await asyncio.to_thread(
-            lambda: client.table("user_profiles")
-            .select("user_id, username")
-            .eq("username", wanted)
-            .limit(1)
-            .execute()
-        )
+        target = await asyncio.to_thread(resolve_share_target, client, username)
     except Exception as exc:
         logger.error("share-key lookup failed for user=%s: %s", identity.user_id, db_error(exc))
         raise HTTPException(status_code=500, detail=_LOOKUP_FAILED, headers=_NO_STORE) from exc
-    profiles = profile.data or []
-    if not profiles:
-        raise HTTPException(status_code=404, detail=_NOT_FOUND, headers=_NO_STORE)
-    recipient_id = profiles[0]["user_id"]
-
-    try:
-        keys = await asyncio.to_thread(
-            lambda: client.table("account_keys")
-            .select("public_key, previous_public_key")
-            .eq("user_id", recipient_id)
-            .execute()
-        )
-    except Exception as exc:
-        logger.error("share-key lookup failed for user=%s: %s", identity.user_id, db_error(exc))
-        raise HTTPException(status_code=500, detail=_LOOKUP_FAILED, headers=_NO_STORE) from exc
-    rows = keys.data or []
-    public_key = rows[0].get("public_key") if rows else None
-    if not public_key or _decodes_to_low_order_point(public_key):
+    if target is None:
         # Same 404 as every other miss: the caller cannot tell why. The log
         # line names no username and no key material.
         logger.info("share-key lookup by user=%s found no usable key", identity.user_id)
         raise HTTPException(status_code=404, detail=_NOT_FOUND, headers=_NO_STORE)
+    recipient_id, public_key, previous_public_key = target
 
     logger.info("share-key lookup by user=%s served", identity.user_id)
     return JSONResponse(
         status_code=200,
         content={
             "v": 1,
-            "username": profiles[0]["username"],
+            "username": (username or "").strip().lower(),
             "public_key": public_key,
-            "previous_public_key": rows[0].get("previous_public_key"),
+            "previous_public_key": previous_public_key,
         },
         headers=_NO_STORE,
     )

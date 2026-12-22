@@ -119,6 +119,11 @@ def check_share_key_rate_limit(ip: str) -> RateLimitResult:
     return _check_rpc(f"sharekey:{ip}", max_attempts=30, window_secs=60, fail_open=True)
 
 
+def check_grant_rate_limit(ip: str) -> RateLimitResult:
+    """30 share-grant writes per minute per IP. Fail-open."""
+    return _check_rpc(f"grant:{ip}", max_attempts=30, window_secs=60, fail_open=True)
+
+
 def check_oembed_rate_limit(ip: str) -> RateLimitResult:
     """60 oEmbed requests per minute per IP. Fail-open."""
     return _check_rpc(f"oembed:{ip}", max_attempts=60, window_secs=60, fail_open=True)
