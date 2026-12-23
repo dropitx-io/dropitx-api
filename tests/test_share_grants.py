@@ -222,6 +222,45 @@ def test_a_revoked_or_missing_key_recipient_is_a_miss(client, seed):
     assert duplicate.json()["detail"] == {"code": "grant_exists"}
 
 
+def test_two_vaults_may_hold_an_item_with_the_same_id_and_both_grant_it(client, seed):
+    """Item ids are client-made, so two vaults can hold the same id. The
+    active-grant uniqueness is per vault (PR #67 review Low-1): one vault's
+    grant must not block another vault's grant of the same item id to the
+    same recipient, and the 409 must not answer across vaults."""
+    owner = seed.user()
+    act_as(owner)
+    vault = create_vault(client)
+    item_id = put_item(client, vault["id"])
+    recipient, recipient_name = _recipient_with_key(client, seed)
+    act_as(owner)
+    first = grant(client, vault["id"], item_id, recipient_name)
+    assert first.status_code == 201, first.text
+
+    # Another user puts an item with the same id into their own vault and
+    # grants it to the same recipient: both grants stay active.
+    other = seed.user()
+    act_as(other)
+    other_vault = create_vault(client)
+    clone = client.put(
+        f"/api/vaults/{other_vault['id']}/items/{item_id}",  # the same id, another vault
+        files={"file": ("item.dxe", container(), "application/octet-stream")},
+        data={"dek_wrapped": wrapped()},
+        headers=unique_ip(),
+    )
+    assert clone.status_code == 201, clone.text
+    second = grant(client, other_vault["id"], item_id, recipient_name)
+    assert second.status_code == 201, second.text
+    assert uuid.UUID(first.json()["id"]) != uuid.UUID(second.json()["id"])
+
+    # The first grant is untouched: still the only one on its item, active.
+    act_as(owner)
+    listed = client.get(
+        f"/api/vaults/{vault['id']}/items/{item_id}/shares", headers=unique_ip()
+    )
+    assert listed.status_code == 200
+    assert [g["id"] for g in listed.json()["grants"]] == [first.json()["id"]]
+
+
 def test_a_deleted_item_cannot_be_granted(client, seed):
     owner = seed.user()
     act_as(owner)

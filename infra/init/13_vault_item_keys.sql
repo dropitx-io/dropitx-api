@@ -28,4 +28,4 @@ CREATE TABLE IF NOT EXISTS vault_item_keys (
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS vault_item_keys_one_active_per_recipient
-    ON vault_item_keys (item_id, recipient_id) WHERE status = 'active';
+    ON vault_item_keys (vault_id, item_id, recipient_id) WHERE status = 'active';

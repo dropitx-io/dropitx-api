@@ -371,6 +371,11 @@ async def granted_item(grant_id: str, identity: AccountIdentity = Depends(identi
     except Exception as exc:
         logger.error("granted item failed for user=%s: %s", identity.user_id, db_error(exc))
         raise HTTPException(status_code=500, detail={"code": "grant_failed"}, headers=_NO_STORE) from exc
+    # Tombstone ruling (23 Dec 2026): deleting a shared item ends its grants;
+    # restoring the item does not bring them back — the owner grants again.
+    # Enforcement (revoke on delete, hide from the incoming list) ships with
+    # the Low-2 follow-up; until then the rows stay active and this fetch
+    # already answers 404 for a tombstone.
     if not grant_rows or not item_rows or item_rows[0]["deleted"]:
         raise HTTPException(status_code=404, detail=_NOT_FOUND, headers=_NO_STORE)
     blob = bytes(item_rows[0]["blob"])

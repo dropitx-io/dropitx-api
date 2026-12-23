@@ -255,6 +255,14 @@ def test_the_lookup_serves_previous_public_key_as_stored_comparison_only(client,
     assert _decodes_to_low_order_point(body["public_key"]) is False
 
 
+def _fresh_slash_64() -> str:
+    """A made-up IPv6 /64 prefix, different on every call: limiter rows live
+    60 s, so fixed addresses leave the next run of this file with the bucket
+    full (PR #67 review Low-6)."""
+    n = uuid.uuid4().int
+    return f"2001:db8:{n & 0xffff:x}:{(n >> 16) & 0xffff:x}"
+
+
 def test_two_addresses_of_one_ipv6_slash_64_share_one_bucket(client, seed):
     """The lookup limit folds IPv6 to its /64 (the anon-quota rule, PR #66
     review Low-4): a visitor can pick any address of its /64, so 30 lookups
@@ -262,13 +270,14 @@ def test_two_addresses_of_one_ipv6_slash_64_share_one_bucket(client, seed):
     requester = seed.user()
     name = _owner_with_key(client, seed)
     act_as(requester)
-    first = {"cf-connecting-ip": "2001:db8:a0b:12f0::1"}
-    second = {"cf-connecting-ip": "2001:db8:a0b:12f0:9::7"}
+    prefix = _fresh_slash_64()
+    first = {"cf-connecting-ip": f"{prefix}::1"}
+    second = {"cf-connecting-ip": f"{prefix}:9::7"}
     codes = [_lookup(client, name, headers=first).status_code for _ in range(30)]
     assert codes == [200] * 30
     assert _lookup(client, name, headers=first).status_code == 429
     assert _lookup(client, name, headers=second).status_code == 429
-    other = {"cf-connecting-ip": "2001:db8:a0b:12f1::1"}
+    other = {"cf-connecting-ip": f"{_fresh_slash_64()}::1"}
     assert _lookup(client, name, headers=other).status_code == 200
 
 
