@@ -183,6 +183,10 @@ _BILLING_NO_STORE_PATHS = frozenset({"/api/billing/subscriptions", "/api/webhook
 # team key, 429 from the lookup rate limit).
 _SHARE_KEY_NO_STORE_PREFIX = "/api/users/"
 _SHARE_KEY_NO_STORE_SUFFIX = "/share-key"
+# Stage 3 sharing: a grant answer names another user's wrapped key material;
+# no cache holds any of it (the vaults prefix already covers the vault-side
+# grant routes; this covers /api/share-grants/*).
+_GRANT_NO_STORE_PREFIX = "/api/share-grants"
 
 
 def _is_no_store_path(path: str) -> bool:
@@ -196,6 +200,7 @@ def _is_no_store_path(path: str) -> bool:
             path.startswith(_SHARE_KEY_NO_STORE_PREFIX)
             and path.endswith(_SHARE_KEY_NO_STORE_SUFFIX)
         )
+        or path.startswith(_GRANT_NO_STORE_PREFIX)
     )
 
 
