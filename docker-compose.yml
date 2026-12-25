@@ -8,7 +8,7 @@ services:
       POSTGRES_PASSWORD: dropitx_local_dev
       POSTGRES_DB: dropitx
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
       - ./infra/init:/docker-entrypoint-initdb.d:ro
@@ -32,8 +32,8 @@ services:
       # This image turns the web console (port 9001) off by default.
       MINIO_BROWSER: "on"
     ports:
-      - "9000:9000"
-      - "9001:9001"
+      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:9001:9001"
     volumes:
       - miniodata:/bitnami/minio/data
     healthcheck:
@@ -52,7 +52,7 @@ services:
       mc alias set local http://minio:9000 dropitx dropitx_local_dev &&
       mc mb local/html-files --ignore-existing &&
       mc mb local/shares --ignore-existing &&
-      mc anonymous set download local/html-files/public
+      mc anonymous set download local/html-files/public/
       "
 
 volumes:
