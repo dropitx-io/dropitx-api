@@ -81,7 +81,7 @@ jobs:
             mc alias set local http://localhost:9000 dropitx dropitx_local_dev &&
             mc mb local/html-files --ignore-existing &&
             mc mb local/shares --ignore-existing &&
-            mc anonymous set download local/html-files/public'
+            mc anonymous set download local/html-files/public/'
 
       # Known failures on main (repo never had CI; fix and shrink this list):
       # - health/deep route no longer exists in app/main.py (README is stale)
