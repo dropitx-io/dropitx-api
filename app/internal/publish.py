@@ -12,7 +12,7 @@ from fastapi.exceptions import HTTPException
 from pydantic import BaseModel, Field, field_validator
 
 from app.dependencies import User, get_client_ip, get_current_user
-from app.internal.cancelled_upload import upload_with_cancel_rollback
+from app.internal.cancelled_upload import insert_with_cancel_rollback, upload_with_cancel_rollback
 from app.v1.document_helpers import content_gone_410, content_is_gone, guard_content_not_gone, share_gone_now
 from core.extract_text import extract_text_from_html, extract_text_from_markdown
 from core.language_detect import detect_language
@@ -214,8 +214,9 @@ async def publish(
     # same slug: the storage upsert that used to run first overwrote the
     # existing share's page, and the failed insert then deleted that object.
     try:
-        resp = await asyncio.to_thread(
+        resp = await insert_with_cancel_rollback(
             lambda: client.table("shares").insert(share_data).execute(),
+            slug=slug,
         )
         share_row = resp.data[0]
     except Exception as exc:

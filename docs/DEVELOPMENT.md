@@ -215,6 +215,10 @@ Conventions when adding logs:
 - **Need to inspect a request end-to-end?** Every response carries `x-request-id`; grep the JSON logs for that ID to see the full structured request line (method, path, status, duration, client IP).
 - **Endpoint not appearing in `/docs`?** Confirm the new router is `include_router`'d in its surface's `router.py` (and that the surface router is mounted in `app/main.py`), and that the tag is listed in `_tags_metadata` if you want it grouped.
 - **Slow Supabase calls blocking the event loop?** Any blocking call not wrapped in `asyncio.to_thread` will stall all concurrent requests — the bridge convention above is mandatory, not optional.
+- **Old local MinIO volume?** One made before the public rule was `html-files/public/` keeps the wider rule `public*` beside the new one. Run this once; it keeps your data:
+  ```bash
+  docker compose run --rm --entrypoint sh createbuckets -c 'mc alias set local http://minio:9000 dropitx dropitx_local_dev && mc anonymous set none local/html-files/public && mc anonymous set download local/html-files/public/'
+  ```
 
 ## Branch conventions and PR process
 

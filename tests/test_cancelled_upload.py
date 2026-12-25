@@ -31,7 +31,7 @@ from app.dependencies import User
 from app.internal.cli_upload import cli_upload, cli_upload_text
 from app.internal.e2ee import AccountIdentity, create_encrypted_share
 from app.internal.publish import PublishRequest, publish
-from core.db import StorageBucket, StorageRemoveError
+from core.db import QueryBuilder, StorageBucket, StorageRemoveError
 from core.supabase import get_admin_client
 from tests.conftest import seed  # noqa: F401 — fixtures come from conftest
 
@@ -51,9 +51,25 @@ def _fake_request(ip: str) -> Request:
     )
 
 
+class _Gate:
+    """Holds a stubbed call in its thread: `entered` says the call is in there,
+    `set` lets it go on."""
+
+    def __init__(self):
+        self.entered = threading.Event()
+        self._open = threading.Event()
+
+    def set(self):
+        self._open.set()
+
+    def wait(self, timeout):
+        self.entered.set()
+        return self._open.wait(timeout=timeout)
+
+
 def _gate_upload(monkeypatch):
-    """StorageBucket.upload blocks on the event, then stores for real."""
-    gate = threading.Event()
+    """StorageBucket.upload blocks on the gate, then stores for real."""
+    gate = _Gate()
     real_upload = StorageBucket.upload
 
     def blocking_upload(self, path, file, file_options=None):
@@ -66,7 +82,7 @@ def _gate_upload(monkeypatch):
 
 
 def _fail_after_gate_upload(monkeypatch):
-    gate = threading.Event()
+    gate = _Gate()
 
     def failing_upload(self, path, file, file_options=None):
         if not gate.wait(timeout=30):
@@ -77,18 +93,37 @@ def _fail_after_gate_upload(monkeypatch):
     return gate
 
 
+def _gate_insert(monkeypatch):
+    """The shares insert commits, and its answer is held until the gate opens."""
+    gate = _Gate()
+    real_execute = QueryBuilder.execute
+
+    def held_execute(self):
+        result = real_execute(self)
+        if self._op == "insert" and self._table == "shares":
+            if not gate.wait(timeout=30):
+                raise RuntimeError("the gate never opened")
+        return result
+
+    monkeypatch.setattr(QueryBuilder, "execute", held_execute)
+    return gate
+
+
 def _row_for(slug: str):
     rows = get_admin_client().table("shares").select("*").eq("slug", slug).execute().data
     return rows[0] if rows else None
 
 
-async def _wait_for_row(slug: str) -> dict:
-    for _ in range(50):
-        row = _row_for(slug)
-        if row:
-            return row
-        await asyncio.sleep(0.1)
-    raise AssertionError(f"the share row for slug={slug} never appeared")
+async def _row_at_gate(gate: _Gate, slug: str) -> dict:
+    """Wait until the call is held at the gate, then read the row.
+
+    Waiting for the row alone is a race: the row is visible as soon as the
+    insert commits, which can be before the flow has moved on to its upload.
+    """
+    assert await asyncio.to_thread(gate.entered.wait, 10), "the call never reached the gate"
+    row = _row_for(slug)
+    assert row is not None, f"no share row for slug={slug} at the gate"
+    return row
 
 
 def _key_empty(key: str) -> bool:
@@ -160,7 +195,7 @@ async def _cancelled_x1(call, slug: str, gate, caplog) -> dict:
     """Start the call, cancel it while the upload blocks, release, await."""
     caplog.set_level(logging.WARNING, logger=LOG_NAME)
     task = asyncio.create_task(call())
-    row = await _wait_for_row(slug)
+    row = await _row_at_gate(gate, slug)
     task.cancel()
     await asyncio.sleep(0.3)
     assert _row_for(slug) is not None, "the handler stopped waiting for its thread"
@@ -211,7 +246,7 @@ async def test_x2_publish_cancelled_thread_fails_leaves_nothing(client, seed, mo
     gate = _fail_after_gate_upload(monkeypatch)
     caplog.set_level(logging.WARNING, logger=LOG_NAME)
     task = asyncio.create_task(_publish_call(user, slug, "10.42.1.9")())
-    row = await _wait_for_row(slug)
+    row = await _row_at_gate(gate, slug)
     task.cancel()
     gate.set()
     with pytest.raises(asyncio.CancelledError):
@@ -236,7 +271,7 @@ async def test_x3_publish_cancelled_cleanup_failure_keeps_the_row(client, seed, 
     monkeypatch.setattr(StorageBucket, "remove", failing_remove)
     caplog.set_level(logging.ERROR, logger=LOG_NAME)
     task = asyncio.create_task(_publish_call(user, slug, "10.43.1.9")())
-    row = await _wait_for_row(slug)
+    row = await _row_at_gate(gate, slug)
     task.cancel()
     gate.set()
     with pytest.raises(asyncio.CancelledError):
@@ -259,7 +294,7 @@ async def test_x4_publish_second_cancel_keeps_the_row(client, seed, monkeypatch,
     gate = _gate_upload(monkeypatch)
     caplog.set_level(logging.WARNING, logger=LOG_NAME)
     task = asyncio.create_task(_publish_call(user, slug, "10.44.1.9")())
-    row = await _wait_for_row(slug)
+    row = await _row_at_gate(gate, slug)
     task.cancel()
     await asyncio.sleep(0.3)  # the handler now waits for the thread
     task.cancel()  # the second cancel, as at the end of a graceful shutdown
@@ -271,4 +306,86 @@ async def test_x4_publish_second_cancel_keeps_the_row(client, seed, monkeypatch,
     assert "was not awaited" in caplog.text
     # The thread stored the object before failing; clean the pair here.
     get_admin_client().storage.from_("html-files").remove([row["storage_path"]])
+    get_admin_client().table("shares").delete().eq("slug", slug).execute()
+
+
+# ---------------------------------------------------------------------------
+# X5 — cancelled after the insert commits, before its answer is back: the
+# upload never starts and the row goes (per flow)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("flow", ["publish", "cli_text", "cli_file", "e2ee"])
+async def test_x5_cancelled_at_the_insert_leaves_nothing(flow, client, seed, monkeypatch, caplog):
+    slug = f"cx-{uuid.uuid4().hex[:10]}"
+    call = {
+        "publish": lambda: _publish_call(seed.user(), slug, "10.45.1.9"),
+        "cli_text": lambda: _cli_text_call(slug, "10.45.2.9"),
+        "cli_file": lambda: _cli_file_call(slug, "10.45.3.9"),
+        "e2ee": lambda: _e2ee_call(seed.user(), slug, "10.45.4.9"),
+    }[flow]()
+    uploads = []
+    monkeypatch.setattr(StorageBucket, "upload", lambda self, path, *a, **k: uploads.append(path))
+    gate = _gate_insert(monkeypatch)
+    caplog.set_level(logging.WARNING, logger=LOG_NAME)
+    task = asyncio.create_task(call())
+    await _row_at_gate(gate, slug)
+    task.cancel()
+    gate.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert _row_for(slug) is None, "a share row with no file was left behind"
+    assert uploads == []
+    assert slug in caplog.text
+
+
+# ---------------------------------------------------------------------------
+# X6 — a second cancel at the insert: the row still goes (publish)
+# ---------------------------------------------------------------------------
+
+async def test_x6_second_cancel_at_the_insert_still_removes_the_row(client, seed, monkeypatch):
+    slug = f"cx-{uuid.uuid4().hex[:10]}"
+    call = _publish_call(seed.user(), slug, "10.46.1.9")
+    gate = _gate_insert(monkeypatch)
+    task = asyncio.create_task(call())
+    await _row_at_gate(gate, slug)
+    task.cancel()
+    await asyncio.sleep(0.1)  # the handler now waits for the insert
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    gate.set()
+    for _ in range(50):
+        if _row_for(slug) is None:
+            break
+        await asyncio.sleep(0.1)
+    assert _row_for(slug) is None, "a share row with no file was left behind"
+
+
+# ---------------------------------------------------------------------------
+# X7 — cancelled at the insert and the delete fails: the row is kept and the
+# log names it (publish)
+# ---------------------------------------------------------------------------
+
+async def test_x7_cancelled_at_the_insert_failed_delete_is_logged(client, seed, monkeypatch, caplog):
+    slug = f"cx-{uuid.uuid4().hex[:10]}"
+    call = _publish_call(seed.user(), slug, "10.47.1.9")
+    gate = _gate_insert(monkeypatch)
+    held_execute = QueryBuilder.execute
+
+    def failing_delete(self):
+        if self._op == "delete" and self._table == "shares":
+            raise RuntimeError("simulated database failure")
+        return held_execute(self)
+
+    monkeypatch.setattr(QueryBuilder, "execute", failing_delete)
+    caplog.set_level(logging.ERROR, logger=LOG_NAME)
+    task = asyncio.create_task(call())
+    await _row_at_gate(gate, slug)
+    task.cancel()
+    gate.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert _row_for(slug) is not None
+    assert slug in caplog.text
+    monkeypatch.undo()
     get_admin_client().table("shares").delete().eq("slug", slug).execute()
