@@ -162,7 +162,7 @@ class TestShareMeta:
         listed = body["group_files"][1]
         assert set(listed) == {
             "slug", "filename", "mime_type", "file_size", "download_count", "max_downloads",
-            "has_password", "burn_after_reading", "one_time_download",
+            "has_password", "is_private", "burn_after_reading", "one_time_download",
         }
         assert listed["file_size"] == 20 and listed["max_downloads"] == 3
         assert not SECRET_KEYS & set(walk_keys(body))
