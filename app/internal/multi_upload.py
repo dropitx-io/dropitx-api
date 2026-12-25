@@ -11,6 +11,7 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, Uplo
 from pydantic import BaseModel
 
 from app.dependencies import User, get_client_ip, get_optional_user
+from app.internal.cancelled_upload import remove_own_share_rows
 from app.public._share_auth import require_share_visible
 from core.anon_quota import anon_quota_exceeded, claim_anon_quota, refund_anon_quota
 from core.config import settings
@@ -144,6 +145,7 @@ async def multi_upload(
 
     uploaded_paths: list[str] = []
     file_records: list[dict] = []
+    share_rows: list[dict] = []  # the share row, once its insert is tried
     combined_text = ""
 
     try:
@@ -209,6 +211,7 @@ async def multi_upload(
                 datetime.now(timezone.utc) + timedelta(days=settings.anon_share_expiry_days)
             ).isoformat()
 
+        share_rows.append(share_row)
         await asyncio.to_thread(
             lambda: client.table("shares").insert(share_row).execute(),
         )
@@ -242,16 +245,11 @@ async def multi_upload(
                 )
 
     except HTTPException:
-        # Cleanup uploaded files on failure
-        for path in uploaded_paths:
-            await _cleanup_storage(path)
-        await asyncio.to_thread(refund_anon_quota, ip, quota_claimed)
+        await _undo_upload(share_rows, uploaded_paths, ip, quota_claimed)
         raise
     except Exception as exc:
         logger.error("Multi-upload failed for slug=%s: %s", slug, db_error(exc))
-        for path in uploaded_paths:
-            await _cleanup_storage(path)
-        await asyncio.to_thread(refund_anon_quota, ip, quota_claimed)
+        await _undo_upload(share_rows, uploaded_paths, ip, quota_claimed)
         raise HTTPException(status_code=500, detail="Failed to upload files") from exc
 
     return MultiFileResponse(
@@ -341,6 +339,18 @@ def _resolve_content_type(file: UploadFile) -> str | None:
             if fname.endswith(ext):
                 return mapped_ct
     return None
+
+
+async def _undo_upload(
+    share_rows: list[dict], uploaded_paths: list[str], ip: str, quota_claimed: int | None
+) -> None:
+    """Undo a failed upload: the share row (its share_files go with it), then
+    the files. A row that cannot be removed keeps its files and their quota."""
+    if await remove_own_share_rows(share_rows):
+        return
+    for path in uploaded_paths:
+        await _cleanup_storage(path)
+    await asyncio.to_thread(refund_anon_quota, ip, quota_claimed)
 
 
 async def _cleanup_storage(storage_path: str) -> None:

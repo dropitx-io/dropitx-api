@@ -29,6 +29,7 @@ from fastapi.datastructures import UploadFile
 from starlette.requests import Request
 
 from app.dependencies import User
+from app.internal.cancelled_upload import insert_with_cancel_rollback
 from app.internal.cli_upload import cli_upload, cli_upload_text
 from app.internal.e2ee import AccountIdentity, create_encrypted_share
 from app.internal.publish import PublishRequest, publish
@@ -466,3 +467,47 @@ async def test_x9_cancelled_at_a_taken_slug_keeps_the_other_share(client, seed, 
         await task
     assert _row_for(slug) == row
     get_admin_client().table("shares").delete().eq("slug", slug).execute()
+
+
+# ---------------------------------------------------------------------------
+# X10 — cancelled at an insert that failed for another reason than a taken
+# slug, while another share holds the slug: only the delete token tells the
+# two apart, and the other share stays (publish)
+# ---------------------------------------------------------------------------
+
+async def test_x10_the_undo_never_removes_another_share(client, seed, monkeypatch):
+    slug = f"cx-{uuid.uuid4().hex[:10]}"
+    gate = _Gate()
+    real_execute = QueryBuilder.execute
+
+    def other_share_then_failure(self):
+        if self._op == "insert" and self._table == "shares" and self._payload.get("storage_path") != "other":
+            get_admin_client().table("shares").insert(
+                {"slug": slug, "storage_path": "other", "delete_token": secrets.token_hex(16)}
+            ).execute()
+            gate.wait(timeout=30)
+            raise ConnectionError("simulated failure, not a taken slug")
+        return real_execute(self)
+
+    call = _publish_call(seed.user(), slug, _ip())
+    monkeypatch.setattr(QueryBuilder, "execute", other_share_then_failure)
+    task = asyncio.create_task(call())
+    row = await _row_at_gate(gate, slug)
+    task.cancel()
+    gate.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert _row_for(slug) == row, "the undo removed another request's share"
+    get_admin_client().table("shares").delete().eq("slug", slug).execute()
+
+
+# ---------------------------------------------------------------------------
+# X11 — a row without its own delete token is refused before the insert
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("row", [{"delete_token": ""}, {"delete_token": None}, {}], ids=["empty", "none", "missing"])
+async def test_x11_a_row_without_a_delete_token_is_refused(row):
+    calls = []
+    with pytest.raises(ValueError, match="delete_token"):
+        await insert_with_cancel_rollback(lambda: calls.append(1), row={"slug": "cx-no-token", **row})
+    assert calls == []
