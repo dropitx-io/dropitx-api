@@ -38,6 +38,8 @@ uvicorn app.main:app --reload
 
 Server starts at `http://localhost:8000`. Interactive docs at `/docs`.
 
+On a Mac, the local Docker runtime is Kiri: run `docker context use kiri`, then `docker compose up -d` for Postgres and MinIO.
+
 ## Configuration
 
 Create `.env` in the project root:
