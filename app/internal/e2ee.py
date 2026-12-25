@@ -32,7 +32,7 @@ from app.dependencies import (
     get_client_ip,
     get_optional_user,
 )
-from app.internal.cancelled_upload import upload_with_cancel_rollback
+from app.internal.cancelled_upload import insert_with_cancel_rollback, upload_with_cancel_rollback
 from app.internal.storage import ensure_storage_capacity
 from app.v1.document_helpers import content_gone_410, content_is_gone, guard_content_not_gone, share_gone_now
 from core.nanoid import generate_delete_token, generate_slug
@@ -573,8 +573,9 @@ async def create_encrypted_share(
     # have — upsert before insert was the review's N5). If the insert fails,
     # nothing was uploaded and there is nothing to clean up.
     try:
-        created = await asyncio.to_thread(
-            lambda: client.table("shares").insert(row).execute()
+        created = await insert_with_cancel_rollback(
+            lambda: client.table("shares").insert(row).execute(),
+            row=row,
         )
     except Exception as exc:
         if getattr(exc, "sqlstate", None) == "23505":  # unique_violation: slug taken

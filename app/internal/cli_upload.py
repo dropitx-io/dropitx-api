@@ -19,7 +19,7 @@ from fastapi.exceptions import HTTPException
 from fastapi.responses import JSONResponse
 
 from app.dependencies import ApiKeyAuth, User, ensure_scope, get_client_ip, get_optional_user
-from app.internal.cancelled_upload import upload_with_cancel_rollback
+from app.internal.cancelled_upload import insert_with_cancel_rollback, upload_with_cancel_rollback
 from core.config import settings
 from core.extract_text import extract_text_from_html, extract_text_from_markdown
 from core.nanoid import generate_delete_token, generate_slug
@@ -319,8 +319,9 @@ async def cli_upload(
     # existing share's file, and the failed insert then deleted that object.
     # Two racing requests are decided by this same insert.
     try:
-        resp = await asyncio.to_thread(
+        resp = await insert_with_cancel_rollback(
             lambda: client.table("shares").insert(row_data).execute(),
+            row=row_data,
         )
         share_row = resp.data[0]
     except Exception as exc:
@@ -508,8 +509,9 @@ async def cli_upload_text(
     # existing share's file, and the failed insert then deleted that object.
     # Two racing requests are decided by this same insert.
     try:
-        resp = await asyncio.to_thread(
+        resp = await insert_with_cancel_rollback(
             lambda: client.table("shares").insert(row_data).execute(),
+            row=row_data,
         )
         share_row = resp.data[0]
     except Exception as exc:
