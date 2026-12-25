@@ -10,6 +10,7 @@ from fastapi.exceptions import HTTPException
 from pydantic import BaseModel
 
 from app.dependencies import User, get_client_ip, get_optional_user
+from app.internal.cancelled_upload import remove_own_share_rows
 from core.anon_quota import anon_quota_exceeded, claim_anon_quota, refund_anon_quota
 from core.config import settings
 from core.extract_text import extract_text_from_html, extract_text_from_markdown
@@ -462,6 +463,7 @@ async def upload_batch(
     # Upload each file
     uploaded_files: list[dict] = []
     uploaded_paths: list[str] = []
+    share_rows: list[dict] = []  # every row whose insert is tried
 
     # Pass 2: read and upload one file at a time.
     for file, content_type in prepared:
@@ -480,8 +482,9 @@ async def upload_batch(
             )
         except Exception as exc:
             logger.error("Storage upload failed for slug=%s: %s", slug, exc)
-            await _cleanup_batch(uploaded_paths, group_slug, client)
-            await asyncio.to_thread(refund_anon_quota, ip, quota_claimed)
+            kept_bytes = await _cleanup_batch(share_rows, uploaded_paths, group_slug, client)
+            if quota_claimed is not None:
+                await asyncio.to_thread(refund_anon_quota, ip, quota_claimed - kept_bytes)
             raise HTTPException(status_code=500, detail=f"Failed to upload {file.filename}") from exc
 
         uploaded_paths.append(storage_path)
@@ -518,14 +521,16 @@ async def upload_batch(
         if password:
             row_data["password_hash"] = hash_password(password)
 
+        share_rows.append(row_data)
         try:
             await asyncio.to_thread(
                 lambda rd=row_data: client.table("shares").insert(rd).execute(),
             )
         except Exception as exc:
             logger.error("DB insert failed for slug=%s: %s", slug, db_error(exc))
-            await _cleanup_batch(uploaded_paths, group_slug, client)
-            await asyncio.to_thread(refund_anon_quota, ip, quota_claimed)
+            kept_bytes = await _cleanup_batch(share_rows, uploaded_paths, group_slug, client)
+            if quota_claimed is not None:
+                await asyncio.to_thread(refund_anon_quota, ip, quota_claimed - kept_bytes)
             raise HTTPException(status_code=500, detail=f"Failed to save {file.filename}") from exc
 
         # Generate thumbnail for images (fire-and-forget); thumbnails are public
@@ -600,18 +605,28 @@ async def _cleanup_storage(storage_path: str) -> None:
         )
 
 
-async def _cleanup_batch(uploaded_paths: list[str], group_slug: str, client) -> None:
-    """Compensating transaction for batch upload failures (A1)."""
-    if uploaded_paths:
+async def _cleanup_batch(
+    share_rows: list[dict], uploaded_paths: list[str], group_slug: str, client
+) -> int:
+    """Compensating transaction for batch upload failures (A1): the share rows,
+    then the files, then the group. A row that cannot be removed keeps its file
+    and the group; the answer is the bytes that stay stored for such rows."""
+    kept = await remove_own_share_rows(share_rows)
+    kept_paths = {row["storage_path"] for row in kept}
+    paths = [path for path in uploaded_paths if path not in kept_paths]
+    if paths:
         try:
             await asyncio.to_thread(
-                lambda: client.storage.from_("html-files").remove(uploaded_paths),
+                lambda: client.storage.from_("html-files").remove(paths),
             )
         except Exception:
-            logger.warning("Failed to cleanup batch storage paths=%s", uploaded_paths, exc_info=True)
+            logger.warning("Failed to cleanup batch storage paths=%s", paths, exc_info=True)
+    if kept:
+        return sum(row["file_size"] for row in kept)
     try:
         await asyncio.to_thread(
             lambda: client.table("share_groups").delete().eq("slug", group_slug).execute(),
         )
     except Exception:
         logger.warning("Failed to cleanup share_group slug=%s", group_slug, exc_info=True)
+    return 0
