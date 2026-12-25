@@ -216,7 +216,7 @@ async def publish(
     try:
         resp = await insert_with_cancel_rollback(
             lambda: client.table("shares").insert(share_data).execute(),
-            slug=slug,
+            row=share_data,
         )
         share_row = resp.data[0]
     except Exception as exc:

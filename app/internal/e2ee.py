@@ -575,7 +575,7 @@ async def create_encrypted_share(
     try:
         created = await insert_with_cancel_rollback(
             lambda: client.table("shares").insert(row).execute(),
-            slug=slug,
+            row=row,
         )
     except Exception as exc:
         if getattr(exc, "sqlstate", None) == "23505":  # unique_violation: slug taken

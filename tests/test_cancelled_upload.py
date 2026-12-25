@@ -20,6 +20,7 @@ import asyncio
 import base64
 import io
 import logging
+import secrets
 import threading
 import uuid
 
@@ -36,6 +37,12 @@ from core.supabase import get_admin_client
 from tests.conftest import seed  # noqa: F401 — fixtures come from conftest
 
 LOG_NAME = "app.internal.cancelled_upload"
+
+
+def _ip() -> str:
+    """A fresh address per call: a fixed one meets the upload limit when the
+    tests are repeated on the same database."""
+    return f"10.{secrets.randbelow(256)}.{secrets.randbelow(256)}.{secrets.randbelow(256)}"
 
 
 def _fake_request(ip: str) -> Request:
@@ -215,25 +222,25 @@ async def _cancelled_x1(call, slug: str, gate, caplog) -> dict:
 async def test_x1_publish_cancelled_leaves_nothing(client, seed, monkeypatch, caplog):
     gate = _gate_upload(monkeypatch)
     slug = f"cx-{uuid.uuid4().hex[:10]}"
-    await _cancelled_x1(_publish_call(seed.user(), slug, "10.41.1.9"), slug, gate, caplog)
+    await _cancelled_x1(_publish_call(seed.user(), slug, _ip()), slug, gate, caplog)
 
 
 async def test_x1_cli_text_cancelled_leaves_nothing(client, seed, monkeypatch, caplog):
     gate = _gate_upload(monkeypatch)
     slug = f"cx-{uuid.uuid4().hex[:10]}"
-    await _cancelled_x1(_cli_text_call(slug, "10.41.2.9"), slug, gate, caplog)
+    await _cancelled_x1(_cli_text_call(slug, _ip()), slug, gate, caplog)
 
 
 async def test_x1_cli_file_cancelled_leaves_nothing(client, seed, monkeypatch, caplog):
     gate = _gate_upload(monkeypatch)
     slug = f"cx-{uuid.uuid4().hex[:10]}"
-    await _cancelled_x1(_cli_file_call(slug, "10.41.3.9"), slug, gate, caplog)
+    await _cancelled_x1(_cli_file_call(slug, _ip()), slug, gate, caplog)
 
 
 async def test_x1_e2ee_cancelled_leaves_nothing(client, seed, monkeypatch, caplog):
     gate = _gate_upload(monkeypatch)
     slug = f"cx-{uuid.uuid4().hex[:10]}"
-    await _cancelled_x1(_e2ee_call(seed.user(), slug, "10.41.4.9"), slug, gate, caplog)
+    await _cancelled_x1(_e2ee_call(seed.user(), slug, _ip()), slug, gate, caplog)
 
 
 # ---------------------------------------------------------------------------
@@ -245,7 +252,7 @@ async def test_x2_publish_cancelled_thread_fails_leaves_nothing(client, seed, mo
     slug = f"cx-{uuid.uuid4().hex[:10]}"
     gate = _fail_after_gate_upload(monkeypatch)
     caplog.set_level(logging.WARNING, logger=LOG_NAME)
-    task = asyncio.create_task(_publish_call(user, slug, "10.42.1.9")())
+    task = asyncio.create_task(_publish_call(user, slug, _ip())())
     row = await _row_at_gate(gate, slug)
     task.cancel()
     gate.set()
@@ -270,7 +277,7 @@ async def test_x3_publish_cancelled_cleanup_failure_keeps_the_row(client, seed, 
 
     monkeypatch.setattr(StorageBucket, "remove", failing_remove)
     caplog.set_level(logging.ERROR, logger=LOG_NAME)
-    task = asyncio.create_task(_publish_call(user, slug, "10.43.1.9")())
+    task = asyncio.create_task(_publish_call(user, slug, _ip())())
     row = await _row_at_gate(gate, slug)
     task.cancel()
     gate.set()
@@ -293,7 +300,7 @@ async def test_x4_publish_second_cancel_keeps_the_row(client, seed, monkeypatch,
     slug = f"cx-{uuid.uuid4().hex[:10]}"
     gate = _gate_upload(monkeypatch)
     caplog.set_level(logging.WARNING, logger=LOG_NAME)
-    task = asyncio.create_task(_publish_call(user, slug, "10.44.1.9")())
+    task = asyncio.create_task(_publish_call(user, slug, _ip())())
     row = await _row_at_gate(gate, slug)
     task.cancel()
     await asyncio.sleep(0.3)  # the handler now waits for the thread
@@ -318,10 +325,10 @@ async def test_x4_publish_second_cancel_keeps_the_row(client, seed, monkeypatch,
 async def test_x5_cancelled_at_the_insert_leaves_nothing(flow, client, seed, monkeypatch, caplog):
     slug = f"cx-{uuid.uuid4().hex[:10]}"
     call = {
-        "publish": lambda: _publish_call(seed.user(), slug, "10.45.1.9"),
-        "cli_text": lambda: _cli_text_call(slug, "10.45.2.9"),
-        "cli_file": lambda: _cli_file_call(slug, "10.45.3.9"),
-        "e2ee": lambda: _e2ee_call(seed.user(), slug, "10.45.4.9"),
+        "publish": lambda: _publish_call(seed.user(), slug, _ip()),
+        "cli_text": lambda: _cli_text_call(slug, _ip()),
+        "cli_file": lambda: _cli_file_call(slug, _ip()),
+        "e2ee": lambda: _e2ee_call(seed.user(), slug, _ip()),
     }[flow]()
     uploads = []
     monkeypatch.setattr(StorageBucket, "upload", lambda self, path, *a, **k: uploads.append(path))
@@ -344,7 +351,7 @@ async def test_x5_cancelled_at_the_insert_leaves_nothing(flow, client, seed, mon
 
 async def test_x6_second_cancel_at_the_insert_still_removes_the_row(client, seed, monkeypatch):
     slug = f"cx-{uuid.uuid4().hex[:10]}"
-    call = _publish_call(seed.user(), slug, "10.46.1.9")
+    call = _publish_call(seed.user(), slug, _ip())
     gate = _gate_insert(monkeypatch)
     task = asyncio.create_task(call())
     await _row_at_gate(gate, slug)
@@ -368,7 +375,7 @@ async def test_x6_second_cancel_at_the_insert_still_removes_the_row(client, seed
 
 async def test_x7_cancelled_at_the_insert_failed_delete_is_logged(client, seed, monkeypatch, caplog):
     slug = f"cx-{uuid.uuid4().hex[:10]}"
-    call = _publish_call(seed.user(), slug, "10.47.1.9")
+    call = _publish_call(seed.user(), slug, _ip())
     gate = _gate_insert(monkeypatch)
     held_execute = QueryBuilder.execute
 
@@ -388,4 +395,74 @@ async def test_x7_cancelled_at_the_insert_failed_delete_is_logged(client, seed, 
     assert _row_for(slug) is not None
     assert slug in caplog.text
     monkeypatch.undo()
+    get_admin_client().table("shares").delete().eq("slug", slug).execute()
+
+
+# ---------------------------------------------------------------------------
+# X8 — cancelled at the insert, and the insert itself fails: the failure is
+# logged and no row stays, also when it had committed (per flow)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("committed", [True, False], ids=["committed", "not_committed"])
+@pytest.mark.parametrize("flow", ["publish", "cli_text", "cli_file", "e2ee"])
+async def test_x8_cancelled_at_a_failing_insert(flow, committed, client, seed, monkeypatch, caplog):
+    slug = f"cx-{uuid.uuid4().hex[:10]}"
+    call = {
+        "publish": lambda: _publish_call(seed.user(), slug, _ip()),
+        "cli_text": lambda: _cli_text_call(slug, _ip()),
+        "cli_file": lambda: _cli_file_call(slug, _ip()),
+        "e2ee": lambda: _e2ee_call(seed.user(), slug, _ip()),
+    }[flow]()
+    gate = _Gate()
+    real_execute = QueryBuilder.execute
+
+    def lost_answer(self):
+        if self._op != "insert" or self._table != "shares":
+            return real_execute(self)
+        if committed:
+            real_execute(self)
+        gate.wait(timeout=30)
+        raise ConnectionError("simulated lost answer")
+
+    monkeypatch.setattr(QueryBuilder, "execute", lost_answer)
+    caplog.set_level(logging.WARNING, logger=LOG_NAME)
+    task = asyncio.create_task(call())
+    assert await asyncio.to_thread(gate.entered.wait, 10), "the call never reached the gate"
+    assert (_row_for(slug) is not None) is committed
+    task.cancel()
+    gate.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert _row_for(slug) is None, "a share row with no file was left behind"
+    assert "ConnectionError" in caplog.text and slug in caplog.text
+    assert ("Removed share" in caplog.text) is committed
+
+
+# ---------------------------------------------------------------------------
+# X9 — cancelled while the insert finds the slug taken: the other share, which
+# holds the slug, is not touched (publish)
+# ---------------------------------------------------------------------------
+
+async def test_x9_cancelled_at_a_taken_slug_keeps_the_other_share(client, seed, monkeypatch):
+    slug = f"cx-{uuid.uuid4().hex[:10]}"
+    gate = _Gate()
+    real_execute = QueryBuilder.execute
+    other = {}
+
+    def lose_the_race(self):
+        if self._op == "insert" and self._table == "shares" and not other:
+            other.update(slug=slug, storage_path=f"other/{slug}", delete_token=secrets.token_hex(16))
+            get_admin_client().table("shares").insert(dict(other)).execute()
+            gate.wait(timeout=30)
+        return real_execute(self)
+
+    call = _publish_call(seed.user(), slug, _ip())
+    monkeypatch.setattr(QueryBuilder, "execute", lose_the_race)
+    task = asyncio.create_task(call())
+    row = await _row_at_gate(gate, slug)
+    task.cancel()
+    gate.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert _row_for(slug) == row
     get_admin_client().table("shares").delete().eq("slug", slug).execute()

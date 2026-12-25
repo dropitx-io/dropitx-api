@@ -24,6 +24,7 @@ from __future__ import annotations
 import asyncio
 import logging
 
+from core.db import db_error
 from core.supabase import get_admin_client
 
 logger = logging.getLogger(__name__)
@@ -42,33 +43,47 @@ def _retrieve_outcome(fut: asyncio.Future) -> None:
 _undo_tasks: set[asyncio.Task] = set()
 
 
-async def _undo_insert(fut: asyncio.Future, slug: str) -> None:
-    """Wait for a cancelled caller's insert and remove the row it made."""
+async def _undo_insert(fut: asyncio.Future, row: dict) -> None:
+    """Wait for a cancelled caller's insert and remove the row it made.
+
+    The row is found by its slug and its own ``delete_token``, not by the
+    insert's answer: an insert can commit and still fail here when its answer
+    is lost, and the token never matches another request's share.
+    """
+    slug = row["slug"]
     try:
-        resp = await fut
-    except Exception:
-        return  # the insert failed: there is no row
+        await fut
+    except Exception as exc:
+        if getattr(exc, "sqlstate", None) == "23505":  # unique_violation: slug taken, no row
+            return
+        logger.error("Insert of share slug=%s failed after its request was cancelled: %s", slug, db_error(exc))
     try:
-        row_id = resp.data[0]["id"]
-        await asyncio.to_thread(
-            lambda: get_admin_client().table("shares").delete().eq("id", row_id).execute(),
+        removed = await asyncio.to_thread(
+            lambda: get_admin_client()
+            .table("shares")
+            .delete()
+            .eq("slug", slug)
+            .eq("delete_token", row["delete_token"])
+            .execute(),
         )
     except Exception as exc:
         logger.error(
             "Insert of share slug=%s was cancelled and the row could not be"
-            " deleted (%s); the row is kept.",
+            " deleted (%s); a row may be kept.",
             slug,
-            type(exc).__name__,
+            db_error(exc),
         )
         return
-    logger.warning("Removed share slug=%s, cancelled before its upload.", slug)
+    if removed.data:
+        logger.warning("Removed share slug=%s, cancelled before its upload.", slug)
 
 
-async def insert_with_cancel_rollback(insert_call, *, slug: str):
+async def insert_with_cancel_rollback(insert_call, *, row: dict):
     """Run `insert_call` in a thread; on a cancelled caller, leave no row.
 
-    ``insert_call`` is a zero-argument callable (the site's shares insert);
-    its answer is returned and its ``Exception`` moves on to the site. On a
+    ``insert_call`` is a zero-argument callable (the site's shares insert) and
+    ``row`` is what it inserts, with its slug and fresh ``delete_token``; the
+    answer is returned and its ``Exception`` moves on to the site. On a
     ``CancelledError`` the row is removed in a task of its own, so a second
     cancel ends the wait here but not the removal.
     """
@@ -76,7 +91,7 @@ async def insert_with_cancel_rollback(insert_call, *, slug: str):
     try:
         return await asyncio.shield(fut)
     except asyncio.CancelledError:
-        undo = asyncio.create_task(_undo_insert(fut, slug))
+        undo = asyncio.create_task(_undo_insert(fut, row))
         _undo_tasks.add(undo)
         undo.add_done_callback(_undo_tasks.discard)
         await asyncio.shield(undo)

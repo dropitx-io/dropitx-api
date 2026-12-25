@@ -321,7 +321,7 @@ async def cli_upload(
     try:
         resp = await insert_with_cancel_rollback(
             lambda: client.table("shares").insert(row_data).execute(),
-            slug=slug,
+            row=row_data,
         )
         share_row = resp.data[0]
     except Exception as exc:
@@ -511,7 +511,7 @@ async def cli_upload_text(
     try:
         resp = await insert_with_cancel_rollback(
             lambda: client.table("shares").insert(row_data).execute(),
-            slug=slug,
+            row=row_data,
         )
         share_row = resp.data[0]
     except Exception as exc:
