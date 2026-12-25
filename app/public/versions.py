@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-import base64
 import logging
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
 
 from app.dependencies import User, get_current_user
+from app.internal.stored_file import content_json_response, spool
 from app.v1.document_helpers import (
     content_gone_410,
     content_is_gone,
@@ -785,20 +785,18 @@ async def get_version_content(
         raise HTTPException(status_code=404, detail="Version has no stored container")
 
     try:
-        raw = await asyncio.to_thread(
-            lambda: client.storage.from_(_BUCKET).download(storage_path)
-        )
+        stored = await asyncio.to_thread(spool, client.storage.from_(_BUCKET), storage_path)
     except Exception as exc:
         logger.error("Version content download failed for %s v%d: %s", slug, version_num, exc)
         raise HTTPException(status_code=500, detail="Failed to fetch version content") from exc
 
-    content = base64.b64encode(raw if isinstance(raw, bytes) else str(raw).encode()).decode("ascii")
-    return VersionContentResponse(
+    payload = VersionContentResponse(
         slug=slug,
         version_num=version_num,
-        content=content,
+        content="",
         encoding="base64",
         encrypted=True,
         enc_version=version.get("enc_version"),
         dek_wrapped_owner=version.get("dek_wrapped_owner"),
-    )
+    ).model_dump()
+    return await asyncio.to_thread(content_json_response, payload, stored, encoding="base64")

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import codecs
+import contextlib
 import logging
 import re
 from datetime import datetime, timezone
@@ -10,6 +12,7 @@ from datetime import datetime, timezone
 from fastapi import HTTPException
 
 from app.dependencies import ApiKeyAuth
+from app.internal.stored_file import CHUNK
 from models.share import Author
 from app.public._share_auth import role_allows, viewer_access
 from core.extract_text import extract_text_from_html, extract_text_from_markdown
@@ -163,22 +166,31 @@ async def fetch_content(client, row: dict, *, binary_as_empty: bool = False) -> 
     """
     storage_path = row["storage_path"]
     try:
-        resp = await asyncio.to_thread(
-            lambda: client.storage.from_(bucket_for(row)).download(storage_path),
-        )
-    except Exception as exc:
-        logger.error("Content download failed for %s: %s", storage_path, exc)
-        raise HTTPException(status_code=500, detail="Failed to fetch document content") from exc
-    if not isinstance(resp, bytes):
-        return str(resp)
-    try:
-        return resp.decode("utf-8")
+        return await asyncio.to_thread(_read_text, client.storage.from_(bucket_for(row)), storage_path)
     except UnicodeDecodeError as exc:
         if binary_as_empty:
             logger.warning("Content of %s is not UTF-8 text; returning it without content", storage_path)
             return ""
         logger.error("Content download failed for %s: %s", storage_path, exc)
         raise HTTPException(status_code=500, detail="Failed to fetch document content") from exc
+    except Exception as exc:
+        logger.error("Content download failed for %s: %s", storage_path, exc)
+        raise HTTPException(status_code=500, detail="Failed to fetch document content") from exc
+
+
+def _read_text(store, path: str) -> str:
+    """The stored object as UTF-8 text, giving up at the first chunk that is not.
+
+    A document list reads every share of an account, uploads included, so a
+    500 MB video must cost one chunk, not itself. Blocking.
+    """
+    decoder = codecs.getincrementaldecoder("utf-8")()
+    parts = []
+    with contextlib.closing(store.iter_chunks(path, CHUNK)) as chunks:
+        for chunk in chunks:
+            parts.append(decoder.decode(chunk))
+    parts.append(decoder.decode(b"", final=True))
+    return "".join(parts)
 
 
 async def fetch_listing_content(client, row: dict) -> str:

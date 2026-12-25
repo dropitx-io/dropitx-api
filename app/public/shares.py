@@ -3,11 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-import base64
-import io
 import logging
+import re
 from datetime import datetime, timezone
-from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
@@ -21,8 +19,10 @@ from app.public._share_auth import (
     require_share_accessible,
     viewer_access,
 )
+from app.internal.stored_file import CHUNK, content_json_response, file_size, iter_file, spool
 from core.content_disposition import content_disposition
 from core.rate_limit import (
+    check_media_read_rate_limit,
     check_password_rate_limit,
     check_public_read_rate_limit,
     check_share_meta_rate_limit,
@@ -37,14 +37,6 @@ from models.share import GroupFile, ShareMeta
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
-
-
-def _decode_stored_content(resp: bytes | str) -> tuple[str, Literal["utf8", "base64"]]:
-    raw = resp if isinstance(resp, bytes) else str(resp).encode("utf-8")
-    try:
-        return raw.decode("utf-8"), "utf8"
-    except UnicodeDecodeError:
-        return base64.b64encode(raw).decode("ascii"), "base64"
 
 
 # ---------------------------------------------------------------------------
@@ -393,11 +385,9 @@ async def get_share_content(
     source = row.get("source", "")
     bucket = "html-files" if source in ("upload", "editor") else "shares"
 
+    # Spooled whole before the consume below can remove the object.
     try:
-        resp = await asyncio.to_thread(
-            lambda: client.storage.from_(bucket).download(storage_path),
-        )
-        content, encoding = _decode_stored_content(resp)
+        stored = await asyncio.to_thread(spool, client.storage.from_(bucket), storage_path)
     except Exception as exc:
         logger.error("Content download failed for %s: %s", storage_path, exc)
         raise HTTPException(status_code=500, detail="Failed to fetch content") from exc
@@ -407,12 +397,11 @@ async def get_share_content(
 
     await _consume_share(row)
 
-    return ShareContentResponse(
+    payload = ShareContentResponse(
         slug=row["slug"],
         filename=row.get("filename"),
         title=row.get("title"),
-        content=content,
-        encoding=encoding,
+        content="",
         encrypted=row.get("encrypted", False),
         encryption_iv=row.get("encryption_iv"),
         encryption_salt=row.get("encryption_salt"),
@@ -424,6 +413,7 @@ async def get_share_content(
         password_protected=bool(row.get("password_hash")),
         language=row.get("language"),
     ).model_dump()
+    return await asyncio.to_thread(content_json_response, payload, stored)
 
 
 # ---------------------------------------------------------------------------
@@ -694,25 +684,21 @@ async def unlock_share(
     source = row.get("source", "")
     bucket = "html-files" if source in ("upload", "editor") else "shares"
 
+    stored = None
     try:
-        resp = await asyncio.to_thread(
-            lambda: client.storage.from_(bucket).download(storage_path),
-        )
-        content, encoding = _decode_stored_content(resp)
+        stored = await asyncio.to_thread(spool, client.storage.from_(bucket), storage_path)
     except Exception as exc:
         logger.error("Content download failed for %s: %s", storage_path, exc)
-        content = ""
-        encoding = "utf8"
 
     # Increment view count
     asyncio.create_task(_increment_view_count(row["id"]))
 
     await _consume_share(row)
 
-    return {
+    payload = {
         "detail": "Unlocked",
-        "content": content,
-        "encoding": encoding,
+        "content": "",
+        "encoding": "utf8",
         "slug": row["slug"],
         "filename": row.get("filename"),
         "title": row.get("title"),
@@ -724,6 +710,9 @@ async def unlock_share(
         "burn_after_reading": row.get("burn_after_reading", False),
         "burned": row.get("burned", False),
     }
+    if stored is None:
+        return payload
+    return await asyncio.to_thread(content_json_response, payload, stored)
 
 
 # ---------------------------------------------------------------------------
@@ -807,11 +796,16 @@ async def download_share(
     source = row.get("source", "")
     bucket = "html-files" if source in ("upload", "editor") else "shares"
 
+    store = client.storage.from_(bucket)
     try:
-        resp = await asyncio.to_thread(
-            lambda: client.storage.from_(bucket).download(storage_path),
-        )
-        content_bytes = resp if isinstance(resp, bytes) else str(resp).encode("utf-8")
+        if row.get("one_time_download") or row.get("burn_after_reading"):
+            # The consume below removes the object: the answer comes from a copy.
+            stored = await asyncio.to_thread(spool, store, storage_path)
+            length = file_size(stored)
+            body = iter_file(stored)
+        else:
+            length, etag = await asyncio.to_thread(store.stat, storage_path)
+            body = store.iter_range(storage_path, 0, length - 1, etag, CHUNK)
     except Exception as exc:
         logger.error("Download failed for %s: %s", storage_path, exc)
         raise HTTPException(status_code=500, detail="Failed to download content") from exc
@@ -830,14 +824,118 @@ async def download_share(
     mime_type = row.get("mime_type", "text/html; charset=utf-8")
 
     return StreamingResponse(
-        io.BytesIO(content_bytes),
+        body,
         media_type=mime_type,
         headers={
             "Content-Disposition": content_disposition(filename),
-            "Content-Length": str(len(content_bytes)),
+            "Content-Length": str(length),
             # The bytes must arrive as stored: no CDN rewriting (e.g. injected scripts).
             "Cache-Control": "no-transform",
         },
+    )
+
+
+# ---------------------------------------------------------------------------
+# GET /shares/{slug}/raw — the file itself, inline, for <video>, <audio> and <img>
+# ---------------------------------------------------------------------------
+
+# Types a browser shows without running anything in the file. HTML and SVG can
+# run script on the API's origin, so they are never served inline.
+_INLINE_TYPES = frozenset({
+    "video/mp4", "video/webm", "video/ogg", "video/quicktime",
+    "audio/mpeg", "audio/mp4", "audio/wav", "audio/x-wav", "audio/ogg",
+    "audio/webm", "audio/aac", "audio/flac",
+    "image/png", "image/jpeg", "image/gif", "image/webp", "image/avif",
+    "application/pdf",
+})
+
+
+def _byte_range(header: str | None, size: int) -> tuple[int, int] | None:
+    """The first and last byte a single-range ``Range`` header asks for.
+
+    None for no header and for one this route does not honour (several ranges,
+    another unit, nonsense), which is answered with the whole file. A range that
+    starts past the end is a 416.
+    """
+    match = re.fullmatch(r"bytes=(\d{0,18})-(\d{0,18})", (header or "").strip())
+    if not match or match.groups() == ("", ""):
+        return None
+    first, last = match.groups()
+    if first:
+        start = int(first)
+        end = min(int(last), size - 1) if last else size - 1
+        if last and int(last) < start:
+            return None
+    else:
+        start, end = max(size - int(last), 0), size - 1
+    if start >= size or start > end:
+        raise HTTPException(
+            status_code=416,
+            detail="Range not satisfiable",
+            headers={"Content-Range": f"bytes */{size}"},
+        )
+    return start, end
+
+
+@router.get("/shares/{slug}/raw", tags=["Shares"], summary="View a shared file inline")
+async def view_share_file(
+    slug: str,
+    request: Request,
+    user: User | None = Depends(get_optional_user),
+):
+    """The stored file of a share, inline, with ``Range`` support (video seeking).
+
+    Who may read it is who may read ``/content``. A share that deletes itself on
+    its first read is refused: a player asks in many requests. Counts a view when
+    the answer covers the whole file, and never a download.
+    """
+    ip = get_client_ip(request)
+    rate = check_media_read_rate_limit(ip)
+    if not rate.success:
+        raise rate_limit_exceeded(rate)
+
+    row = await _fetch_share(slug, viewer=user, enforce_private=True)
+    _check_download_limit(row)
+
+    if row.get("password_hash") and not await _is_owner_or_grantee(row, user):
+        raise HTTPException(status_code=403, detail="Password required")
+    if row.get("burn_after_reading") or row.get("one_time_download"):
+        raise HTTPException(status_code=409, detail="This share can be read only once")
+
+    media_type = (row.get("mime_type") or "").split(";")[0].strip().lower()
+    if row.get("encrypted") or row.get("enc_version") is not None or media_type not in _INLINE_TYPES:
+        raise HTTPException(status_code=415, detail="This file has no inline view")
+
+    storage_path = row["storage_path"]
+    bucket = "html-files" if row.get("source", "") in ("upload", "editor") else "shares"
+    store = get_admin_client().storage.from_(bucket)
+    try:
+        size, etag = await asyncio.to_thread(store.stat, storage_path)
+    except Exception as exc:
+        logger.error("Inline view failed for %s: %s", storage_path, exc)
+        raise HTTPException(status_code=500, detail="Failed to fetch content") from exc
+
+    wanted = _byte_range(request.headers.get("range"), size)
+    start, end = wanted or (0, size - 1)
+
+    if start == 0 and end == size - 1:
+        asyncio.create_task(_increment_view_count(row["id"]))
+
+    headers = {
+        "Content-Disposition": content_disposition(row.get("filename") or slug, "inline"),
+        "Content-Length": str(end - start + 1),
+        "Accept-Ranges": "bytes",
+        "Cache-Control": "private, no-transform",
+        # The stored type is what the uploader said: the browser must not guess another.
+        "X-Content-Type-Options": "nosniff",
+    }
+    if wanted:
+        headers["Content-Range"] = f"bytes {start}-{end}/{size}"
+    return StreamingResponse(
+        store.iter_range(storage_path, start, end, etag, CHUNK),
+        status_code=206 if wanted else 200,
+        media_type=media_type,
+        headers=headers,
     )
 
 

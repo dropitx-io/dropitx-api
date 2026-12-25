@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
-import io
+import contextlib
 import logging
+import tempfile
+import time
 import zipfile
 from datetime import datetime, timezone
 
@@ -12,7 +14,9 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
 
 from app.dependencies import User, get_client_ip, get_optional_user
+from app.internal.stored_file import CHUNK, file_size, iter_file
 from app.public._share_auth import can_view_share
+from core.db import StorageBucket
 from core.rate_limit import check_bulk_download_rate_limit, rate_limit_exceeded
 from core.supabase import get_admin_client
 
@@ -80,13 +84,39 @@ async def _fetch_group_shares(group_slug: str, user: User | None) -> list[dict]:
     return valid
 
 
-def _build_zip(files: list[tuple[str, bytes]]) -> bytes:
-    """Build a ZIP archive from (filename, content) pairs."""
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
-        for filename, content in files:
-            zf.writestr(filename, content)
-    return buf.getvalue()
+class _MemberReadError(Exception):
+    """A file of the group could not be read into the ZIP."""
+
+    def __init__(self, filename: str, storage_path: str):
+        self.filename = filename
+        self.storage_path = storage_path
+        super().__init__(filename)
+
+
+def _build_zip(files: list[tuple[str, StorageBucket, str]]) -> tempfile.SpooledTemporaryFile:
+    """A ZIP of (filename, bucket, storage path) entries in a temporary file.
+
+    One chunk of one file is in memory at a time; the archive goes to disk. Blocking.
+    """
+    out = tempfile.SpooledTemporaryFile(max_size=CHUNK)
+    try:
+        with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
+            for filename, store, storage_path in files:
+                info = zipfile.ZipInfo(filename, date_time=time.localtime()[:6])
+                info.compress_type = zipfile.ZIP_DEFLATED
+                info.external_attr = 0o600 << 16
+                try:
+                    with contextlib.closing(store.iter_chunks(storage_path, CHUNK)) as chunks, \
+                            zf.open(info, "w") as member:
+                        for chunk in chunks:
+                            member.write(chunk)
+                except Exception as exc:
+                    raise _MemberReadError(filename, storage_path) from exc
+    except BaseException:
+        out.close()
+        raise
+    out.seek(0)
+    return out
 
 
 @router.get("/download/group/{slug}", tags=["Download"], summary="Bulk download group as ZIP")
@@ -97,7 +127,8 @@ async def bulk_download_group(
 ):
     """Download all files in a share group as a single ZIP archive.
 
-    Streams the ZIP to avoid holding the full archive in memory for large groups.
+    The ZIP is built in a temporary file, so neither the files nor the archive
+    are held in memory.
     Rate-limited 10/min per IP (fail-open), checked before any storage fetch.
     """
     ip = get_client_ip(request)
@@ -115,38 +146,31 @@ async def bulk_download_group(
 
     client = get_admin_client()
 
-    # Download all files from storage
-    file_entries: list[tuple[str, bytes]] = []
+    entries: list[tuple[str, StorageBucket, str]] = []
     for share in shares:
         storage_path = share["storage_path"]
         filename = share.get("filename") or storage_path.split("/")[-1]
         source = share.get("source", "")
         bucket = "html-files" if source in ("upload", "editor") else "shares"
+        entries.append((filename, client.storage.from_(bucket), storage_path))
 
-        try:
-            content = await asyncio.to_thread(
-                lambda sp=storage_path, b=bucket: client.storage.from_(b).download(sp)
-            )
-            if isinstance(content, str):
-                content = content.encode("utf-8")
-            file_entries.append((filename, content))
-        except Exception as exc:
-            logger.error("Failed to download %s: %s", storage_path, exc)
-            raise HTTPException(
-                status_code=500,
-                detail=f"Failed to download file: {filename}",
-            ) from exc
+    try:
+        archive = await asyncio.to_thread(_build_zip, entries)
+    except _MemberReadError as exc:
+        logger.error("Failed to download %s: %s", exc.storage_path, exc.__cause__)
+        raise HTTPException(
+            status_code=500,
+            detail=f"Failed to download file: {exc.filename}",
+        ) from exc
 
-    # Build ZIP and stream
-    zip_bytes = _build_zip(file_entries)
     zip_filename = f"{slug}.zip"
 
     return StreamingResponse(
-        io.BytesIO(zip_bytes),
+        iter_file(archive),
         media_type="application/zip",
         headers={
             "Content-Disposition": f'attachment; filename="{zip_filename}"',
-            "Content-Length": str(len(zip_bytes)),
+            "Content-Length": str(file_size(archive)),
             # The bytes must arrive as stored: no CDN rewriting (e.g. injected scripts).
             "Cache-Control": "no-transform",
         },

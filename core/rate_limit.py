@@ -163,6 +163,14 @@ def check_public_read_rate_limit(ip: str) -> RateLimitResult:
     return _check_rpc(f"read:{ip}", max_attempts=60, window_secs=60, fail_open=True)
 
 
+def check_media_read_rate_limit(ip: str) -> RateLimitResult:
+    """600 inline file requests per minute per IP, apart from the public-read bucket. Fail-open.
+
+    Generous because a video player asks for one file in many ranges.
+    """
+    return _check_rpc(f"media:{ip}", max_attempts=600, window_secs=60, fail_open=True)
+
+
 def check_domain_resolve_rate_limit(ip: str) -> RateLimitResult:
     """60 domain-resolve lookups per minute per IP. Fail-open."""
     return _check_rpc(f"domresolve:{ip}", max_attempts=60, window_secs=60, fail_open=True)

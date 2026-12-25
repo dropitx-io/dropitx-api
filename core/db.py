@@ -832,6 +832,31 @@ class StorageBucket:
         finally:
             body.close()
 
+    def stat(self, path: str) -> tuple[int, str]:
+        """Size and ETag of the object. A missing key raises ClientError."""
+        resp = self._client().head_object(Bucket=self._bucket, Key=path)
+        return resp["ContentLength"], resp["ETag"]
+
+    def iter_range(self, path: str, start: int, end: int, etag: str, chunk_size: int):
+        """Bytes `start`..`end` (inclusive), one ranged GET of `chunk_size` bytes at a time.
+
+        For a reader as slow as its client: each GET is read in full at once, so
+        no connection (or MinIO read lock, which would hold up a delete) stays
+        open while the client catches up. IfMatch stops the stream if the object
+        is overwritten midway, so two versions are never spliced together.
+        """
+        client = self._client()
+        for first in range(start, end + 1, chunk_size):
+            last = min(first + chunk_size - 1, end)
+            body = client.get_object(
+                Bucket=self._bucket, Key=path, Range=f"bytes={first}-{last}", IfMatch=etag
+            )["Body"]
+            try:
+                data = body.read()
+            finally:
+                body.close()
+            yield data
+
     def remove(self, paths: list[str]):
         objs = [{"Key": p} for p in paths]
         resp = self._client().delete_objects(
