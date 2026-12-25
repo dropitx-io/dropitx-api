@@ -25,11 +25,14 @@ from fastapi.responses import StreamingResponse
 
 from core.db import StorageBucket
 
-CHUNK = 1024 * 1024
+# A client that stops reading (a paused video) keeps about two chunks in memory,
+# the one being sent and the next one, so this times the number of such clients
+# has to fit in 512 Mi.
+CHUNK = 256 * 1024
 # JSON escaping grows a text chunk up to sixfold, so text is read in smaller pieces.
-_TEXT_CHUNK = 256 * 1024
+_TEXT_CHUNK = 64 * 1024
 # A multiple of 3, so every chunk but the last encodes without padding.
-_BASE64_CHUNK = 3 * 256 * 1024
+_BASE64_CHUNK = 3 * 64 * 1024
 
 
 def spool(store: StorageBucket, path: str) -> tempfile.SpooledTemporaryFile:

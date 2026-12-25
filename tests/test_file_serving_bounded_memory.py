@@ -172,9 +172,8 @@ class Answer:
                 self.body += data
 
 
-def call(path: str, *, method="GET", headers=None, body=b"", keep=False) -> Answer:
-    answer = Answer(keep)
-    scope = {
+def asgi_scope(path: str, *, method="GET", headers=None) -> dict:
+    return {
         "type": "http",
         "asgi": {"version": "3.0", "spec_version": "2.3"},
         "http_version": "1.1",
@@ -188,6 +187,11 @@ def call(path: str, *, method="GET", headers=None, body=b"", keep=False) -> Answ
         "client": ("127.0.0.1", 1234),
         "server": ("test", 80),
     }
+
+
+def call(path: str, *, method="GET", headers=None, body=b"", keep=False) -> Answer:
+    answer = Answer(keep)
+    scope = asgi_scope(path, method=method, headers=headers)
 
     async def run():
         sent = False
@@ -503,3 +507,74 @@ def test_raw_counts_a_view_once_per_whole_file_answer(share, monkeypatch):
     for header in ({}, {"Range": "bytes=0-"}, {"Range": "bytes=0-1"}, {"Range": "bytes=50-"}):
         call("/api/shares/s1/raw", headers=header)
     assert len(seen) == 2
+
+
+# ---------------------------------------------------------------------------
+# Many clients that stop reading
+# ---------------------------------------------------------------------------
+
+READERS = 60
+
+
+def held_by_paused_readers(path: str, messages: int) -> int:
+    """Python memory held while READERS clients each stop after `messages` body messages."""
+
+    async def run() -> int:
+        paused, release = asyncio.Semaphore(0), asyncio.Event()
+
+        async def reader():
+            sent, seen = False, 0
+
+            async def receive():
+                nonlocal sent
+                if not sent:
+                    sent = True
+                    return {"type": "http.request", "body": b"", "more_body": False}
+                await asyncio.Event().wait()
+
+            async def send(message):
+                nonlocal seen
+                if message["type"] == "http.response.body" and message.get("body"):
+                    seen += 1
+                    if seen == messages:
+                        paused.release()
+                        await release.wait()
+                        raise ConnectionError("client gave up")
+
+            await app(asgi_scope(path), receive, send)
+
+        tracemalloc.start()
+        try:
+            before = tracemalloc.get_traced_memory()[0]
+            tasks = [asyncio.create_task(reader()) for _ in range(READERS)]
+            try:
+                async with asyncio.timeout(60):
+                    for _ in range(READERS):
+                        await paused.acquire()
+                return tracemalloc.get_traced_memory()[0] - before
+            finally:
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+        finally:
+            tracemalloc.stop()
+
+    return asyncio.run(run())
+
+
+# /content sends the JSON head first, so its second message is the first piece of the file.
+@pytest.mark.parametrize(
+    "route, messages, size, limit",
+    [
+        ("raw", 1, VIDEO_SIZE, 40),
+        ("download", 1, VIDEO_SIZE, 40),
+        ("content", 2, 2 * 1024 * 1024, 56),
+    ],
+)
+def test_paused_readers_do_not_pile_up_memory(share, monkeypatch, route, messages, size, limit):
+    """A paused video player keeps its request open; 60 of them killed the 512 Mi API."""
+    store(monkeypatch, FakeObject(size))
+
+    held = held_by_paused_readers(f"/api/shares/s1/{route}", messages)
+
+    assert held < limit * 1024 * 1024, f"{held / 1024 / 1024:.0f} MiB held"
