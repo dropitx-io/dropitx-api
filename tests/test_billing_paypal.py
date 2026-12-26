@@ -2781,7 +2781,9 @@ def test_h2_checkout_body_nested_too_deeply_is_400_and_nothing_reaches_paypal(cl
     """The same nesting in the body of the checkout: request.json() raises RecursionError there too."""
     owner = seed.user()
     act_as(owner)
-    body = b'{"period": "monthly", "x": ' + NESTED + b"}"
+    # Under the 64 KB a JSON route takes (NEX-109), still too deep for json.loads.
+    nested = b"[" * 30_000 + b"]" * 30_000
+    body = b'{"period": "monthly", "x": ' + nested + b"}"
 
     resp = client.post("/api/billing/subscriptions", content=body, headers={"content-type": "application/json"})
 

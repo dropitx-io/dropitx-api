@@ -63,6 +63,20 @@ Every 429 a rate limit produces (`core.rate_limit.rate_limit_exceeded`) carries 
 
 `request_id` is propagated by `RequestTrackingMiddleware` and the `request_id_var` context variable from `core/logging_config.py`.
 
+## Request body limits
+
+Every request body has a limit, counted while it is read; a larger body is **413**.
+
+| Routes | Limit |
+|---|---|
+| Every route not listed below | 64 KB (`DefaultBodyLimit` in `app/internal/upload_body.py`) |
+| `POST /api/webhooks/paypal` | 256 KB |
+| `POST` / `PATCH /api/v1/documents`, `POST` / `PUT /api/publish` | 64 MB; the caller is authenticated before the body is read |
+| Vault routes | see "Encrypted vaults and sync" |
+| Upload routes (`/api/upload*`, `/api/images/upload`, `/api/cli/upload*`, `/api/requests/{slug}/upload`, `/api/encrypted*`) | the size each one accepts (see its section) |
+
+A new route gets the 64 KB default. A route that needs more declares it with `bounded_body` on an `UploadRoute` router.
+
 ## Plans and storage limits
 
 Every byte an account stores is counted once by the SQL function `account_storage_used` (`infra/init/09_plans_storage.sql`) at **17 call sites** (the 15 rows below; two name two paths): owned shares (multi-file shares count their member files only, which the share row's `file_size` already sums; a burned share or a consumed one-time download — a row whose content `_retire_share_content` retired — counts **0**, and writers refuse it with **410**; a write that races the retire loses too: its guarded row write matches nothing, so the answer is 410 and nothing is stored. The two v1 writers are the exception: when `PATCH /api/v1/documents/{slug}` or `POST /api/v1/documents/{slug}/revisions/{r}/restore` landed its revision claim before the retire completed, the answer stays **200** — the object it wrote after the claim is removed afterwards (best effort), and the next read answers 410), version snapshots (a legacy row without `file_size` counts its `content_text` bytes), revision snapshots, editor images (`image_uploads`; an image retired by the plain → encrypted step of `PUT /api/encrypted/{slug}` or of an encrypted-version restore stops counting with its row) and files uploaded to the account's file requests. The account's plan gives the limit — `plans`: Free 1,000,000,000 bytes, Pro 5,000,000,000 (decimal, as the FAQ's "1 GB"); `account_plans` holds the assignment and **no row means Free**. A plan changes through PayPal's webhooks only: `apply_paypal_event` (`infra/init/11_paypal_billing.sql`) is the one writer of `account_plans` (see _Billing_ below). By hand, SQL still sets a plan:

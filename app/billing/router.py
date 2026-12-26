@@ -38,6 +38,7 @@ from app.billing.config import (
 )
 from app.billing.paypal import PayPalError, paypal
 from app.dependencies import User, get_client_ip, get_current_user
+from app.internal.upload_body import own_body_limit
 from core.config import settings
 from core.rate_limit import check_billing_create_rate_limit, check_webhook_rate_limit, check_webhook_rate_limit_all, rate_limit_exceeded
 from core.supabase import get_admin_client
@@ -271,6 +272,7 @@ async def paypal_webhook(request: Request):
         busy.headers = {"Retry-After": str(ceiling.retry_after)}
         raise busy
 
+    own_body_limit(request)  # this route counts its own bytes
     declared = request.headers.get("content-length")
     if declared is not None and declared.isdigit() and int(declared) > MAX_WEBHOOK_BYTES:
         raise _error(413, "body_too_large", "Webhook body is too large")
