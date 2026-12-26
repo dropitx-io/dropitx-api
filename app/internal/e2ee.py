@@ -18,7 +18,7 @@ import logging
 import re
 import secrets
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, BinaryIO
 
 from fastapi import APIRouter, Body, Depends, File, Form, Request, UploadFile
 from fastapi.exceptions import HTTPException
@@ -34,6 +34,17 @@ from app.dependencies import (
 )
 from app.internal.cancelled_upload import insert_with_cancel_rollback, upload_with_cancel_rollback
 from app.internal.storage import ensure_storage_capacity
+from app.internal.stored_file import file_size as handle_size
+from app.internal.upload_body import (
+    BodyRule,
+    Room,
+    UploadRoute,
+    account_room,
+    bounded_body,
+    call_dependency,
+    put_stored,
+    stored_body,
+)
 from app.v1.document_helpers import content_gone_410, content_is_gone, guard_content_not_gone, share_gone_now
 from core.nanoid import generate_delete_token, generate_slug
 from core.rate_limit import check_upload_rate_limit, rate_limit_exceeded
@@ -357,7 +368,7 @@ async def put_account_key(
 # decrypts, extracts text, detects a language or makes a thumbnail.
 # ---------------------------------------------------------------------------
 
-items_router = APIRouter()
+items_router = APIRouter(route_class=UploadRoute)
 
 DXE1_MAGIC = b"DXE1"
 # 16-byte header + 52,428,800 plaintext + 32 x 51,200 chunks (1 KiB minimum).
@@ -448,18 +459,30 @@ def _validate_password(password: str | None) -> str | None:
     return password
 
 
-async def _read_container(file) -> bytes:
-    # Read at most one byte over the cap: a huge upload is never held in memory
-    # whole just to be told it is too large.
-    container = await file.read(MAX_CONTAINER_BYTES + 1)
-    if len(container) > MAX_CONTAINER_BYTES:
-        raise HTTPException(
-            status_code=413,
-            detail={"code": "container_too_large", "max_bytes": MAX_CONTAINER_BYTES},
-        )
-    if len(container) < 4 or container[:4] != DXE1_MAGIC:
+def _container_too_large(max_bytes: int = MAX_CONTAINER_BYTES) -> HTTPException:
+    return HTTPException(
+        status_code=413,
+        detail={"code": "container_too_large", "max_bytes": max_bytes},
+    )
+
+
+async def _read_container(file) -> int:
+    """The container's size. It stays in its temporary file: only the magic is
+    read here."""
+    size = handle_size(file.file)
+    if size > MAX_CONTAINER_BYTES:
+        raise _container_too_large(MAX_CONTAINER_BYTES)
+    head = await file.read(len(DXE1_MAGIC))
+    await file.seek(0)
+    if head != DXE1_MAGIC:
         raise _bad("bad_container", "the file must be a DXE1 container")
-    return container
+    return size
+
+
+async def _new_container_room(request: Request) -> Room | None:
+    """A signed-in account's room. An API key's is checked by the handler."""
+    user = await call_dependency(request, get_optional_user)
+    return None if user is None else await account_room(user.id)
 
 
 def _validate_dek_wrapped_owner(value: Any) -> str:
@@ -480,17 +503,18 @@ def _resolve_expires_at(expires_in: str | None) -> str:
     return (datetime.now(timezone.utc) + timedelta(seconds=secs)).isoformat()
 
 
-async def _upload_container(path: str, container: bytes) -> None:
+async def _upload_container(path: str, container: bytes | BinaryIO) -> None:
     # `path` is this request's fresh key (see _new_container_path), so the
     # upsert option below never matters: the key is never written twice.
     await asyncio.to_thread(_upload_container_sync, path, container)
 
 
-def _upload_container_sync(path: str, container: bytes) -> None:
-    get_admin_client().storage.from_("html-files").upload(
+def _upload_container_sync(path: str, container: bytes | BinaryIO) -> None:
+    put_stored(
+        get_admin_client().storage.from_("html-files"),
         path,
         container,
-        file_options={"content-type": "application/octet-stream", "upsert": "true"},
+        {"content-type": "application/octet-stream", "upsert": "true"},
     )
 
 
@@ -508,6 +532,13 @@ async def _resolve_custom_slug(custom_slug: str) -> str:
 
 
 @items_router.post("/encrypted", tags=["Encrypted shares"])
+@bounded_body(
+    BodyRule(
+        max_bytes=lambda: MAX_CONTAINER_BYTES,
+        too_large=_container_too_large,
+        room=_new_container_room,
+    )
+)
 async def create_encrypted_share(
     request: Request,
     file: UploadFile = File(...),
@@ -530,12 +561,12 @@ async def create_encrypted_share(
     # Validate everything before anything is stored.
     password = _validate_password(password)
     _validate_custom_slug(custom_slug)
-    container = await _read_container(file)
+    size = await _read_container(file)
     dek = _validate_dek_wrapped_owner(dek_wrapped_owner)
 
     # Storage capacity (PR 3), before anything is stored.
     from app.internal.storage import ensure_storage_capacity
-    await ensure_storage_capacity(get_admin_client(), identity.user_id, len(container))
+    await ensure_storage_capacity(get_admin_client(), identity.user_id, size)
 
     if custom_slug:
         slug = await _resolve_custom_slug(custom_slug)
@@ -560,7 +591,7 @@ async def create_encrypted_share(
         "expires_at": _resolve_expires_at(expires_in),
     }
     apply_encrypted_row_fields(
-        row, slug, dek_wrapped_owner=dek, file_size=len(container),
+        row, slug, dek_wrapped_owner=dek, file_size=size,
         storage_path=container_path,
     )
     if max_downloads is not None:
@@ -585,8 +616,9 @@ async def create_encrypted_share(
         raise HTTPException(status_code=500, detail="Failed to save share") from exc
 
     try:
+        body = stored_body(file.file, size)  # its own reader: the thread may outlive `file`
         await upload_with_cancel_rollback(
-            lambda: _upload_container_sync(container_path, container),
+            lambda: _upload_container_sync(container_path, body),
             bucket="html-files",
             key=container_path,
             row_id=(created.data or [{}])[0].get("id", ""),
@@ -613,7 +645,7 @@ async def create_encrypted_share(
             logger.warning("Failed to remove the unfinished container of slug=%s", slug, exc_info=True)
         raise HTTPException(status_code=500, detail="Failed to upload content") from exc
 
-    logger.info("encrypted share created slug=%s size=%d", slug, len(container))
+    logger.info("encrypted share created slug=%s size=%d", slug, size)
     return {
         "slug": slug,
         "url": share_page_url(slug),
@@ -633,6 +665,8 @@ async def create_encrypted_share(
 
 
 @items_router.put("/encrypted/{slug}", tags=["Encrypted shares"])
+# No early quota check: a write can replace bytes already counted.
+@bounded_body(BodyRule(max_bytes=lambda: MAX_CONTAINER_BYTES, too_large=_container_too_large))
 async def update_encrypted_share(
     slug: str,
     request: Request,
@@ -687,7 +721,7 @@ async def update_encrypted_share(
             },
         )
 
-    container = await _read_container(file)
+    size = await _read_container(file)
     dek = _validate_dek_wrapped_owner(dek_wrapped_owner)
     client = get_admin_client()
 
@@ -702,7 +736,7 @@ async def update_encrypted_share(
         else (existing.get("file_size") or 0)
     )
     await ensure_storage_capacity(
-        client, identity.user_id, len(container), replaced_bytes=replaced_bytes,
+        client, identity.user_id, size, replaced_bytes=replaced_bytes,
     )
 
     if existing.get("enc_version") is not None:
@@ -724,7 +758,7 @@ async def update_encrypted_share(
         container_path = _new_container_path(slug)
         update: dict = {}
         apply_encrypted_row_fields(
-            update, slug, dek_wrapped_owner=dek, file_size=len(container),
+            update, slug, dek_wrapped_owner=dek, file_size=size,
             storage_path=container_path,
         )
         if is_private is not None:
@@ -733,7 +767,7 @@ async def update_encrypted_share(
             update["max_downloads"] = max_downloads
         if expires_in is not None:
             update["expires_at"] = _resolve_expires_at(expires_in)
-        await _upload_container(container_path, container)
+        await _upload_container(container_path, stored_body(file.file, size))
         # The write matches only while enc_version and storage_path are what
         # `existing` held when read, as in restore_version: a turn-off that
         # lands between this read and this write must not be undone — it
@@ -792,16 +826,16 @@ async def update_encrypted_share(
                     "Failed to remove the superseded container %s of slug=%s",
                     expected_path, slug, exc_info=True,
                 )
-        logger.info("encrypted share updated slug=%s size=%d", slug, len(container))
+        logger.info("encrypted share updated slug=%s size=%d", slug, size)
         return _encrypted_update_response(slug, update)
 
     # Plain → encrypted (S2, design §12): retire every plain copy first.
     applied = await _transition_plain_to_encrypted(
-        client, existing, container, dek,
+        client, existing, stored_body(file.file, size), size, dek,
         is_private, max_downloads,
         _resolve_expires_at(expires_in) if expires_in is not None else None,
     )
-    logger.info("share encrypted (plain copy retired) slug=%s size=%d", slug, len(container))
+    logger.info("share encrypted (plain copy retired) slug=%s size=%d", slug, size)
     return _encrypted_update_response(slug, applied)
 
 
@@ -827,7 +861,8 @@ def _encrypted_update_response(slug: str, update: dict) -> dict:
 async def _transition_plain_to_encrypted(
     client,
     existing: dict,
-    container: bytes,
+    container: bytes | BinaryIO,
+    size: int,
     dek_wrapped_owner: str,
     is_private: bool | None,
     max_downloads: int | None,
@@ -881,7 +916,7 @@ async def _transition_plain_to_encrypted(
     container_path = _new_container_path(slug)
     update: dict = {}
     apply_encrypted_row_fields(update, slug, dek_wrapped_owner=dek_wrapped_owner,
-                               file_size=len(container), storage_path=container_path)
+                               file_size=size, storage_path=container_path)
     if is_private is not None:
         update["is_private"] = is_private
     if max_downloads is not None:

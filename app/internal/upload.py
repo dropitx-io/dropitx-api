@@ -11,6 +11,16 @@ from pydantic import BaseModel
 
 from app.dependencies import User, get_client_ip, get_optional_user
 from app.internal.cancelled_upload import remove_own_share_rows
+from app.internal.stored_file import file_size
+from app.internal.upload_body import (
+    BodyRule,
+    UploadRoute,
+    bounded_body,
+    put_stored,
+    stored_body,
+    text_head,
+    web_upload_room,
+)
 from core.anon_quota import anon_quota_exceeded, claim_anon_quota, refund_anon_quota
 from core.config import settings
 from core.extract_text import extract_text_from_html, extract_text_from_markdown
@@ -25,7 +35,7 @@ from core.supabase import get_admin_client
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter()
+router = APIRouter(route_class=UploadRoute)
 
 # Allowed MIME types and their extensions (A2: expanded for general file support)
 _ALLOWED_TYPES: dict[str, str] = {
@@ -184,6 +194,7 @@ class BatchUploadResponse(BaseModel):
 
 
 @router.post("/upload", tags=["Upload"])
+@bounded_body(BodyRule(max_bytes=lambda: _MAX_SIZE_BINARY, room=web_upload_room))
 async def upload(
     request: Request,
     file: UploadFile,
@@ -228,15 +239,15 @@ async def upload(
             detail="The file has a name with a NUL character.",
         )
 
-    # Read and validate size
-    content_bytes = await file.read()
+    # Validate size. The file stays where the parser spooled it.
+    size = file_size(file.file)
     is_binary = content_type not in _TEXT_TYPES
     max_size = _MAX_SIZE_BINARY if is_binary else _MAX_SIZE_TEXT
-    if len(content_bytes) > max_size:
+    if size > max_size:
         raise HTTPException(
             status_code=400, detail=f"File too large. Maximum size is {max_size // (1024*1024)} MB."
         )
-    if len(content_bytes) == 0:
+    if size == 0:
         raise HTTPException(status_code=400, detail="File is empty.")
 
     # Validate max_downloads (A3)
@@ -271,19 +282,21 @@ async def upload(
     quota_claimed: int | None = None
     if user is not None:
         from app.internal.storage import ensure_storage_capacity
-        await ensure_storage_capacity(client, user.id, len(content_bytes))
+        await ensure_storage_capacity(client, user.id, size)
     else:
-        if not await asyncio.to_thread(claim_anon_quota, ip, len(content_bytes)):
+        if not await asyncio.to_thread(claim_anon_quota, ip, size):
             raise anon_quota_exceeded(ip)
-        quota_claimed = len(content_bytes)
+        quota_claimed = size
 
     # Upload to Supabase Storage
     try:
+        body = stored_body(file.file, size)
         await asyncio.to_thread(
-            lambda: client.storage.from_("html-files").upload(
+            lambda: put_stored(
+                client.storage.from_("html-files"),
                 storage_path,
-                content_bytes,
-                file_options={"content-type": content_type, "upsert": "true"},
+                body,
+                {"content-type": content_type, "upsert": "true"},
             ),
         )
     except Exception as exc:
@@ -294,7 +307,7 @@ async def upload(
     # Extract plain text for search (only for text-based files, skip if encrypted)
     plain_text = ""
     if not encrypted and content_type in _TEXT_TYPES:
-        content_str = content_bytes.decode("utf-8", errors="replace")
+        content_str = text_head(file)
         if content_type in ("text/html", "text/htm"):
             plain_text = extract_text_from_html(content_str)
         else:
@@ -317,7 +330,7 @@ async def upload(
         "is_private": False,
         "delete_token": delete_token,
         "content_text": plain_text[:5000] if plain_text else None,
-        "file_size": len(content_bytes),
+        "file_size": size,
         "mime_type": content_type,
         "source": "upload",
         "encrypted": encrypted,
@@ -348,7 +361,9 @@ async def upload(
     # asset, so none is made for content that is gated or ephemeral.
     if not (password or encrypted or burn_after_reading or one_time_download or max_downloads is not None):
         from core.thumbnail import maybe_generate_thumbnail
-        asyncio.create_task(maybe_generate_thumbnail(content_bytes, content_type, storage_path))
+        asyncio.create_task(
+            maybe_generate_thumbnail(stored_body(file.file, size), content_type, storage_path)
+        )
 
     resp = UploadResponse(
         slug=slug,
@@ -368,6 +383,10 @@ async def upload(
 
 
 @router.post("/upload/batch", tags=["Upload"])
+@bounded_body(
+    # 40 files: a little over the 20 the handler allows, so its message answers.
+    BodyRule(max_bytes=lambda: 20 * _MAX_SIZE_BINARY, max_files=40, room=web_upload_room)
+)
 async def upload_batch(
     request: Request,
     files: list[UploadFile],
@@ -402,11 +421,10 @@ async def upload_batch(
     client = get_admin_client()
     group_slug = generate_slug()
 
-    # Pass 1 (PR 3, review round): validate every file and total its size,
-    # holding one file's bytes at a time — never the whole request. The
-    # capacity check runs once, before the first upload; pass 2 then re-reads
-    # and uploads one file before reading the next.
-    prepared: list[tuple[UploadFile, str]] = []
+    # Pass 1 (PR 3, review round): validate every file and total its size
+    # without reading it. The capacity check runs once, before the first
+    # upload; pass 2 then uploads one file at a time.
+    prepared: list[tuple[UploadFile, str, int]] = []
     total_bytes = 0
     for file in files:
         content_type = _resolve_content_type(file)
@@ -416,20 +434,19 @@ async def upload_batch(
                 detail=f"Unsupported file type: {file.filename}",
             )
 
-        content_bytes = await file.read()
+        size = file_size(file.file)
         is_binary = content_type not in _TEXT_TYPES
         max_size = _MAX_SIZE_BINARY if is_binary else _MAX_SIZE_TEXT
-        if len(content_bytes) > max_size:
+        if size > max_size:
             raise HTTPException(
                 status_code=400,
                 detail=f"File {file.filename} too large. Max {max_size // (1024*1024)} MB.",
             )
-        if len(content_bytes) == 0:
+        if size == 0:
             raise HTTPException(status_code=400, detail=f"File {file.filename} is empty.")
 
-        prepared.append((file, content_type))
-        total_bytes += len(content_bytes)
-        await file.seek(0)  # the bytes are dropped here; pass 2 re-reads
+        prepared.append((file, content_type, size))
+        total_bytes += size
 
     # Storage capacity (PR 3) for the whole group. Anonymous uploads have no
     # account to charge; instead they claim the group's bytes against the
@@ -465,9 +482,8 @@ async def upload_batch(
     uploaded_paths: list[str] = []
     share_rows: list[dict] = []  # every row whose insert is tried
 
-    # Pass 2: read and upload one file at a time.
-    for file, content_type in prepared:
-        content_bytes = await file.read()
+    # Pass 2: upload one file at a time.
+    for file, content_type, size in prepared:
         slug = generate_slug()
         ext = _ALLOWED_TYPES[content_type]
         storage_path = f"shares/{slug}.{ext}"
@@ -475,9 +491,13 @@ async def upload_batch(
 
         # Upload to storage
         try:
+            body = stored_body(file.file, size)
             await asyncio.to_thread(
-                lambda sp=storage_path, cb=content_bytes, ct=content_type: client.storage.from_("html-files").upload(
-                    sp, cb, file_options={"content-type": ct, "upsert": "true"}
+                lambda sp=storage_path, cb=body, ct=content_type: put_stored(
+                    client.storage.from_("html-files"),
+                    sp,
+                    cb,
+                    {"content-type": ct, "upsert": "true"},
                 ),
             )
         except Exception as exc:
@@ -492,7 +512,7 @@ async def upload_batch(
         # Extract text (only for text-based files)
         plain_text = None
         if content_type in _TEXT_TYPES:
-            content_str = content_bytes.decode("utf-8", errors="replace")
+            content_str = text_head(file)
             if content_type in ("text/html", "text/htm"):
                 plain_text = extract_text_from_html(content_str)
             else:
@@ -510,7 +530,7 @@ async def upload_batch(
             "is_private": False,
             "delete_token": delete_token,
             "content_text": plain_text[:5000] if plain_text else None,
-            "file_size": len(content_bytes),
+            "file_size": size,
             "mime_type": content_type,
             "source": "upload",
             "group_id": group_slug,
@@ -537,7 +557,9 @@ async def upload_batch(
         # assets, so none is made for password-protected or download-limited content.
         if not (password or max_downloads is not None):
             from core.thumbnail import maybe_generate_thumbnail
-            asyncio.create_task(maybe_generate_thumbnail(content_bytes, content_type, storage_path))
+            asyncio.create_task(
+                maybe_generate_thumbnail(stored_body(file.file, size), content_type, storage_path)
+            )
 
         uploaded_files.append({
             "slug": slug,

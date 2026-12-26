@@ -12,6 +12,16 @@ from pydantic import BaseModel
 
 from app.dependencies import User, get_client_ip, get_optional_user
 from app.internal.cancelled_upload import remove_own_share_rows
+from app.internal.stored_file import file_size
+from app.internal.upload_body import (
+    BodyRule,
+    UploadRoute,
+    bounded_body,
+    put_stored,
+    stored_body,
+    text_head,
+    web_upload_room,
+)
 from app.public._share_auth import require_share_visible
 from core.anon_quota import anon_quota_exceeded, claim_anon_quota, refund_anon_quota
 from core.config import settings
@@ -26,7 +36,7 @@ from core.supabase import get_admin_client
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter()
+router = APIRouter(route_class=UploadRoute)
 
 # Allowed MIME types and their extensions
 _ALLOWED_TYPES: dict[str, str] = {
@@ -61,6 +71,13 @@ class MultiFileResponse(BaseModel):
     tags=["Upload"],
     summary="Upload multiple files as a single share",
 )
+@bounded_body(
+    BodyRule(
+        max_bytes=lambda: _MAX_FILES * _MAX_SIZE_PER_FILE,
+        max_files=2 * _MAX_FILES,  # past _MAX_FILES the handler answers
+        room=web_upload_room,
+    )
+)
 async def multi_upload(
     request: Request,
     files: List[UploadFile] = File(..., description="Files to upload (up to 20)"),
@@ -89,11 +106,10 @@ async def multi_upload(
     slug = generate_slug()
     delete_token = generate_delete_token()
 
-    # Pass 1 (PR 3, review round): validate every file and total its size,
-    # holding one file's bytes at a time — never the whole request. The
-    # capacity check runs once, before the first upload; pass 2 then re-reads
-    # and uploads one file before reading the next.
-    prepared: list[tuple[int, UploadFile, str]] = []
+    # Pass 1 (PR 3, review round): validate every file and total its size
+    # without reading it. The capacity check runs once, before the first
+    # upload; pass 2 then uploads one file at a time.
+    prepared: list[tuple[int, UploadFile, str, int]] = []
     total_bytes = 0
     for idx, file in enumerate(files):
         # A name the storage cannot carry is refused here, in pass 1, so
@@ -118,18 +134,17 @@ async def multi_upload(
                 detail=f"Invalid file type for '{file.filename}'. Only .html, .htm, and .md files are allowed.",
             )
 
-        content_bytes = await file.read()
-        if len(content_bytes) > _MAX_SIZE_PER_FILE:
+        size = file_size(file.file)
+        if size > _MAX_SIZE_PER_FILE:
             raise HTTPException(
                 status_code=400,
                 detail=f"File '{file.filename}' too large. Maximum size is 50 MB.",
             )
-        if len(content_bytes) == 0:
+        if size == 0:
             raise HTTPException(status_code=400, detail=f"File '{file.filename}' is empty.")
 
-        prepared.append((idx, file, content_type))
-        total_bytes += len(content_bytes)
-        await file.seek(0)  # the bytes are dropped here; pass 2 re-reads
+        prepared.append((idx, file, content_type, size))
+        total_bytes += size
 
     # Storage capacity (PR 3) for all members at once. Anonymous uploads have
     # no account to charge; instead they claim the request's bytes against
@@ -149,25 +164,26 @@ async def multi_upload(
     combined_text = ""
 
     try:
-        # Pass 2: read and upload one member at a time.
-        for idx, file, content_type in prepared:
-            content_bytes = await file.read()
+        # Pass 2: upload one member at a time.
+        for idx, file, content_type, size in prepared:
             ext = _ALLOWED_TYPES[content_type]
             storage_path = f"shares/{slug}/{idx:03d}-{safe_object_name(file.filename or f'file.{ext}')}"
             filename = safe_display_name(file.filename or f"upload.{ext}")
 
             # Upload to Supabase Storage
+            body = stored_body(file.file, size)
             await asyncio.to_thread(
-                lambda sp=storage_path, cb=content_bytes, ct=content_type: client.storage.from_("html-files").upload(
+                lambda sp=storage_path, cb=body, ct=content_type: put_stored(
+                    client.storage.from_("html-files"),
                     sp,
                     cb,
-                    file_options={"content-type": ct, "upsert": "true"},
+                    {"content-type": ct, "upsert": "true"},
                 ),
             )
             uploaded_paths.append(storage_path)
 
             # Extract text for search
-            content_str = content_bytes.decode("utf-8", errors="replace")
+            content_str = text_head(file)
             plain_text = (
                 extract_text_from_html(content_str)
                 if ext == "html"
@@ -180,7 +196,7 @@ async def multi_upload(
                 "storage_path": storage_path,
                 "filename": filename,
                 "mime_type": content_type,
-                "file_size": len(content_bytes),
+                "file_size": size,
                 "sort_order": idx,
             })
 

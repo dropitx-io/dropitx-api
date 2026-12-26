@@ -14,6 +14,7 @@ from pydantic import BaseModel, Field
 from app.dashboard.team_helpers import record_share_removed, record_team_event
 from app.dependencies import ApiKeyAuth, ensure_scope, require_scope
 from app.internal.storage import ensure_storage_capacity
+from app.internal.upload_body import DOCUMENT_BODY, UploadRoute, bounded_body
 from app.v1.document_helpers import (
     bucket_for,
     content_gone_410,
@@ -44,7 +45,7 @@ from core.supabase import get_admin_client
 from core.thumbnail import remove_thumbnail
 
 logger = logging.getLogger(__name__)
-router = APIRouter(prefix="/documents", tags=["Documents"])
+router = APIRouter(prefix="/documents", tags=["Documents"], route_class=UploadRoute)
 
 _STORAGE_BUCKET = "shares"
 
@@ -187,6 +188,7 @@ def _compute_expires_at(expires_in: int | None) -> str | None:
 
 
 @router.post("", response_model=DocumentResponse, status_code=201, summary="Create document")
+@bounded_body(DOCUMENT_BODY)
 async def create_document(
     body: DocumentCreate,
     response: Response,
@@ -375,6 +377,7 @@ async def get_document(
 
 
 @router.patch("/{slug}", response_model=DocumentResponse, summary="Update document")
+@bounded_body(DOCUMENT_BODY)
 async def update_document(
     slug: str,
     body: DocumentUpdate,

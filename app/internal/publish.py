@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from app.dependencies import User, get_client_ip, get_current_user
 from app.internal.cancelled_upload import insert_with_cancel_rollback, upload_with_cancel_rollback
+from app.internal.upload_body import DOCUMENT_BODY, UploadRoute, bounded_body
 from app.v1.document_helpers import content_gone_410, content_is_gone, guard_content_not_gone, share_gone_now
 from core.extract_text import extract_text_from_html, extract_text_from_markdown
 from core.language_detect import detect_language
@@ -25,7 +26,7 @@ from core.supabase import get_admin_client
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter()
+router = APIRouter(route_class=UploadRoute)
 
 # The publish body cap, surfaced by GET /api/account as publish_bytes_max.
 PUBLISH_BYTES_MAX = 10_000_000
@@ -117,6 +118,7 @@ class PublishResponse(BaseModel):
 
 
 @router.post("/publish", response_model=PublishResponse, tags=["Publish"])
+@bounded_body(DOCUMENT_BODY)
 async def publish(
     body: PublishRequest,
     request: Request,
@@ -316,6 +318,7 @@ class UpdatePublishRequest(BaseModel):
 
 
 @router.put("/publish/{slug}", response_model=PublishResponse, tags=["Publish"])
+@bounded_body(DOCUMENT_BODY)
 async def update_publish(
     slug: str,
     body: UpdatePublishRequest,
