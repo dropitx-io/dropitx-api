@@ -22,11 +22,12 @@ from app.dependencies import ApiKeyAuth, User, ensure_scope, get_client_ip, get_
 from app.internal.cancelled_upload import insert_with_cancel_rollback, upload_with_cancel_rollback
 from app.internal.stored_file import file_size
 from app.internal.upload_body import (
-    MAX_URLENCODED_BYTES,
+    MAX_TEXT_FIELD_BYTES,
     BodyRule,
     Room,
     UploadRoute,
     account_room,
+    body_too_large,
     bounded_body,
     put_stored,
     spool_body,
@@ -410,7 +411,14 @@ async def cli_upload(
 
 
 @router.post("/upload/text", tags=["CLI"])
-@bounded_body(BodyRule(max_bytes=lambda: MAX_URLENCODED_BYTES, room=_cli_room))
+@bounded_body(
+    BodyRule(
+        max_bytes=lambda: MAX_TEXT_FIELD_BYTES,
+        too_large=body_too_large,
+        room=_cli_room,
+        max_field_bytes=MAX_TEXT_FIELD_BYTES,
+    )
+)
 async def cli_upload_text(
     request: Request,
     content: str = Form(...),

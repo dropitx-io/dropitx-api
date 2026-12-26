@@ -618,6 +618,73 @@ def test_a_document_body_over_the_cap_is_not_read(world):
 
 
 # ---------------------------------------------------------------------------
+# What a form holds beside its large files: text fields and small files
+# ---------------------------------------------------------------------------
+
+def urlencoded(**fields) -> Body:
+    data = "&".join(f"{name}={value}" for name, value in fields.items()).encode()
+
+    def pieces():
+        for start in range(0, len(data), 64 * 1024):
+            yield data[start : start + 64 * 1024]
+
+    return Body(pieces, len(data), "application/x-www-form-urlencoded")
+
+
+FORM_ROUTES = [
+    "/api/upload",
+    "/api/upload/batch",
+    "/api/upload/multi",
+    "/api/cli/upload",
+    "/api/encrypted",
+]
+
+
+@pytest.mark.parametrize("path", FORM_ROUTES)
+def test_a_large_text_field_is_refused_as_it_arrives(world, path):
+    world.sign_in()
+    body = multipart(File(10), **{f"field{n}": "x" * MB for n in range(31)})
+    answer = call(path, body)
+    assert answer.status == 400, answer.body
+    assert answer.received <= 2 * MB
+    world.assert_nothing_stored()
+
+
+# /api/cli/upload reads such a body as the file itself, not as a form.
+@pytest.mark.parametrize("path", [p for p in FORM_ROUTES if p != "/api/cli/upload"])
+def test_a_large_urlencoded_field_is_refused_as_it_arrives(world, path):
+    world.sign_in()
+    body = urlencoded(**{f"field{n}": "x" * (MB - 64) for n in range(7)})
+    answer = call(path, body)
+    assert answer.status == 400, answer.body
+    assert answer.received <= 128 * 1024
+    world.assert_nothing_stored()
+
+
+@pytest.mark.parametrize("encode", [urlencoded, lambda **f: multipart(**f)], ids=["urlencoded", "form"])
+def test_the_text_route_still_takes_a_field_of_nearly_1MB(world, encode):
+    content = "x" * (MB - 64)
+    answer = call("/api/cli/upload/text", encode(content=content))
+    assert answer.status == 200, answer.body
+    assert [size for size, _ in world.s3.stored.values()] == [len(content)]
+
+
+def test_the_text_route_does_not_read_a_form_of_many_large_fields(world):
+    body = multipart(content="hello", **{f"field{n}": "x" * MB for n in range(8)})
+    answer = call("/api/cli/upload/text", body)
+    assert answer.status == 413, answer.body
+    assert answer.received == 0
+    world.assert_nothing_stored()
+
+
+def test_many_small_files_are_not_held_in_memory(world):
+    files = [File(MB, f"clip{n}.mp4", field="files") for n in range(20)]
+    answer = upload_measured("/api/upload/batch", multipart(*files))
+    assert answer.status == 200, answer.body
+    assert sorted(world.s3.stored.values()) == sorted((f.size, f.sha()) for f in files)
+
+
+# ---------------------------------------------------------------------------
 # Cancel and failure: nothing is left behind (#70, #71)
 # ---------------------------------------------------------------------------
 

@@ -28,6 +28,7 @@ from typing import BinaryIO
 
 from fastapi import HTTPException, Request, Response, UploadFile
 from fastapi.routing import APIRoute
+from starlette.formparsers import MultiPartParser
 from starlette.requests import ClientDisconnect
 
 from app.dependencies import get_client_ip, get_optional_user
@@ -40,20 +41,27 @@ logger = logging.getLogger(__name__)
 
 # What a multipart body holds beside its files: boundaries, part headers, fields.
 MULTIPART_OVERHEAD_BYTES = 2 * 1024 * 1024
-# A form that is not multipart carries no file, and a text field holds 1 MB.
+# A form that is not multipart carries no file.
 MAX_URLENCODED_BYTES = 8 * 1024 * 1024
 # A JSON document: the longest allowed content (10M characters), escaped.
 MAX_DOCUMENT_BODY_BYTES = 64 * 1024 * 1024
-# Each text field may hold 1 MB in memory, so their number is bounded too.
+# A text field is held in memory, so its size and their number are bounded. No
+# field is near this, bar the content of a text upload.
+MAX_FIELD_BYTES = 64 * 1024
 MAX_FORM_FIELDS = 32
+# The content of a text upload: the form parser's own default.
+MAX_TEXT_FIELD_BYTES = 1024 * 1024
 # A smaller declared body is not worth a quota lookup before it arrives: the
 # handler checks the exact size anyway.
 EARLY_QUOTA_CHECK_BYTES = 8 * 1024 * 1024
 # Files up to this size stay in memory in the parser, and go to storage as bytes.
-_SMALL_FILE_BYTES = 1024 * 1024
+# One form may hold 40 of them.
+_SMALL_FILE_BYTES = 64 * 1024
+MultiPartParser.spool_max_size = _SMALL_FILE_BYTES
 # Text extraction reads the first 100,000 characters, at most 4 bytes each.
 _TEXT_HEAD_BYTES = 400_004
 _BODY_METHODS = frozenset({"POST", "PUT", "PATCH"})
+_FORM_TYPES = frozenset({"multipart/form-data", "application/x-www-form-urlencoded"})
 
 
 # ---------------------------------------------------------------------------
@@ -125,6 +133,8 @@ class BodyRule:
     room: Callable[[Request], Awaitable[Room | None]] | None = None
     # The endpoint also takes an unlabelled body as the file itself.
     raw_body: bool = False
+    # The most one text field of the form may hold.
+    max_field_bytes: int = MAX_FIELD_BYTES
 
 
 def bounded_body(rule: BodyRule):
@@ -207,10 +217,14 @@ async def _bounded(request: Request, rule: BodyRule) -> Request:
                 refuse_declared(limit, refusal)
 
     bounded = Request(scope, CappedReceive(request.receive, limit, refusal))
-    if rule.max_files and content_type == "multipart/form-data":
+    if rule.max_files and content_type in _FORM_TYPES:
         # Parsed here to set the limits; FastAPI reads the same parsed form.
         try:
-            await bounded.form(max_files=rule.max_files, max_fields=MAX_FORM_FIELDS)
+            await bounded.form(
+                max_files=rule.max_files,
+                max_fields=MAX_FORM_FIELDS,
+                max_part_size=rule.max_field_bytes,
+            )
         except ClientDisconnect as exc:
             raise _body_cut_off() from exc
     return bounded
