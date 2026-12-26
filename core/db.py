@@ -25,7 +25,7 @@ import re
 import threading
 import uuid
 from datetime import date, datetime, timezone
-from typing import Any
+from typing import Any, BinaryIO
 
 import asyncpg
 
@@ -798,7 +798,8 @@ class StorageBucket:
             region_name="us-east-1",
         )
 
-    def upload(self, path: str, file: bytes, file_options: dict | None = None):
+    def upload(self, path: str, file: bytes | BinaryIO, file_options: dict | None = None):
+        # A reader is sent as it is read, never held whole (NEX-64).
         ct = (file_options or {}).get("content-type", "application/octet-stream")
         self._client().put_object(
             Bucket=self._bucket, Key=path, Body=file, ContentType=ct

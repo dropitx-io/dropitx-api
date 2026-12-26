@@ -108,6 +108,30 @@ def claim_anon_quota(ip: str, total_bytes: int) -> bool:
         return True
 
 
+def anon_quota_left(ip: str) -> int | None:
+    """The bytes ``ip`` may still claim today, without claiming them.
+
+    Only an early answer for a large upload, before its body is read: the claim
+    stays the check that counts. None when no quota applies or the read fails.
+    """
+    if not (anon_quota_active() and ip and ip != "0.0.0.0"):
+        return None
+    try:
+        resp = (
+            get_admin_client()
+            .table("anon_upload_quota")
+            .select("bytes")
+            .eq("ip_hmac", _address_hmac(ip))
+            .eq("day", _today())
+            .execute()
+        )
+        used = int(resp.data[0]["bytes"]) if resp.data else 0
+        return max(int(settings.anon_daily_quota_bytes) - used, 0)
+    except Exception:
+        logger.warning("Anonymous quota read failed; the claim still applies", exc_info=True)
+        return None
+
+
 def refund_anon_quota(ip: str, total_bytes: int | None) -> None:
     """Give claimed bytes back (best effort) after a failed upload.
 

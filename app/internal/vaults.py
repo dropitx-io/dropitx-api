@@ -35,7 +35,6 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
-import inspect
 import logging
 import re
 import tempfile
@@ -61,6 +60,7 @@ from app.internal.e2ee import (
     resolve_identity,
 )
 from app.internal.storage import StorageLimitExceeded
+from app.internal.upload_body import CappedReceive, call_dependency
 from core.db import db_error
 from core.rate_limit import (
     check_bulk_download_rate_limit,
@@ -95,33 +95,6 @@ def _body_too_large(code: str, limit: int) -> HTTPException:
     return HTTPException(status_code=413, detail={"code": code, "max_bytes": limit})
 
 
-async def _call_dependency(request: Request, dependency):
-    """Call a dependency the way FastAPI would for this app, honouring
-    `app.dependency_overrides` (the test and the embedding app's hook)."""
-    target = request.app.dependency_overrides.get(dependency, dependency)
-    result = target(request) if inspect.signature(target).parameters else target()
-    return await result if inspect.isawaitable(result) else result
-
-
-class _CappedReceive:
-    """An ASGI `receive` that aborts the request once more than `limit` body
-    bytes have arrived: a chunked body has no Content-Length to refuse up front."""
-
-    def __init__(self, receive, limit: int, code: str):
-        self._receive = receive
-        self._limit = limit
-        self._code = code
-        self.seen = 0
-
-    async def __call__(self):
-        message = await self._receive()
-        if message["type"] == "http.request":
-            self.seen += len(message.get("body", b""))
-            if self.seen > self._limit:
-                raise _body_too_large(self._code, self._limit)
-        return message
-
-
 class VaultRoute(APIRoute):
     """A route whose request body is bounded, and a writer authenticated, before
     the framework reads the body."""
@@ -149,10 +122,12 @@ class VaultRoute(APIRoute):
                 return await downstream(request)
 
             # Cheap checks first, then the account lookup, then the body.
-            user = await _call_dependency(request, get_optional_user)
+            user = await call_dependency(request, get_optional_user)
             await resolve_identity(request, user, "write")
 
-            capped = _CappedReceive(request.receive, limit, code)
+            capped = CappedReceive(
+                request.receive, limit, lambda: _body_too_large(code, limit)
+            )
             return await downstream(Request(request.scope, capped))
 
         return handler

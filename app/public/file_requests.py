@@ -9,13 +9,26 @@ from fastapi import APIRouter, Depends, HTTPException, Request, UploadFile, Form
 from fastapi.exceptions import HTTPException as HTTPExc
 
 from app.dependencies import get_client_ip
+from app.internal.stored_file import file_size
+from app.internal.upload_body import (
+    BodyRule,
+    Room,
+    UploadRoute,
+    account_room,
+    bounded_body,
+    put_stored,
+    stored_body,
+)
 from core.config import settings
 from core.object_keys import MAX_NAME_SEGMENT_BYTES, object_name_problem, safe_display_name, safe_object_name
 from core.rate_limit import check_upload_rate_limit, rate_limit_exceeded
 from core.supabase import get_admin_client
 
 logger = logging.getLogger(__name__)
-router = APIRouter()
+router = APIRouter(route_class=UploadRoute)
+
+# The ceiling of a request's own max_file_size_mb (models/file_request.py).
+_MAX_FILE_BYTES = 2000 * 1024 * 1024
 
 # Allowed MIME types (reuse from upload.py)
 _ALLOWED_TYPES: dict[str, str] = {
@@ -152,7 +165,39 @@ async def _claim_file_request_slot(client, request_id: str, file_bytes: int) -> 
     raise RuntimeError(f"Could not claim an upload slot for file request {request_id}")
 
 
+async def _file_request_room(request: Request) -> Room:
+    """What a file request takes, known before the body is read: its own size
+    limit and what its owner has left. A request that takes nothing answers
+    here, as the handler would."""
+    slug = request.path_params["slug"]
+    client = get_admin_client()
+    resp = await asyncio.to_thread(
+        lambda: client.table("file_requests")
+        .select("user_id, max_file_size_mb, is_active, expires_at")
+        .eq("slug", slug)
+        .execute(),
+    )
+    if not resp.data:
+        raise HTTPExc(status_code=404, detail="File request not found")
+    req = resp.data[0]
+    if not req["is_active"]:
+        raise HTTPExc(status_code=410, detail="This file request is no longer active")
+    if _is_expired(req["expires_at"]):
+        raise HTTPExc(status_code=410, detail="This file request has expired")
+
+    from app.internal.storage import sanitized_storage_limit
+
+    owner = await account_room(req["user_id"])
+    return Room(
+        free_bytes=owner.free_bytes,
+        # A stranger must not learn the owner's usage.
+        refusal=lambda: HTTPExc(status_code=413, detail=sanitized_storage_limit()),
+        max_file_bytes=req["max_file_size_mb"] * 1024 * 1024,
+    )
+
+
 @router.post("/requests/{slug}/upload", tags=["File Requests"], summary="Upload a file to a request (anonymous)")
+@bounded_body(BodyRule(max_bytes=lambda: _MAX_FILE_BYTES, room=_file_request_room))
 async def upload_to_file_request(
     request: Request,
     slug: str,
@@ -209,15 +254,15 @@ async def upload_to_file_request(
     if not content_type:
         raise HTTPExc(status_code=400, detail="Unsupported file type")
 
-    # Read and validate size
-    content_bytes = await file.read()
+    # Validate size; the file stays in its temporary file
+    size = file_size(file.file)
     max_size = req["max_file_size_mb"] * 1024 * 1024
-    if len(content_bytes) > max_size:
+    if size > max_size:
         raise HTTPExc(
             status_code=400,
             detail=f"File too large. Maximum size is {req['max_file_size_mb']} MB.",
         )
-    if len(content_bytes) == 0:
+    if size == 0:
         raise HTTPExc(status_code=400, detail="File is empty")
 
     # Storage capacity (PR 3): the file is stored on the request owner's
@@ -229,7 +274,7 @@ async def upload_to_file_request(
         sanitized_storage_limit,
     )
     try:
-        await ensure_storage_capacity(client, req["user_id"], len(content_bytes))
+        await ensure_storage_capacity(client, req["user_id"], size)
     except StorageLimitExceeded as exc:
         raise HTTPExc(status_code=413, detail=sanitized_storage_limit()) from exc
 
@@ -261,11 +306,13 @@ async def upload_to_file_request(
 
     # Upload to Supabase Storage
     try:
+        body = stored_body(file.file, size)
         await asyncio.to_thread(
-            lambda: client.storage.from_("html-files").upload(
+            lambda: put_stored(
+                client.storage.from_("html-files"),
                 storage_path,
-                content_bytes,
-                file_options={"content-type": content_type, "upsert": "true"},
+                body,
+                {"content-type": content_type, "upsert": "true"},
             ),
         )
     except Exception as exc:
@@ -279,7 +326,7 @@ async def upload_to_file_request(
         "storage_path": storage_path,
         "filename": filename,
         "mime_type": content_type,
-        "file_size": len(content_bytes),
+        "file_size": size,
         "uploader_name": uploader_name,
         "uploader_email": uploader_email,
     }
@@ -304,7 +351,7 @@ async def upload_to_file_request(
     # Claim one slot of the request atomically. The upload row was inserted,
     # so a failed claim undoes it: a limit that can be lost is no limit.
     try:
-        claimed = await _claim_file_request_slot(client, request_id, len(content_bytes))
+        claimed = await _claim_file_request_slot(client, request_id, size)
     except HTTPExc:
         raise
     except Exception as exc:
@@ -345,7 +392,7 @@ async def upload_to_file_request(
     return {
         "id": upload_row.get("id", ""),
         "filename": filename,
-        "file_size": len(content_bytes),
+        "file_size": size,
         "mime_type": content_type,
         "message": "File uploaded successfully",
     }

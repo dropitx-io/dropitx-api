@@ -10,12 +10,13 @@ from fastapi import APIRouter, Depends, UploadFile
 from fastapi.exceptions import HTTPException
 
 from app.dependencies import User, get_current_user
+from app.internal.upload_body import BodyRule, UploadRoute, bounded_body
 from core.db import PUBLIC_PREFIX, public_object_url
 from core.supabase import get_admin_client
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter()
+router = APIRouter(route_class=UploadRoute)
 
 # Allowed image MIME types
 _ALLOWED_TYPES: set[str] = {
@@ -37,6 +38,7 @@ _MAX_SIZE = 5 * 1024 * 1024  # 5 MB
 
 
 @router.post("/images/upload", tags=["Images"])
+@bounded_body(BodyRule(max_bytes=lambda: _MAX_SIZE))
 async def upload_image(
     file: UploadFile,
     user: User = Depends(get_current_user),
@@ -51,7 +53,7 @@ async def upload_image(
         )
 
     # Read and validate size
-    content_bytes = await file.read()
+    content_bytes = await file.read(_MAX_SIZE + 1)  # never more than the cap
     if len(content_bytes) > _MAX_SIZE:
         raise HTTPException(
             status_code=400, detail="Image too large. Maximum size is 5 MB."

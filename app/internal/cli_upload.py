@@ -20,6 +20,20 @@ from fastapi.responses import JSONResponse
 
 from app.dependencies import ApiKeyAuth, User, ensure_scope, get_client_ip, get_optional_user
 from app.internal.cancelled_upload import insert_with_cancel_rollback, upload_with_cancel_rollback
+from app.internal.stored_file import file_size
+from app.internal.upload_body import (
+    MAX_TEXT_FIELD_BYTES,
+    BodyRule,
+    Room,
+    UploadRoute,
+    account_room,
+    body_too_large,
+    bounded_body,
+    put_stored,
+    spool_body,
+    stored_body,
+    text_head,
+)
 from core.config import settings
 from core.extract_text import extract_text_from_html, extract_text_from_markdown
 from core.nanoid import generate_delete_token, generate_slug
@@ -29,7 +43,7 @@ from core.db import db_error
 from core.supabase import get_admin_client
 
 logger = logging.getLogger(__name__)
-router = APIRouter(prefix="/cli", tags=["CLI"])
+router = APIRouter(prefix="/cli", tags=["CLI"], route_class=UploadRoute)
 
 # Reuse the same allowed types from internal upload
 from app.internal.upload import (
@@ -156,7 +170,16 @@ def _resolve_content_type_from_bytes(data: bytes, filename: str | None) -> str |
     return "application/octet-stream"
 
 
+async def _cli_room(request: Request) -> Room | None:
+    """The room of an upload with an API key; one without has no account."""
+    auth = await _get_api_key_user(request)
+    if auth is None or not auth.allows("write"):
+        return None
+    return await account_room(auth.user_id)
+
+
 @router.post("/upload", tags=["CLI"])
+@bounded_body(BodyRule(max_bytes=lambda: _MAX_SIZE_BINARY, room=_cli_room, raw_body=True))
 async def cli_upload(
     request: Request,
     # Multipart form fields (optional — used when file is uploaded via form)
@@ -219,17 +242,19 @@ async def cli_upload(
     if api_key_auth:
         ensure_scope(api_key_auth, "write")
     
-    # Read content
+    # Find the content. It stays in a temporary file, never read whole.
     if file is not None:
         # Multipart form upload
-        content_bytes = await file.read()
         filename = file.filename or "upload"
-        content_type = _resolve_content_type(file) or _resolve_content_type_from_bytes(content_bytes, filename)
+        content_type = _resolve_content_type(file) or _resolve_content_type_from_bytes(b"", filename)
     else:
         # Raw body upload
-        content_bytes = await request.body()
-        if not content_bytes:
-            raise HTTPException(status_code=400, detail="No file provided. Use multipart form or pipe content.")
+        no_file = HTTPException(status_code=400, detail="No file provided. Use multipart form or pipe content.")
+        if request.headers.get("content-type", "").lower().startswith("multipart/form-data"):
+            raise no_file  # a form with no file field; its body is already read
+        file = await spool_body(request)
+        if file_size(file.file) == 0:
+            raise no_file
         filename = None
         content_type = "application/octet-stream"
     
@@ -237,14 +262,15 @@ async def cli_upload(
         raise HTTPException(status_code=400, detail="Unsupported file type")
     
     # Validate size
+    size = file_size(file.file)
     is_binary = content_type not in _TEXT_TYPES
     max_size = _MAX_SIZE_BINARY if is_binary else _MAX_SIZE_TEXT
-    if len(content_bytes) > max_size:
+    if size > max_size:
         raise HTTPException(
             status_code=400,
             detail=f"File too large. Maximum size is {max_size // (1024*1024)} MB.",
         )
-    if len(content_bytes) == 0:
+    if size == 0:
         raise HTTPException(status_code=400, detail="File is empty")
     
     # Validate slug (must be alphanumeric, 3-32 chars)
@@ -277,13 +303,13 @@ async def cli_upload(
     client = get_admin_client()
     from app.internal.storage import ensure_storage_capacity
     await ensure_storage_capacity(
-        client, api_key_auth.user_id if api_key_auth else None, len(content_bytes),
+        client, api_key_auth.user_id if api_key_auth else None, size,
     )
     
     # Extract text for search
     plain_text = ""
     if content_type in _TEXT_TYPES:
-        content_str = content_bytes.decode("utf-8", errors="replace")
+        content_str = text_head(file)
         if content_type in ("text/html", "text/htm"):
             plain_text = extract_text_from_html(content_str)
         else:
@@ -302,7 +328,7 @@ async def cli_upload(
         "is_private": False,
         "delete_token": delete_token,
         "content_text": plain_text[:5000] if plain_text else None,
-        "file_size": len(content_bytes),
+        "file_size": size,
         "mime_type": content_type,
         "source": "upload",  # readers pick the bucket from source; CLI files go to html-files
         "encrypted": False,
@@ -334,11 +360,13 @@ async def cli_upload(
     # Upload to storage only after the row has claimed the slug. If it fails,
     # remove the row this request inserted so the slug is free again.
     try:
+        body = stored_body(file.file, size)  # its own reader: the thread may outlive `file`
         await upload_with_cancel_rollback(
-            lambda: client.storage.from_("html-files").upload(
+            lambda: put_stored(
+                client.storage.from_("html-files"),
                 storage_path,
-                content_bytes,
-                file_options={"content-type": content_type, "upsert": "true"},
+                body,
+                {"content-type": content_type, "upsert": "true"},
             ),
             bucket="html-files",
             key=storage_path,
@@ -368,7 +396,7 @@ async def cli_upload(
         "url": share_url,
         "filename": filename or f"{slug}.{ext}",
         "deleteToken": delete_token,
-        "size": len(content_bytes),
+        "size": size,
         "expires_at": expires_at,
         "burn_after_reading": burn,
         "password_protected": bool(password),
@@ -383,6 +411,14 @@ async def cli_upload(
 
 
 @router.post("/upload/text", tags=["CLI"])
+@bounded_body(
+    BodyRule(
+        max_bytes=lambda: MAX_TEXT_FIELD_BYTES,
+        too_large=body_too_large,
+        room=_cli_room,
+        max_field_bytes=MAX_TEXT_FIELD_BYTES,
+    )
+)
 async def cli_upload_text(
     request: Request,
     content: str = Form(...),

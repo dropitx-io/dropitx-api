@@ -9,7 +9,8 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
 
 from app.dependencies import User, get_current_user
-from app.internal.stored_file import content_json_response, spool
+from app.internal.stored_file import content_json_response, file_size as handle_size, spool
+from app.internal.upload_body import put_stored, stored_body
 from app.v1.document_helpers import (
     content_gone_410,
     content_is_gone,
@@ -445,13 +446,14 @@ async def restore_version(
     else:
         content_type = f"{share_row.get('mime_type') or 'text/html'}; charset=utf-8"
     try:
-        content_bytes = await asyncio.to_thread(
-            lambda: client.storage.from_(_BUCKET).download(restored_storage_path)
-        )
+        # Through a temporary file: a saved upload can be 500 MB (NEX-64).
+        handle = await asyncio.to_thread(spool, client.storage.from_(_BUCKET), restored_storage_path)
+        restored_size = handle_size(handle)
+        restored_body = stored_body(handle, restored_size)  # a reader of its own
+        handle.close()
     except Exception as exc:
         logger.error("Storage update failed during restore: %s", exc)
         raise HTTPException(status_code=500, detail="Failed to restore content") from exc
-    restored_size = len(content_bytes)
     # Storage capacity (PR 3), before anything is stored — before the snapshot
     # below as well: the current content stays counted (it becomes the
     # snapshot), so only the restored bytes are new.
@@ -494,10 +496,11 @@ async def restore_version(
 
     try:
         await asyncio.to_thread(
-            lambda: client.storage.from_(_BUCKET).upload(
+            lambda: put_stored(
+                client.storage.from_(_BUCKET),
                 share_storage_path,
-                content_bytes,
-                file_options={"content-type": content_type, "upsert": "true"},
+                restored_body,
+                {"content-type": content_type, "upsert": "true"},
             ),
         )
     except Exception as exc:
@@ -671,14 +674,16 @@ async def save_version(
     if storage_path:
         candidate = _version_storage_path(slug, next_version, encrypted=is_encrypted)
         try:
-            content_bytes = await asyncio.to_thread(
-                lambda: client.storage.from_(_BUCKET).download(storage_path)
-            )
+            handle = await asyncio.to_thread(spool, client.storage.from_(_BUCKET), storage_path)
+            size = handle_size(handle)
+            body = stored_body(handle, size)  # a reader of its own
+            handle.close()
             await asyncio.to_thread(
-                lambda: client.storage.from_(_BUCKET).upload(
+                lambda: put_stored(
+                    client.storage.from_(_BUCKET),
                     candidate,
-                    content_bytes,
-                    file_options={
+                    body,
+                    {
                         "content-type": (
                             "application/octet-stream" if is_encrypted
                             else "text/html; charset=utf-8"
@@ -689,7 +694,7 @@ async def save_version(
             # The snapshot's own byte length (PR 3), recorded only after the
             # snapshot upload succeeded: no object, no row, no size (security
             # review note on the over-count edge).
-            snapshot_size = len(content_bytes)
+            snapshot_size = size
             snapshot_path = candidate
         except Exception:
             logger.warning("Failed to snapshot %s for version %d of slug=%s",
