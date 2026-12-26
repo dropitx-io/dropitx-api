@@ -105,6 +105,7 @@ class GroupFile(BaseModel):
     download_count: int = 0
     max_downloads: int | None = None
     has_password: bool = False
+    is_private: bool = False
     burn_after_reading: bool = False
     one_time_download: bool = False
 
@@ -118,6 +119,7 @@ class GroupFile(BaseModel):
             download_count=row.get("download_count") or 0,
             max_downloads=row.get("max_downloads"),
             has_password=bool(row.get("password_hash")),
+            is_private=bool(row.get("is_private")),
             burn_after_reading=bool(row.get("burn_after_reading")),
             one_time_download=bool(row.get("one_time_download")),
         )
