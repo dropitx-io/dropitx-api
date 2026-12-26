@@ -28,6 +28,10 @@ COPY --from=builder /usr/local/bin /usr/local/bin
 
 COPY . .
 
+# glibc keeps up to 8 memory arenas per core and hands little back; file chunks
+# are read in many threads, so without a cap they add up past the 512 Mi limit.
+ENV MALLOC_ARENA_MAX=2
+
 EXPOSE 8000
 
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]

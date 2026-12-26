@@ -7,6 +7,8 @@ video/audio (inline player), and text (first N lines).
 from __future__ import annotations
 
 import asyncio
+import codecs
+import contextlib
 import logging
 import mimetypes
 from typing import Literal
@@ -16,7 +18,8 @@ from pydantic import BaseModel
 
 from app.public.shares import _check_download_limit, _fetch_share
 from app.dependencies import User, get_client_ip, get_optional_user
-from core.db import public_object_url
+from app.internal.stored_file import CHUNK
+from core.db import StorageBucket, public_object_url
 from core.rate_limit import check_public_read_rate_limit, rate_limit_exceeded
 from core.share_urls import share_page_url
 from core.supabase import get_admin_client
@@ -249,6 +252,28 @@ def _classify_preview(mime_type: str, filename: str) -> tuple[PreviewType, str |
     return ("unsupported", None)
 
 
+def _read_text_head(store: StorageBucket, path: str) -> tuple[str, int]:
+    """The first _MAX_TEXT_PREVIEW characters of a stored text and its line count.
+
+    Reads chunk by chunk: a previewed file can be 500 MB. Blocking.
+    """
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    head = ""
+    newlines = 0
+
+    def take(text: str) -> None:
+        nonlocal head, newlines
+        newlines += text.count("\n")
+        if len(head) < _MAX_TEXT_PREVIEW:
+            head += text[: _MAX_TEXT_PREVIEW - len(head)]
+
+    with contextlib.closing(store.iter_chunks(path, CHUNK)) as chunks:
+        for chunk in chunks:
+            take(decoder.decode(chunk))
+    take(decoder.decode(b"", final=True))
+    return head, newlines + 1
+
+
 def _build_thumbnail_url(storage_path: str) -> str | None:
     """Build public URL for a thumbnail if it exists."""
     if "." not in storage_path:
@@ -338,27 +363,17 @@ async def get_share_preview(
     if preview_type in ("code", "markdown", "text"):
         try:
             client = get_admin_client()
-            resp = await asyncio.to_thread(
-                lambda: client.storage.from_(bucket).download(storage_path),
+            head, lines_total = await asyncio.to_thread(
+                _read_text_head, client.storage.from_(bucket), storage_path
             )
-            raw = resp.decode("utf-8", errors="replace") if isinstance(resp, bytes) else str(resp)
-
-            # Count total lines
-            all_lines = raw.split("\n")
-            lines_total = len(all_lines)
 
             if preview_type == "markdown":
                 # Return full markdown for client rendering (up to limit)
-                content = raw[:_MAX_TEXT_PREVIEW]
+                content = head
             else:
                 # Return first N lines for text/code
-                preview_lines = all_lines[:max_lines]
-                content = "\n".join(preview_lines)
-                lines_shown = len(preview_lines)
-
-                # Truncate if still too large
-                if len(content) > _MAX_TEXT_PREVIEW:
-                    content = content[:_MAX_TEXT_PREVIEW]
+                content = "\n".join(head.split("\n")[:max_lines])
+                lines_shown = min(max_lines, lines_total)
 
         except Exception as exc:
             logger.warning("Failed to fetch text content for preview %s: %s", slug, exc)
