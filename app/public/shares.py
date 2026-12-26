@@ -19,7 +19,14 @@ from app.public._share_auth import (
     require_share_accessible,
     viewer_access,
 )
-from app.internal.stored_file import CHUNK, content_json_response, file_size, iter_file, spool
+from app.internal.stored_file import (
+    CHUNK,
+    content_json_response,
+    file_size,
+    iter_file,
+    primed,
+    spool,
+)
 from core.content_disposition import content_disposition
 from core.rate_limit import (
     check_media_read_rate_limit,
@@ -798,14 +805,16 @@ async def download_share(
 
     store = client.storage.from_(bucket)
     try:
-        if row.get("one_time_download") or row.get("burn_after_reading"):
-            # The consume below removes the object: the answer comes from a copy.
+        if row.get("one_time_download") or row.get("burn_after_reading") or row.get("max_downloads"):
+            # Read whole before anything is counted: a failed read must not use up
+            # an allowance, and the consume below may remove the object.
             stored = await asyncio.to_thread(spool, store, storage_path)
             length = file_size(stored)
             body = iter_file(stored)
         else:
             length, etag = await asyncio.to_thread(store.stat, storage_path)
-            body = store.iter_range(storage_path, 0, length - 1, etag, CHUNK)
+            pieces = store.iter_range(storage_path, 0, length - 1, etag, CHUNK)
+            body = await asyncio.to_thread(primed, pieces)
     except Exception as exc:
         logger.error("Download failed for %s: %s", storage_path, exc)
         raise HTTPException(status_code=500, detail="Failed to download content") from exc
@@ -917,6 +926,12 @@ async def view_share_file(
 
     wanted = _byte_range(request.headers.get("range"), size)
     start, end = wanted or (0, size - 1)
+    try:
+        pieces = store.iter_range(storage_path, start, end, etag, CHUNK)
+        body = await asyncio.to_thread(primed, pieces)
+    except Exception as exc:
+        logger.error("Inline view failed for %s: %s", storage_path, exc)
+        raise HTTPException(status_code=500, detail="Failed to fetch content") from exc
 
     if start == 0 and end == size - 1:
         asyncio.create_task(_increment_view_count(row["id"]))
@@ -932,7 +947,7 @@ async def view_share_file(
     if wanted:
         headers["Content-Range"] = f"bytes {start}-{end}/{size}"
     return StreamingResponse(
-        store.iter_range(storage_path, start, end, etag, CHUNK),
+        body,
         status_code=206 if wanted else 200,
         media_type=media_type,
         headers=headers,

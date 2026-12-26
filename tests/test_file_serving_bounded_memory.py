@@ -19,6 +19,7 @@ import tracemalloc
 import zipfile
 
 import pytest
+from botocore.exceptions import ClientError
 from fastapi.responses import JSONResponse
 
 from app.dependencies import User, get_current_user, get_optional_user
@@ -578,3 +579,85 @@ def test_paused_readers_do_not_pile_up_memory(share, monkeypatch, route, message
     held = held_by_paused_readers(f"/api/shares/s1/{route}", messages)
 
     assert held < limit * 1024 * 1024, f"{held / 1024 / 1024:.0f} MiB held"
+
+
+# ---------------------------------------------------------------------------
+# A read that fails costs the share nothing
+# ---------------------------------------------------------------------------
+
+class BrokenS3(FakeS3):
+    """Storage that stops answering at byte `fail_from`, after the HEAD was fine.
+
+    With 0 it is an object replaced between the HEAD and the first read.
+    """
+
+    def __init__(self, obj: FakeObject, fail_from: int):
+        super().__init__(obj)
+        self.fail_from = fail_from
+
+    def get_object(self, Bucket, Key, Range=None, IfMatch=None):
+        answer = super().get_object(Bucket, Key, Range=Range, IfMatch=IfMatch)
+        body, fail_from = answer["Body"], self.fail_from
+        read = body.read
+
+        def read_or_fail(amount=None):
+            if body.position >= fail_from:
+                raise ClientError({"Error": {"Code": "PreconditionFailed"}}, "GetObject")
+            return read(amount)
+
+        body.read = read_or_fail
+        return answer
+
+
+@pytest.fixture
+def counted(monkeypatch):
+    """Every view and download the request counted."""
+    seen = []
+
+    def recorder(kind):
+        async def record(share_id):
+            seen.append(kind)
+
+        return record
+
+    monkeypatch.setattr(shares_mod, "_increment_view_count", recorder("view"))
+    monkeypatch.setattr(shares_mod, "_increment_download_count", recorder("download"))
+    return seen
+
+
+def break_storage(monkeypatch, fail_from: int):
+    broken = BrokenS3(FakeObject(VIDEO_SIZE), fail_from)
+    monkeypatch.setattr(StorageBucket, "_client", lambda self: broken)
+
+
+@pytest.mark.parametrize(
+    "route, change",
+    [("download", {}), ("download", {"max_downloads": 1}), ("raw", {})],
+    ids=["download", "limited-download", "raw"],
+)
+def test_a_read_that_fails_at_the_first_byte_counts_nothing(share, counted, monkeypatch, route, change):
+    share.update(change)
+    break_storage(monkeypatch, fail_from=0)
+
+    assert call(f"/api/shares/s1/{route}").status == 500
+    assert counted == []
+
+
+def test_a_limited_download_that_fails_midway_uses_no_allowance(share, counted, monkeypatch):
+    share["max_downloads"] = 1
+    break_storage(monkeypatch, fail_from=shares_mod.CHUNK)
+
+    assert call("/api/shares/s1/download").status == 500
+    assert counted == []
+
+
+def test_a_limited_download_streams_the_whole_file_and_counts_once(share, counted, monkeypatch):
+    share["max_downloads"] = 1
+    obj = store(monkeypatch, FakeObject(VIDEO_SIZE))
+
+    answer, peak = peak_of(lambda: call("/api/shares/s1/download"))
+
+    assert answer.status == 200
+    assert_bounded(peak)
+    assert answer.digest.hexdigest() == obj.sha256()
+    assert sorted(counted) == ["download", "view"]

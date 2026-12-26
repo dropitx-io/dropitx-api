@@ -5,9 +5,9 @@ one may read it whole or build a whole base64 copy of it. Two ways here:
 
 - A response paced by its client (download, inline view) reads the object with
   short ranged GETs: see ``StorageBucket.iter_range``.
-- A response that has to see the whole object before it can answer, or that
-  outlives the object (burn-after-reading, one-time), spools it to a temporary
-  file first and answers from that file.
+- A response that has to see the whole object before it can answer, that
+  outlives the object (burn-after-reading, one-time) or that uses up a download
+  allowance spools it to a temporary file first and answers from that file.
 """
 
 from __future__ import annotations
@@ -15,6 +15,7 @@ from __future__ import annotations
 import base64
 import codecs
 import contextlib
+import itertools
 import json
 import tempfile
 import uuid
@@ -50,6 +51,16 @@ def spool(store: StorageBucket, path: str) -> tempfile.SpooledTemporaryFile:
         raise
     handle.seek(0)
     return handle
+
+
+def primed(pieces: Iterator[bytes]) -> Iterator[bytes]:
+    """`pieces` with the first one already read, so that storage which fails to
+    give it raises here, before anything is counted or answered.
+
+    Blocking: call it in a thread.
+    """
+    first = next(pieces, None)
+    return pieces if first is None else itertools.chain((first,), pieces)
 
 
 def file_size(handle: tempfile.SpooledTemporaryFile) -> int:
