@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import unicodedata
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, Request
@@ -13,7 +14,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from app.dependencies import User, get_client_ip, get_current_user
 from app.internal.cancelled_upload import insert_with_cancel_rollback, upload_with_cancel_rollback
-from app.internal.upload_body import DOCUMENT_BODY, UploadRoute, bounded_body
+from app.internal.upload_body import DOCUMENT_BODY, UploadRoute, bounded_body, call_dependency
 from app.v1.document_helpers import content_gone_410, content_is_gone, guard_content_not_gone, share_gone_now
 from core.extract_text import extract_text_from_html, extract_text_from_markdown
 from core.language_detect import detect_language
@@ -117,8 +118,16 @@ class PublishResponse(BaseModel):
     language: str | None = None
 
 
+async def _signed_in_first(request: Request) -> None:
+    """A published body may be 64 MiB: none of it is read for a caller who is not signed in."""
+    await call_dependency(request, get_current_user)
+
+
+_PUBLISH_BODY = replace(DOCUMENT_BODY, before_read=_signed_in_first)
+
+
 @router.post("/publish", response_model=PublishResponse, tags=["Publish"])
-@bounded_body(DOCUMENT_BODY)
+@bounded_body(_PUBLISH_BODY)
 async def publish(
     body: PublishRequest,
     request: Request,
@@ -318,7 +327,7 @@ class UpdatePublishRequest(BaseModel):
 
 
 @router.put("/publish/{slug}", response_model=PublishResponse, tags=["Publish"])
-@bounded_body(DOCUMENT_BODY)
+@bounded_body(_PUBLISH_BODY)
 async def update_publish(
     slug: str,
     body: UpdatePublishRequest,

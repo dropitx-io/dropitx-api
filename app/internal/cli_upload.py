@@ -93,10 +93,13 @@ async def _get_api_key_user(request: Request) -> ApiKeyAuth | None:
     if not raw_key:
         raw_key = request.headers.get("x-api-key")
     
-    if not raw_key:
-        return None
-    
-    if not raw_key.startswith(("shk_", "sht_")):
+    return await _key_auth(raw_key)
+
+
+async def _key_auth(raw_key: str | None) -> ApiKeyAuth | None:
+    """Who `raw_key` acts as; None for a key that is unknown, revoked, or a team
+    key whose holder has left the team."""
+    if not raw_key or not raw_key.startswith(("shk_", "sht_")):
         return None
     
     key_hash = hash_api_key(raw_key)
@@ -212,30 +215,8 @@ async def cli_upload(
         raise rate_limit_exceeded(rate)
     
     # Get API key auth (optional)
-    api_key_auth = None
-    if x_api_key:
-        if x_api_key.startswith(("shk_", "sht_")):
-            key_hash = hash_api_key(x_api_key)
-            try:
-                client = get_admin_client()
-                resp = await asyncio.to_thread(
-                    lambda: client.table("api_keys")
-                    .select("id, user_id, team_id, scopes, revoked_at")
-                    .eq("key_hash", key_hash)
-                    .execute(),
-                )
-                rows = resp.data or []
-                if rows and rows[0].get("revoked_at") is None:
-                    row = rows[0]
-                    api_key_auth = ApiKeyAuth(
-                        user_id=row["user_id"],
-                        key_id=row["id"],
-                        team_id=row.get("team_id"),
-                        scopes=tuple(row.get("scopes") or ()),
-                    )
-            except Exception:
-                pass
-    
+    api_key_auth = await _key_auth(x_api_key)
+
     # Also try Authorization header
     if not api_key_auth:
         api_key_auth = await _get_api_key_user(request)
@@ -442,28 +423,7 @@ async def cli_upload_text(
         raise rate_limit_exceeded(rate)
     
     # Get API key auth (optional)
-    api_key_auth = None
-    if x_api_key and x_api_key.startswith(("shk_", "sht_")):
-        key_hash = hash_api_key(x_api_key)
-        try:
-            client = get_admin_client()
-            resp = await asyncio.to_thread(
-                lambda: client.table("api_keys")
-                .select("id, user_id, team_id, scopes, revoked_at")
-                .eq("key_hash", key_hash)
-                .execute(),
-            )
-            rows = resp.data or []
-            if rows and rows[0].get("revoked_at") is None:
-                row = rows[0]
-                api_key_auth = ApiKeyAuth(
-                    user_id=row["user_id"],
-                    key_id=row["id"],
-                    team_id=row.get("team_id"),
-                    scopes=tuple(row.get("scopes") or ()),
-                )
-        except Exception:
-            pass
+    api_key_auth = await _key_auth(x_api_key)
     if api_key_auth:
         ensure_scope(api_key_auth, "write")
     

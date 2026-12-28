@@ -4,17 +4,18 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from dataclasses import replace
 from datetime import datetime, timezone
 
 from typing import Literal
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field
 
 from app.dashboard.team_helpers import record_share_removed, record_team_event
-from app.dependencies import ApiKeyAuth, ensure_scope, require_scope
+from app.dependencies import ApiKeyAuth, ensure_scope, get_api_key, require_scope
 from app.internal.storage import ensure_storage_capacity
-from app.internal.upload_body import DOCUMENT_BODY, UploadRoute, bounded_body
+from app.internal.upload_body import DOCUMENT_BODY, UploadRoute, bounded_body, call_dependency
 from app.v1.document_helpers import (
     bucket_for,
     content_gone_410,
@@ -187,8 +188,16 @@ def _compute_expires_at(expires_in: int | None) -> str | None:
 # ---------------------------------------------------------------------------
 
 
+async def _write_key_first(request: Request) -> None:
+    """A document body may be 64 MiB: none of it is read without a key that may write."""
+    ensure_scope(await call_dependency(request, get_api_key), "write")
+
+
+_DOCUMENT_WRITE = replace(DOCUMENT_BODY, before_read=_write_key_first)
+
+
 @router.post("", response_model=DocumentResponse, status_code=201, summary="Create document")
-@bounded_body(DOCUMENT_BODY)
+@bounded_body(_DOCUMENT_WRITE)
 async def create_document(
     body: DocumentCreate,
     response: Response,
@@ -377,7 +386,7 @@ async def get_document(
 
 
 @router.patch("/{slug}", response_model=DocumentResponse, summary="Update document")
-@bounded_body(DOCUMENT_BODY)
+@bounded_body(_DOCUMENT_WRITE)
 async def update_document(
     slug: str,
     body: DocumentUpdate,

@@ -60,7 +60,7 @@ from app.internal.e2ee import (
     resolve_identity,
 )
 from app.internal.storage import StorageLimitExceeded
-from app.internal.upload_body import CappedReceive, call_dependency
+from app.internal.upload_body import CappedReceive, call_dependency, own_body_limit
 from core.db import db_error
 from core.rate_limit import (
     check_bulk_download_rate_limit,
@@ -125,6 +125,7 @@ class VaultRoute(APIRoute):
             user = await call_dependency(request, get_optional_user)
             await resolve_identity(request, user, "write")
 
+            own_body_limit(request)
             capped = CappedReceive(
                 request.receive, limit, lambda: _body_too_large(code, limit)
             )

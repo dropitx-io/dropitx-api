@@ -39,6 +39,11 @@ from core.supabase import get_admin_client
 
 logger = logging.getLogger(__name__)
 
+# The most a request body may hold on a route that sets no limit of its own
+# (NEX-109). The largest one those routes are meant to take is a comment: 5,000
+# characters of 12 bytes each in escaped JSON.
+DEFAULT_MAX_BODY_BYTES = 64 * 1024
+_OWN_LIMIT = "dropitx.own_body_limit"
 # What a multipart body holds beside its files: boundaries, part headers, fields.
 MULTIPART_OVERHEAD_BYTES = 2 * 1024 * 1024
 # A form that is not multipart carries no file.
@@ -72,7 +77,11 @@ async def call_dependency(request: Request, dependency):
     """Call a dependency the way FastAPI would for this app, honouring
     `app.dependency_overrides` (the test and the embedding app's hook)."""
     target = request.app.dependency_overrides.get(dependency, dependency)
-    result = target(request) if inspect.signature(target).parameters else target()
+    # A parameter with a default (`lambda key=key: key`) is not asking for the request.
+    wants_request = any(
+        p.default is p.empty for p in inspect.signature(target).parameters.values()
+    )
+    result = target(request) if wants_request else target()
     return await result if inspect.isawaitable(result) else result
 
 
@@ -93,6 +102,45 @@ class CappedReceive:
             if self.seen > self._limit:
                 raise self._refusal()
         return message
+
+
+def own_body_limit(request: Request) -> None:
+    """Say that the caller bounds this request's body itself, so that
+    `DefaultBodyLimit` leaves it alone."""
+    request.scope[_OWN_LIMIT] = True
+
+
+def _over_default_limit() -> HTTPException:
+    return HTTPException(
+        status_code=413,
+        detail=f"Request body too large. Maximum size is {DEFAULT_MAX_BODY_BYTES // 1024} KB.",
+    )
+
+
+class DefaultBodyLimit:
+    """Middleware: every request body is bounded while it is read, unless its
+    route says it has a limit of its own (`own_body_limit`). A new route is
+    therefore bounded without doing anything."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        declared = dict(scope["headers"]).get(b"content-length", b"")
+        capped = CappedReceive(receive, DEFAULT_MAX_BODY_BYTES, _over_default_limit)
+
+        async def bounded():
+            # Asked at read time: by then the route has been chosen.
+            if scope.get(_OWN_LIMIT):
+                return await receive()
+            if declared.isdigit() and int(declared) > DEFAULT_MAX_BODY_BYTES:
+                raise _over_default_limit()
+            return await capped()
+
+        await self.app(scope, bounded, send)
 
 
 def file_too_large(limit: int) -> HTTPException:
@@ -135,6 +183,8 @@ class BodyRule:
     raw_body: bool = False
     # The most one text field of the form may hold.
     max_field_bytes: int = MAX_FIELD_BYTES
+    # Raises for a caller whose body is not to be read at all.
+    before_read: Callable[[Request], Awaitable[None]] | None = None
 
 
 def bounded_body(rule: BodyRule):
@@ -205,6 +255,8 @@ async def _bounded(request: Request, rule: BodyRule) -> Request:
     max_bytes = rule.max_bytes()
     limit, refusal = limit_for(max_bytes)
     refuse_declared(limit, refusal)
+    if rule.before_read is not None:
+        await rule.before_read(request)
 
     if rule.room is not None and (declared is None or declared > EARLY_QUOTA_CHECK_BYTES):
         room = await rule.room(request)
@@ -243,6 +295,7 @@ class UploadRoute(APIRoute):
         async def handler(request: Request) -> Response:
             if request.method not in _BODY_METHODS:
                 return await downstream(request)
+            own_body_limit(request)
             bounded = await _bounded(request, rule)
             try:
                 return await downstream(bounded)

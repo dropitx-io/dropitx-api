@@ -17,6 +17,7 @@ from app.public.router import router as public_router
 from app.internal.router import router as internal_router
 from app.auth.router import router as auth_router
 from app.billing.router import router as billing_router
+from app.internal.upload_body import DefaultBodyLimit
 
 
 @asynccontextmanager
@@ -152,6 +153,8 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+# Added first, so it sits inside CORS: its 413 carries the CORS headers.
+app.add_middleware(DefaultBodyLimit)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origins if settings.allowed_origins != "*" else ["*"],
