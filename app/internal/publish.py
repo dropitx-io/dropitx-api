@@ -14,6 +14,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from app.dependencies import User, get_client_ip, get_current_user
 from app.internal.cancelled_upload import insert_with_cancel_rollback, upload_with_cancel_rollback
+from app.internal.upload import _TEXT_TYPES
 from app.internal.upload_body import DOCUMENT_BODY, UploadRoute, bounded_body, call_dependency
 from app.v1.document_helpers import content_gone_410, content_is_gone, guard_content_not_gone, share_gone_now
 from core.extract_text import extract_text_from_html, extract_text_from_markdown
@@ -419,8 +420,9 @@ async def update_publish(
     # (or plain update) that read the row before an encrypted update completed
     # loses here — the update moved storage_path to its own fresh key —
     # instead of winning afterwards and leaving two snapshots of one history.
-    # For plain rows the key is fixed (shares/<slug>.html), so the clause
-    # never bites there.
+    # Plain rows usually hold the fixed key (shares/<slug>.html); an upload
+    # keeps shares/<slug>.<ext>. Either way a plain row's key is stable, so
+    # the clause never bites there.
     expected_enc = existing.get("enc_version")
     expected_path = existing.get("storage_path")
     if was_encrypted and ("encrypted" not in body.model_fields_set or body.encrypted):
@@ -431,6 +433,25 @@ async def update_publish(
                 "message": "This share is encrypted; pass encrypted=false to turn encryption off",
             },
         )
+
+    # PUT here writes editor text into the object the row names. A plain row
+    # holding a non-text file (an image, video, pdf, archive upload) would get
+    # that text stored under its binary content type, so readers would get a
+    # broken file. Refused before the history copy and before anything is
+    # stored, with the same shape as the refusals above. The list is what the
+    # upload routes store as text (app/internal/upload.py _TEXT_TYPES).
+    # Encrypted rows are exempt: turning encryption off writes the editor page
+    # to the fixed key and moves the row to text/html, as before this change.
+    if not was_encrypted:
+        row_mime = (existing.get("mime_type") or "").split(";")[0].strip().lower()
+        if row_mime and row_mime not in _TEXT_TYPES:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "binary_share_unsupported",
+                    "message": f"Only text shares can be updated here; this share is stored as {row_mime}",
+                },
+            )
 
     # Save old version (A8); an encrypted current state keeps its own wrapped DEK.
     # The inserted row comes back so a lost race can delete exactly this snapshot.
@@ -445,7 +466,7 @@ async def update_publish(
     )
 
     # Upload new content; the share keeps the content type it was published with.
-    # A plain share is rewritten at the key its row names, whatever that key is:
+    # A plain text share is rewritten at the key its row names, whatever that key is:
     # readers follow the row, so a write to any other key would answer success
     # and keep showing the old text. Turning encryption off writes the share's
     # plain key and moves the row to it below.

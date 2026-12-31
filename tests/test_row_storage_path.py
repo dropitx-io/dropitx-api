@@ -61,6 +61,9 @@ class Moved:
     def read(self, path: str = "content") -> str:
         return self.fetch(path).text
 
+    def versions(self) -> list:
+        return self.seed.db.table("share_versions").select("*").eq("share_slug", self.slug).execute().data
+
     def key_auth(self) -> dict:
         return {**unique_ip(), "Authorization": f"Bearer {self.seed.api_key(self.owner)}"}
 
@@ -98,9 +101,9 @@ def test_raw_serves_a_moved_media_key(moved_png):
     assert moved_png.fetch("raw").content == PNG
 
 
-@pytest.mark.parametrize("ext", ["html", "md"])
-def test_an_update_is_what_readers_see(ext, client, seed):
-    moved = Moved(client, seed, ext)
+@pytest.mark.parametrize("ext,mime", [("html", "text/html"), ("md", "text/markdown"), ("txt", "text/plain")])
+def test_an_update_is_what_readers_see(ext, mime, client, seed):
+    moved = Moved(client, seed, ext=ext, mime=mime)
 
     resp = moved.publish()
 
@@ -108,6 +111,20 @@ def test_an_update_is_what_readers_see(ext, client, seed):
     assert moved.stored(moved.row()["storage_path"]) == NEW.encode()
     assert moved.stored(moved.fixed) is None
     assert "new body" in moved.read()
+
+
+@pytest.mark.parametrize("ext,mime", [("png", "image/png"), ("mp4", "video/mp4"), ("pdf", "application/pdf")])
+def test_an_update_of_a_non_text_share_refuses(ext, mime, client, seed):
+    moved = Moved(client, seed, ext=ext, mime=mime)
+    versions_before = moved.versions()
+
+    resp = moved.publish()
+
+    assert resp.status_code == 409, resp.text
+    assert resp.json()["detail"]["code"] == "binary_share_unsupported"
+    assert moved.row()["storage_path"] == moved.key
+    assert moved.stored(moved.key) == OLD
+    assert moved.versions() == versions_before
 
 
 def test_an_update_without_a_history_copy_changes_nothing(moved, monkeypatch):
