@@ -129,10 +129,12 @@ def _parse_before(value: str | None) -> tuple[str, str] | None:
     try:
         raw = base64.b64decode(value + "=" * (-len(value) % 4), altchars=b"-_", validate=True)
         created_at, grant_id = raw.decode("ascii").split("|")
-        if datetime.fromisoformat(created_at).tzinfo is None:
+        moment = datetime.fromisoformat(created_at)
+        if moment.tzinfo is None:
             raise ValueError("no time zone")
-        return created_at, str(uuid.UUID(grant_id))
-    except ValueError as exc:
+        # The database reads the time in UTC, so it must still be a date there.
+        return moment.astimezone(timezone.utc).isoformat(), str(uuid.UUID(grant_id))
+    except (ValueError, OverflowError) as exc:
         raise _bad("invalid_cursor", "before must be a next_cursor from an earlier answer") from exc
 
 

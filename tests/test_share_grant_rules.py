@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import uuid
 from pathlib import Path
 
@@ -347,6 +348,11 @@ def test_a_list_answers_100_at_most_by_default(client, seed):
     assert len(body["grants"]) == 100 and body["next_cursor"]
 
 
+def _cursor(created_at: str) -> str:
+    """A `before` value written by hand, in the shape of the server's own."""
+    return base64.urlsafe_b64encode(f"{created_at}|{uuid.UUID(int=0)}".encode()).rstrip(b"=").decode()
+
+
 @pytest.mark.parametrize(
     "params, code",
     [
@@ -355,6 +361,9 @@ def test_a_list_answers_100_at_most_by_default(client, seed):
         ({"limit": "ten"}, "invalid_limit"),
         ({"before": "not-a-cursor"}, "invalid_cursor"),
         ({"before": "AAAA"}, "invalid_cursor"),
+        # A time that Python reads but that falls outside the years 1 to 9999 in UTC.
+        ({"before": _cursor("0001-01-01T00:00:00+23:59")}, "invalid_cursor"),
+        ({"before": _cursor("9999-12-31T23:59:59-23:59")}, "invalid_cursor"),
     ],
 )
 def test_a_bad_page_request_is_refused(client, seed, params, code):
