@@ -73,15 +73,12 @@ def test_a1_failed_history_delete_is_pending_and_leaves_no_image(client, seed, m
     img = upload_image(client, seed, owner)
     content = img_reference(img["url"])
     slug = publish_page(client, seed, owner, content)
-    # a plain history snapshot, so there is a history delete to race
-    html = seed.db.storage.from_("html-files")
-    version_path = f"versions/{slug}/1.html"
-    html.upload(version_path, content.encode(), file_options={"content-type": "text/html"})
-    seed.objects.append(version_path)
+    # a plain history row, so there is a history delete to race; no object,
+    # so the account stays what the test states below
     seed.db.table("share_versions").insert({
         "share_slug": slug,
         "content_text": "page",
-        "storage_path": version_path,
+        "storage_path": None,
         "version_num": 1,
     }).execute()
 
@@ -126,12 +123,12 @@ def test_a2_failed_removal_in_the_second_bucket_is_pending(client, seed, monkeyp
 
     def remove_boom_for_html_sweep(self, paths):
         # The sweep of the shares bucket succeeds; the html-files sweep (the
-        # second bucket) raises. Plain keys and thumbnails only: the container
-        # drop (.dxe) and the image retire (public/uploads) pass through, so
-        # both run for real on this path.
+        # second bucket) raises. Plain keys only: the thumbnail removal
+        # happened before the switch, the container drop (.dxe) and the image
+        # retire (public/uploads) pass through, so both run for real here.
         if (
             self._bucket == "html-files"
-            and not any(p.startswith("public/uploads/") for p in paths)
+            and not any(p.startswith("public/") for p in paths)
             and not any(p.endswith(".dxe") for p in paths)
         ):
             raise RuntimeError("sweep failed in the second bucket")
@@ -721,9 +718,11 @@ def test_c3_encrypt_row_changed_during_the_upload_answers_409(client, seed, monk
     owner = seed.user()
     share = seed.share(owner, body="<p>page</p>", content="<p>page</p>", content_text="page")
     row = row_of(seed, share["slug"])
-    original_update = StorageBucket.update
+    original_upload = StorageBucket.upload
 
     def update_and_touch(self, path, file, file_options=None):
+        if not path.startswith(f"shares/{slug}/"):
+            return original_upload(self, path, file, file_options)
         result = original_upload(self, path, file, file_options)
         _touch_row(seed, share)
         return result
@@ -790,6 +789,8 @@ def test_c3_reencrypt_row_changed_during_the_upload_answers_409(client, seed, mo
     original_upload = StorageBucket.upload
 
     def update_and_touch(self, path, file, file_options=None):
+        if not path.startswith(f"shares/{slug}/"):
+            return original_upload(self, path, file, file_options)
         result = original_upload(self, path, file, file_options)
         _touch_row(seed, share)
         return result

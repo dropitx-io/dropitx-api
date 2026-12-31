@@ -45,6 +45,9 @@ class Moved:
         bucket = seed.db.storage.from_("html-files")
         bucket.upload(self.key, OLD if body is None else body, file_options={"content-type": mime})
         seed.db.table("shares").update({"storage_path": self.key}).eq("slug", self.slug).execute()
+        if not at_fixed:
+            # the seeded share had no object at the fixed key
+            bucket.remove([self.fixed])
         seed.objects.append(self.key)
 
     def row(self) -> dict:

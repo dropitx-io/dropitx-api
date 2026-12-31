@@ -212,10 +212,11 @@ async def _switch_to_ciphertext(
         "storage_path": storage_path,
         "file_size": file_size,
     }
-    if encrypted is not None:
-        update_data["encrypted"] = encrypted
+    if encryption_iv is not None:
         update_data["encryption_iv"] = encryption_iv
         update_data["encryption_salt"] = encryption_salt
+    if encrypted is not None:
+        update_data["encrypted"] = encrypted
     if password_hash is not None:
         update_data["password_hash"] = password_hash
     if clear_plain_content:

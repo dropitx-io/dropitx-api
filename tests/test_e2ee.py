@@ -1141,7 +1141,7 @@ def test_an_update_losing_the_encryption_race_answers_409_and_leaves_nothing(cli
 
     def upload_with_race(self, path, file, file_options=None):
         result = original_upload(self, path, file, file_options)
-        if path == f"shares/{slug}.html" and not raced["done"]:
+        if path.startswith(f"shares/{slug}/") and path.endswith(".html") and not raced["done"]:
             raced["done"] = True
             # The encryption transition runs to completion right now; only
             # after its last sweep does this request's plain upload land.
@@ -1193,7 +1193,7 @@ def test_a_restore_losing_the_encryption_race_answers_409_and_leaves_nothing(cli
 
     def upload_with_race(self, path, file, file_options=None):
         result = original_upload(self, path, file, file_options)
-        if path == f"shares/{slug}.html" and not raced["done"]:
+        if path.startswith(f"shares/{slug}/") and path.endswith(".html") and not raced["done"]:
             raced["done"] = True
             r = _encrypt_slug(client, slug, container, dek)
             assert r.status_code == 200, r.text
@@ -1232,7 +1232,7 @@ def test_a_turn_off_losing_a_turn_off_race_answers_409_and_keeps_the_first_snaps
 
     def upload_with_race(self, path, file, file_options=None):
         result = original_upload(self, path, file, file_options)
-        if path == f"shares/{slug}.html" and not raced["done"]:
+        if path.startswith(f"shares/{slug}/") and path.endswith(".html") and not raced["done"]:
             raced["done"] = True
             # The first turn-off completes while the second request sits
             # between its own snapshot and its upload.
@@ -1341,7 +1341,7 @@ def test_an_update_upload_landing_after_the_transition_is_removed(client, seed, 
     raced = {"done": False}
 
     def upload_transition_first(self, path, file, file_options=None):
-        if path == f"shares/{slug}.html" and not raced["done"]:
+        if path.startswith(f"shares/{slug}/") and path.endswith(".html") and not raced["done"]:
             raced["done"] = True
             # The transition runs to completion BEFORE this request's plain
             # upload: every sweep has already run when the object lands.
@@ -1393,7 +1393,7 @@ def test_a_restore_upload_landing_after_the_transition_is_removed(client, seed, 
     raced = {"done": False}
 
     def upload_transition_first(self, path, file, file_options=None):
-        if path == f"shares/{slug}.html" and not raced["done"]:
+        if path.startswith(f"shares/{slug}/") and path.endswith(".html") and not raced["done"]:
             raced["done"] = True
             r = _encrypt_slug(client, slug, container, dek)
             assert r.status_code == 200, r.text

@@ -811,10 +811,10 @@ async def update_encrypted_share(
             raise HTTPException(status_code=500, detail="Failed to update share") from exc
         except Exception as exc:
             # The row still names its old container and nothing of this request
-            # stays stored (NEX-65). The history copy stays: it snapshots the
-            # content that is still live, so it remains valid history. Only a
-            # lost race takes its own snapshot back down.
+            # stays stored (NEX-65): the history copy of the failed write goes
+            # with it.
             logger.error("Encrypted update of slug=%s failed: %s", slug, db_error(exc))
+            await _discard_saved_version(client, saved_version_row)
             detail = (
                 "Failed to upload content" if getattr(exc, "content_not_stored", False)
                 else "Failed to update share"
