@@ -357,7 +357,9 @@ def test_k3_a_database_error_on_the_guarded_execute_answers_json_500(
         .execute()
         .data
     )
-    assert len(versions) == 1 and versions[0]["enc_version"] == 1, versions
+    # the failed write's snapshot row and object went with it: the share
+    # keeps the history it had before the request
+    assert versions == [], versions
     _restore_each_version_round_trips(client, seed, slug)
 
 

@@ -361,8 +361,10 @@ def test_r1_a_v1_update_whose_claim_lands_before_a_burn_completes_answers_200(
     )
     monkeypatch.undo()
 
-    # the claim landed before the retire: the answer stays 200
-    assert patched.status_code == 200, patched.text
+    # the rewrite writes first and switches second: a burn inside the write
+    # wins, the switch matches nothing, and the gone row answers 410
+    assert patched.status_code == 410, patched.text
+    assert patched.json()["detail"] == "This share's content is gone"
 
     # no revision row of that claim remains, no object of the slug remains
     share_id = row_of(seed, slug)["id"]

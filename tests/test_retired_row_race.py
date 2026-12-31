@@ -349,16 +349,12 @@ def test_t8_v1_update_claimed_then_the_object_write_raced(client, seed, monkeypa
         headers={**unique_ip(), "Authorization": f"Bearer {key}"},
     )
     assert seen.get("retired") is True
-    # The claim succeeded, so the response is the success it was — but the
-    # object it wrote after the retire's removals is taken back down.
-    assert resp.status_code == 200, resp.text
-    assert slug_objects(db, share["slug"]) == []
-    row = db.table("shares").select("burned").eq("id", share["id"]).execute().data[0]
-    assert row["burned"] is True
-    assert db.table("share_revisions").select("id").eq(
-        "share_id", share["id"]
-    ).execute().data == []
-    assert used_of(db, owner.id) == 0
+    # The rewrite writes first and switches second: a burn that runs inside
+    # the write wins, the switch matches nothing, and the gone row answers
+    # 410 holding nothing.
+    assert resp.status_code == 410, resp.text
+    assert resp.json()["detail"] == "This share's content is gone"
+    _assert_tombstone(db, seed, share, owner.id, 0)
 
 
 def test_t9_v1_restore_claimed_then_the_object_write_raced(client, seed, monkeypatch):
@@ -379,14 +375,10 @@ def test_t9_v1_restore_claimed_then_the_object_write_raced(client, seed, monkeyp
         headers={**unique_ip(), "Authorization": f"Bearer {key}"},
     )
     assert seen.get("retired") is True
-    assert resp.status_code == 200, resp.text
-    assert slug_objects(db, share["slug"]) == []
-    row = db.table("shares").select("burned").eq("id", share["id"]).execute().data[0]
-    assert row["burned"] is True
-    assert db.table("share_revisions").select("id").eq(
-        "share_id", share["id"]
-    ).execute().data == []
-    assert used_of(db, owner.id) == 0
+    # As T8: the burn inside the fresh-key write wins over the switch.
+    assert resp.status_code == 410, resp.text
+    assert resp.json()["detail"] == "This share's content is gone"
+    _assert_tombstone(db, seed, share, owner.id, 0)
 
 
 # ---------------------------------------------------------------------------

@@ -77,7 +77,7 @@ def test_a1_failed_history_delete_is_pending_and_leaves_no_image(client, seed, m
     # so the account stays what the test states below
     seed.db.table("share_versions").insert({
         "share_slug": slug,
-        "content_text": "page",
+        "content_text": None,
         "storage_path": None,
         "version_num": 1,
     }).execute()
@@ -721,7 +721,7 @@ def test_c3_encrypt_row_changed_during_the_upload_answers_409(client, seed, monk
     original_upload = StorageBucket.upload
 
     def update_and_touch(self, path, file, file_options=None):
-        if not path.startswith(f"shares/{slug}/"):
+        if not path.startswith(f"shares/{share['slug']}/"):
             return original_upload(self, path, file, file_options)
         result = original_upload(self, path, file, file_options)
         _touch_row(seed, share)
@@ -789,7 +789,7 @@ def test_c3_reencrypt_row_changed_during_the_upload_answers_409(client, seed, mo
     original_upload = StorageBucket.upload
 
     def update_and_touch(self, path, file, file_options=None):
-        if not path.startswith(f"shares/{slug}/"):
+        if not path.startswith(f"shares/{share['slug']}/"):
             return original_upload(self, path, file, file_options)
         result = original_upload(self, path, file, file_options)
         _touch_row(seed, share)
