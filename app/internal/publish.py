@@ -444,6 +444,8 @@ async def update_publish(
     # to the fixed key and moves the row to text/html, as before this change.
     if not was_encrypted:
         row_mime = (existing.get("mime_type") or "").split(";")[0].strip().lower()
+        # An empty or unknown mime_type is treated as text: uploads always set
+        # one, and a legacy row without one must stay updatable here.
         if row_mime and row_mime not in _TEXT_TYPES:
             raise HTTPException(
                 status_code=409,
