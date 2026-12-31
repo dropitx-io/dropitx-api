@@ -144,8 +144,14 @@ def check_share_key_rate_limit(ip: str) -> RateLimitResult:
 
 
 def check_grant_rate_limit(ip: str) -> RateLimitResult:
-    """30 share-grant writes per minute per address, IPv6 folded to /64. Fail-open."""
-    return _check_rpc(f"grant:{bucket_address(ip)}", max_attempts=30, window_secs=60, fail_open=True)
+    """30 share-grant writes per minute per address, IPv6 folded to /64.
+    Fail-closed: a share is not written when the calls cannot be counted."""
+    return _check_rpc(f"grant:{bucket_address(ip)}", max_attempts=30, window_secs=60, fail_open=False)
+
+
+def check_grant_user_rate_limit(user_id: str) -> RateLimitResult:
+    """The same 30 a minute per account, whatever the address. Fail-closed."""
+    return _check_rpc(f"grant-user:{user_id}", max_attempts=30, window_secs=60, fail_open=False)
 
 
 def check_oembed_rate_limit(ip: str) -> RateLimitResult:
