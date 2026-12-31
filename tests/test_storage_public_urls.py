@@ -323,13 +323,24 @@ class TestThumbnailFollowsShareProtection:
         "extra", [{"encrypted": True, "encryption_iv": "iv", "encryption_salt": "salt"}, {"max_downloads": 2}],
         ids=["encrypted", "max_downloads"],
     )
-    def test_republish_that_adds_protection_removes_the_public_thumbnail(
+    def test_republish_that_adds_protection_to_a_binary_share_is_refused(
         self, client, owner, objects, extra
     ):
+        # The update route takes editor text only, so a binary share cannot
+        # gain protection through it (that would store text under the binary
+        # type). Protection still goes through set-password, encrypt and
+        # re-encrypt above; max_downloads has no writer for binaries (Q-2).
         share = _seed_image_share(owner, objects)
         resp = client.put(f"/api/publish/{share['slug']}", json={"content": "<p>x</p>", **extra})
-        assert resp.status_code == 200, resp.text
-        assert _thumbnail_gone(share)
+        assert resp.status_code == 409, resp.text
+        assert resp.json()["detail"]["code"] == "binary_share_unsupported"
+        # Nothing was stored: the thumbnail stays public, the row is unchanged.
+        assert _anonymous_get(share["thumb_url"]).status_code == 200
+        row = (
+            get_admin_client().table("shares").select("*").eq("slug", share["slug"]).execute().data[0]
+        )
+        assert row["encrypted"] is False
+        assert row.get("max_downloads") is None
 
     def test_v1_document_delete_removes_the_public_thumbnail(self, client, owner, objects):
         share = _seed_image_share(owner, objects)
