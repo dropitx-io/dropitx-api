@@ -14,7 +14,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from app.dependencies import User, get_client_ip, get_current_user
 from app.internal.cancelled_upload import insert_with_cancel_rollback, upload_with_cancel_rollback
-from app.internal.upload import _TEXT_TYPES
+from app.internal.upload import TEXT_TYPES
 from app.internal.content_swap import (
     finishes_once_started,
     new_content_key,
@@ -453,14 +453,14 @@ async def update_publish(
     # that text stored under its binary content type, so readers would get a
     # broken file. Refused before the history copy and before anything is
     # stored, with the same shape as the refusals above. The list is what the
-    # upload routes store as text (app/internal/upload.py _TEXT_TYPES).
+    # upload routes store as text (app/internal/upload.py TEXT_TYPES).
     # Encrypted rows are exempt: turning encryption off writes the editor page
-    # to the fixed key and moves the row to text/html, as before this change.
+    # to a key of its own and moves the row to text/html, as before this change.
     if not was_encrypted:
         row_mime = (existing.get("mime_type") or "").split(";")[0].strip().lower()
         # An empty or unknown mime_type is treated as text: uploads always set
         # one, and a legacy row without one must stay updatable here.
-        if row_mime and row_mime not in _TEXT_TYPES:
+        if row_mime and row_mime not in TEXT_TYPES:
             raise HTTPException(
                 status_code=409,
                 detail={

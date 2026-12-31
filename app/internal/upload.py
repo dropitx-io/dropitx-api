@@ -121,7 +121,7 @@ _EXT_MAP: dict[str, str] = {
 }
 
 # Text-like MIME types that get text extraction for search indexing
-_TEXT_TYPES: set[str] = {"text/html", "text/htm", "text/markdown", "text/plain"}
+TEXT_TYPES: set[str] = {"text/html", "text/htm", "text/markdown", "text/plain"}
 
 _MAX_SIZE_TEXT = 50 * 1024 * 1024    # 50 MB for text files
 _MAX_SIZE_BINARY = 500 * 1024 * 1024  # 500 MB for binary files
@@ -241,7 +241,7 @@ async def upload(
 
     # Validate size. The file stays where the parser spooled it.
     size = file_size(file.file)
-    is_binary = content_type not in _TEXT_TYPES
+    is_binary = content_type not in TEXT_TYPES
     max_size = _MAX_SIZE_BINARY if is_binary else _MAX_SIZE_TEXT
     if size > max_size:
         raise HTTPException(
@@ -306,7 +306,7 @@ async def upload(
 
     # Extract plain text for search (only for text-based files, skip if encrypted)
     plain_text = ""
-    if not encrypted and content_type in _TEXT_TYPES:
+    if not encrypted and content_type in TEXT_TYPES:
         content_str = text_head(file)
         if content_type in ("text/html", "text/htm"):
             plain_text = extract_text_from_html(content_str)
@@ -435,7 +435,7 @@ async def upload_batch(
             )
 
         size = file_size(file.file)
-        is_binary = content_type not in _TEXT_TYPES
+        is_binary = content_type not in TEXT_TYPES
         max_size = _MAX_SIZE_BINARY if is_binary else _MAX_SIZE_TEXT
         if size > max_size:
             raise HTTPException(
@@ -511,7 +511,7 @@ async def upload_batch(
 
         # Extract text (only for text-based files)
         plain_text = None
-        if content_type in _TEXT_TYPES:
+        if content_type in TEXT_TYPES:
             content_str = text_head(file)
             if content_type in ("text/html", "text/htm"):
                 plain_text = extract_text_from_html(content_str)
