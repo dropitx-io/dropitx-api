@@ -43,7 +43,7 @@ class Faults:
 
         def upload(bucket, path, *args, **kwargs):
             # Version snapshots have their own tests; this is the live content.
-            if path.startswith("versions/") or path.startswith("public/"):
+            if path.startswith(("versions/", "public/", "cleanup/")):
                 return real_upload(bucket, path, *args, **kwargs)
             if faults.gate is not None:
                 gate, faults.gate = faults.gate, None
@@ -62,7 +62,8 @@ class Faults:
             raise OSError("simulated: the storage write failed")
 
         def remove(bucket, paths):
-            if faults.remove_fails:
+            # Thumbnails go before the switch and have a test of their own.
+            if faults.remove_fails and not any("thumbnails/" in p for p in paths):
                 faults.fired.append("remove")
                 raise OSError("simulated: the removal failed")
             return real_remove(bucket, paths)

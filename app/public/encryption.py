@@ -22,6 +22,7 @@ from app.internal.content_swap import (
     remove_object,
     write_then_switch,
 )
+from app.internal.plain_leftovers import forget, record_plain_past
 from app.public._share_auth import authorize_owner, require_share_visible
 from app.v1.document_helpers import (
     content_gone_410,
@@ -225,7 +226,7 @@ async def _switch_to_ciphertext(
         raise _share_state_conflict()
 
 
-async def _remove_plain_past(client, slug: str, row: dict, bucket: str) -> bool:
+async def _remove_plain_past(client, slug: str, row: dict, bucket: str, record: str) -> bool:
     """Remove what was readable before this write: the replaced object and its
     thumbnail, the plain version snapshots and the revisions. False when some of
     it is still stored; the caller then says so in its answer (NEX-65).
@@ -237,7 +238,9 @@ async def _remove_plain_past(client, slug: str, row: dict, bucket: str) -> bool:
         client, slug, row["id"],
         list(dict.fromkeys([row["storage_path"], f"shares/{slug}.html"])), bucket,
     )
-    if not removed:
+    if removed:
+        await forget(client, record)
+    else:
         logger.error(
             "Share slug=%s is encrypted but a readable copy from before could not be removed", slug
         )
@@ -384,10 +387,13 @@ async def encrypt_share(
         "file_size": len(result.ciphertext),  # the row matches its object (PR 3)
         "storage_path": key,
     }
+    record = await record_plain_past(
+        client, row, [row["storage_path"], f"shares/{slug}.html"]
+    )
     await _switch_to_ciphertext(
         client, slug, row, bucket, key, result.ciphertext, update_data, expected_updated_at,
     )
-    cleanup_pending = not await _remove_plain_past(client, slug, row, bucket)
+    cleanup_pending = not await _remove_plain_past(client, slug, row, bucket, record)
 
     # Build share URL
     from core.config import settings
@@ -554,10 +560,13 @@ async def reencrypt_share(
         "file_size": len(result.ciphertext),  # the row matches its object (PR 3)
         "storage_path": key,
     }
+    record = await record_plain_past(
+        client, row, [row["storage_path"], f"shares/{slug}.html"]
+    )
     await _switch_to_ciphertext(
         client, slug, row, bucket, key, result.ciphertext, update_data, expected_updated_at,
     )
-    cleanup_pending = not await _remove_plain_past(client, slug, row, bucket)
+    cleanup_pending = not await _remove_plain_past(client, slug, row, bucket, record)
 
     from core.config import settings
     share_url = f"{settings.frontend_url}/s/{slug}"

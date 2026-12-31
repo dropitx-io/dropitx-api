@@ -7,10 +7,12 @@ share is the old one or the new one, never a mix.
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 
 import pytest
 
+from app.internal.plain_leftovers import cleanup_plain_leftovers
 from core.db import StorageBucket
 from core.encryption import decrypt_with_password
 from core.thumbnail import thumbnail_key
@@ -388,6 +390,135 @@ def test_restoring_an_encrypted_version_reports_a_copy_it_could_not_remove(
     faults.remove_fails = False
     if not cleanup_fails:
         assert all(key.endswith(".dxe") for _, key in keys_of(seed, slug))
+    sweep(seed, slug)
+
+
+def records_of(seed, share_id: str) -> list[str]:
+    return seed.db.storage.from_("html-files").list(prefix=f"cleanup/plain/{share_id}/")
+
+
+@pytest.mark.parametrize("route", ["password", "container"])
+def test_a_plain_copy_that_could_not_be_removed_is_not_served_and_goes_later(
+    route, client, seed, monkeypatch
+):
+    owner = seed.user()
+    act_as(owner)
+    slug = seed.share(owner, content_text="private body")["slug"]
+    resp = client.put(f"/api/publish/{slug}", json={"content": NEW}, headers=unique_ip())
+    assert resp.status_code == 200, resp.text
+    row = seed.db.table("shares").select("*").eq("slug", slug).execute().data[0]
+    versions = f"/api/shares/{slug}/versions"
+    assert client.get(versions, headers=unique_ip()).json()["total"] == 1
+    thumb = thumbnail_key(row["storage_path"])
+    seed.db.storage.from_("html-files").upload(thumb, b"jpg", file_options={"content-type": "image/jpeg"})
+
+    faults = Faults(monkeypatch)
+    faults.remove_fails = True
+    if route == "password":
+        resp = client.post(
+            f"/api/shares/{slug}/encrypt", json={"password": PASSWORD}, headers=unique_ip()
+        )
+    else:
+        container, dek = make_container()
+        resp = client.put(
+            f"/api/encrypted/{slug}",
+            files={"file": ("item.dxe", container, "application/octet-stream")},
+            data={"dek_wrapped_owner": dek},
+            headers=unique_ip(),
+        )
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["cleanup_pending"] is True
+    assert stored(seed, "html-files", thumb) is None
+    assert len(records_of(seed, row["id"])) == 1
+    listed = client.get(versions, headers=unique_ip())
+    assert listed.status_code == 200, listed.text
+    assert listed.json()["total"] == 0 and listed.json()["versions"] == []
+    assert client.get(f"{versions}/1", headers=unique_ip()).status_code == 404
+    assert client.post(f"{versions}/1/restore", headers=unique_ip()).status_code == 404
+    for read in ("content", "download", "raw", "preview"):
+        answer = client.get(f"/api/shares/{slug}/{read}", headers=unique_ip())
+        assert b"new body" not in answer.content and OLD not in answer.content, read
+
+    # The next cleanup run finishes the removal without the user doing anything.
+    faults.remove_fails = False
+    assert asyncio.run(cleanup_plain_leftovers()) >= 1
+    live = seed.db.table("shares").select("storage_path").eq("slug", slug).execute().data[0]
+    assert keys_of(seed, slug) == [("html-files", live["storage_path"])]
+    assert not seed.db.table("share_versions").select("id").eq("share_slug", slug).execute().data
+    assert records_of(seed, row["id"]) == []
+    sweep(seed, slug)
+
+
+def test_plain_revisions_left_by_a_failed_removal_are_not_served(client, seed, monkeypatch):
+    owner = seed.user()
+    act_as(owner)
+
+    def auth():
+        return {**unique_ip(), "Authorization": f"Bearer {seed.api_key(owner)}"}
+
+    created = client.post("/api/v1/documents", json={"content": "private body"}, headers=auth())
+    assert created.status_code in (200, 201), created.text
+    slug = created.json()["slug"]
+    url = f"/api/v1/documents/{slug}"
+    patched = client.patch(url, json={"content": NEW, "expected_revision": 1}, headers=auth())
+    assert patched.status_code == 200, patched.text
+    row = seed.db.table("shares").select("*").eq("slug", slug).execute().data[0]
+    assert client.get(f"{url}/revisions", headers=auth()).json()["total"] >= 1
+
+    faults = Faults(monkeypatch)
+    faults.remove_fails = True
+    resp = client.post(f"/api/shares/{slug}/encrypt", json={"password": PASSWORD}, headers=unique_ip())
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["cleanup_pending"] is True
+
+    listed = client.get(f"{url}/revisions", headers=auth())
+    assert b"private body" not in listed.content and b"new body" not in listed.content
+    assert client.get(f"{url}/revisions/1", headers=auth()).status_code in (404, 409)
+    again = client.post(f"{url}/revisions/1/restore", json={"expected_revision": 2}, headers=auth())
+    assert again.status_code in (404, 409), again.text
+
+    faults.remove_fails = False
+    assert asyncio.run(cleanup_plain_leftovers()) >= 1
+    assert not seed.db.table("share_revisions").select("id").eq("share_id", row["id"]).execute().data
+    assert records_of(seed, row["id"]) == []
+    sweep(seed, slug)
+
+
+@pytest.mark.parametrize("route", ["password", "container"])
+def test_a_thumbnail_that_cannot_be_removed_leaves_the_share_as_it_was(
+    route, client, seed, monkeypatch
+):
+    owner = seed.user()
+    act_as(owner)
+    share = seed.share(owner, content_text="private body")
+    slug = share["slug"]
+    before = row_of(seed, share)
+    real_remove = StorageBucket.remove
+
+    def remove(bucket, paths):
+        if any("thumbnails/" in p for p in paths):
+            raise OSError("simulated: the removal failed")
+        return real_remove(bucket, paths)
+
+    monkeypatch.setattr(StorageBucket, "remove", remove)
+    if route == "password":
+        resp = client.post(
+            f"/api/shares/{slug}/encrypt", json={"password": PASSWORD}, headers=unique_ip()
+        )
+    else:
+        container, dek = make_container()
+        resp = client.put(
+            f"/api/encrypted/{slug}",
+            files={"file": ("item.dxe", container, "application/octet-stream")},
+            data={"dek_wrapped_owner": dek},
+            headers=unique_ip(),
+        )
+
+    assert resp.status_code == 500, resp.text
+    assert row_of(seed, share) == before
+    assert keys_of(seed, slug) == [("html-files", before["storage_path"])]
+    assert records_of(seed, share["id"]) == []
     sweep(seed, slug)
 
 

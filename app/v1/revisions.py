@@ -36,6 +36,7 @@ from app.internal.content_swap import (
     remove_object,
     retire_object,
 )
+from app.internal.plain_leftovers import hidden_history
 from app.since import parse_since
 from models.share import ShareRevision, RevisionListResponse
 from core.db import db_error
@@ -163,7 +164,11 @@ async def list_revisions(
         logger.error("Failed to list revisions for %s: %s", slug, exc)
         raise HTTPException(status_code=500, detail="Failed to list revisions") from exc
 
-    revisions = [ShareRevision(**r) for r in rows]
+    _, waiting = await hidden_history(client, row)
+    kept = [r for r in rows if r.get("id") not in waiting]
+    total -= len(rows) - len(kept)
+
+    revisions = [ShareRevision(**r) for r in kept]
     return RevisionListResponse(revisions=revisions, total=total)
 
 
@@ -195,7 +200,8 @@ async def get_revision(
         logger.error("Failed to fetch revision %d for %s: %s", revision, slug, exc)
         raise HTTPException(status_code=500, detail="Failed to fetch revision") from exc
 
-    if not rows:
+    _, waiting = await hidden_history(client, row)
+    if not rows or rows[0].get("id") in waiting:
         raise HTTPException(status_code=404, detail="Revision not found")
 
     return ShareRevision(**rows[0])
@@ -265,7 +271,8 @@ async def restore_revision(
         logger.error("Failed to fetch revision %d for restore: %s", revision, exc)
         raise HTTPException(status_code=500, detail="Failed to fetch revision") from exc
 
-    if not rows:
+    _, waiting = await hidden_history(client, row)
+    if not rows or rows[0].get("id") in waiting:
         raise HTTPException(status_code=404, detail="Revision not found")
 
     rev_row = rows[0]

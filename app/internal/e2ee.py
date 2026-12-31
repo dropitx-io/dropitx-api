@@ -39,6 +39,7 @@ from app.internal.content_swap import (
     retire_object,
     write_then_switch,
 )
+from app.internal.plain_leftovers import forget, record_plain_past
 from app.internal.storage import ensure_storage_capacity
 from app.internal.stored_file import file_size as handle_size
 from app.internal.upload_body import (
@@ -954,6 +955,12 @@ async def _transition_plain_to_encrypted(
     live_paths = [existing["storage_path"]] if existing.get("storage_path") else []
 
     try:
+        record = await record_plain_past(client, existing, live_paths, page_image_keys)
+    except HTTPException:
+        await remove_object("html-files", container_path)
+        raise
+
+    try:
         # The write that turns the share encrypted is, like every other
         # writer's, conditional on the plain state this request read: a
         # competing owner write that landed first (a restore of an encrypted
@@ -1043,8 +1050,13 @@ async def _transition_plain_to_encrypted(
 
     if not await _purge_plain_history(client, slug, share_id, live_paths, plain_bucket):
         removed = False
-    await retire_page_images(client, existing, list(dict.fromkeys(page_image_keys + late_keys)))
-    if not removed:
+    if not await retire_page_images(
+        client, existing, list(dict.fromkeys(page_image_keys + late_keys))
+    ):
+        removed = False
+    if removed:
+        await forget(client, record)
+    else:
         logger.error(
             "Share slug=%s is encrypted but a readable copy from before could not be removed", slug
         )

@@ -504,7 +504,7 @@ async def _keys_other_plain_shares_use(client, row: dict, keys: list[str]) -> se
     return referenced
 
 
-async def retire_page_images(client, row: dict, keys: list[str]) -> None:
+async def retire_page_images(client, row: dict, keys: list[str]) -> bool:
     """Remove the page's retired images, best effort, after the row update won.
 
     A key another live plain share of the same owner still references is kept.
@@ -513,18 +513,21 @@ async def retire_page_images(client, row: dict, keys: list[str]) -> None:
     failure on one key is a warning; the next key goes on. One info line at
     the end: slug, removed count, kept count. No page content and no image
     bytes are logged.
+    
+    False when a key that had to go is still stored or counted.
     """
     slug = row.get("slug")
     owner_id = row.get("user_id")
     if not keys:
         logger.info("page image retire slug=%s removed=0 kept=0", slug)
-        return
+        return True
     try:
         still_used = await _keys_other_plain_shares_use(client, row, keys)
     except Exception:  # unreachable: the helper keeps its own try
         still_used = set(keys)
     removed = 0
     kept = 0
+    failed = 0
     for key in keys:
         if key in still_used:
             kept += 1
@@ -539,6 +542,7 @@ async def retire_page_images(client, row: dict, keys: list[str]) -> None:
                 key, slug, exc_info=True,
             )
             kept += 1
+            failed += 1
             continue
         try:
             await asyncio.to_thread(
@@ -554,8 +558,10 @@ async def retire_page_images(client, row: dict, keys: list[str]) -> None:
                 key, slug, exc_info=True,
             )
             kept += 1
+            failed += 1
             continue
         removed += 1
     logger.info(
         "page image retire slug=%s removed=%d kept=%d", slug, removed, kept
     )
+    return not failed

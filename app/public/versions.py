@@ -18,6 +18,7 @@ from app.internal.content_swap import (
     retire_object,
     write_then_switch,
 )
+from app.internal.plain_leftovers import forget, hidden_history, record_plain_past
 from app.internal.stored_file import content_json_response, file_size as handle_size, spool
 from app.internal.upload_body import put_stored, stored_body
 from app.v1.document_helpers import (
@@ -92,7 +93,7 @@ async def list_versions(
     try:
         share_resp = await asyncio.to_thread(
             lambda: client.table("shares")
-            .select("user_id, enc_version")
+            .select("id, user_id, encrypted, enc_version")
             .eq("slug", slug)
             .execute()
         )
@@ -129,6 +130,10 @@ async def list_versions(
 
     rows = resp.data or []
     total = resp.count or 0
+    waiting, _ = await hidden_history(client, share_resp.data[0])
+    kept = [r for r in rows if r.get("id") not in waiting]
+    total -= len(rows) - len(kept)
+    rows = kept
 
     versions = [_version_from_row(r) for r in rows]
 
@@ -148,7 +153,7 @@ async def get_version(
     try:
         share_resp = await asyncio.to_thread(
             lambda: client.table("shares")
-            .select("user_id, enc_version")
+            .select("id, user_id, encrypted, enc_version")
             .eq("slug", slug)
             .execute()
         )
@@ -182,7 +187,8 @@ async def get_version(
         raise HTTPException(status_code=500, detail="Failed to load version") from exc
 
     rows = resp.data or []
-    if not rows:
+    waiting, _ = await hidden_history(client, share_resp.data[0])
+    if not rows or rows[0].get("id") in waiting:
         raise HTTPException(status_code=404, detail="Version not found")
 
     r = rows[0]
@@ -352,7 +358,8 @@ async def restore_version(
         raise HTTPException(status_code=500, detail="Failed to fetch version") from exc
 
     version_rows = version_resp.data or []
-    if not version_rows:
+    waiting, _ = await hidden_history(client, share_row)
+    if not version_rows or version_rows[0].get("id") in waiting:
         raise HTTPException(status_code=404, detail="Version not found")
 
     version_row = version_rows[0]
@@ -476,6 +483,15 @@ async def restore_version(
     else:
         cond = cond.eq("storage_path", expected_path)
     cond = guard_content_not_gone(cond)
+    record = None
+    if restored_enc is not None and expected_enc is None:
+        try:
+            record = await record_plain_past(
+                client, share_row, [expected_path], restore_page_image_keys
+            )
+        except HTTPException:
+            await _discard_saved_version(client, saved_version_row)
+            raise
     try:
         switched = await write_then_switch(
             slug=slug,
@@ -533,7 +549,10 @@ async def restore_version(
             live_bucket,
         )
         from app.internal.page_images import retire_page_images
-        await retire_page_images(client, share_row, restore_page_image_keys)
+        purged = (
+            await retire_page_images(client, share_row, restore_page_image_keys)
+            and purged
+        )
 
     # The restore won: drop the superseded live object and its thumbnail. Its
     # content was saved as a version snapshot above, so nothing is lost.
@@ -541,6 +560,8 @@ async def restore_version(
     cleanup_pending = (
         restored_enc is not None and expected_enc is None and not (purged and retired)
     )
+    if record and not cleanup_pending:
+        await forget(client, record)
     if cleanup_pending:
         logger.error(
             "Share slug=%s is encrypted but a readable copy from before could not be removed", slug

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from datetime import datetime, timezone
+from app.internal.plain_leftovers import cleanup_plain_leftovers
 from core.anon_quota import prune_old_anon_quota_rows
 from core.db import db_error
 from core.supabase import get_admin_client
@@ -188,6 +189,11 @@ async def run_cleanup_loop() -> None:
             file_requests = await cleanup_expired_file_requests()
             if file_requests:
                 logger.info("Cleanup: deactivated %d expired file requests", file_requests)
+
+            # NEX-65: readable copies a share still holds after it was encrypted.
+            leftovers = await cleanup_plain_leftovers()
+            if leftovers:
+                logger.info("Cleanup: removed %d sets of plain copies", leftovers)
 
             # F-2: the anonymous upload quota keeps two days of counts and no
             # address longer than that.

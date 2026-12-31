@@ -1,0 +1,176 @@
+"""Readable copies a share still holds after it became encrypted (NEX-65).
+
+The row switches to the ciphertext first and the plain copies are removed
+after, so a failed removal can leave some behind. Before the switch, the write
+records what was readable in a small private object. It removes the copies and
+then the record. While a record is there, the owner's history routes hide what
+it lists, and the cleanup loop removes it on a later run. No table and no
+migration.
+
+Only what a record lists is ever removed: a share's state alone cannot tell a
+leftover from history it is meant to keep.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import secrets
+import time
+
+from fastapi import HTTPException
+
+from core.db import db_error
+from core.supabase import get_admin_client
+from core.thumbnail import thumbnail_key
+
+logger = logging.getLogger(__name__)
+
+_BUCKET = "html-files"
+_PREFIX = "cleanup/plain/"
+# A record whose row is still plain this long after it was written belongs to a
+# write that never switched the share.
+_STALE_AFTER = 3600
+
+
+def _is_encrypted(row: dict) -> bool:
+    return bool(row.get("encrypted")) or row.get("enc_version") is not None
+
+
+async def record_plain_past(
+    client, share: dict, live_paths: list[str], image_keys: list[str] | None = None
+) -> str:
+    """Call before the switch. Removes the public thumbnails, which no route
+    can hide, and records everything else that is readable now. Raises 500, with
+    the share unchanged, when either cannot be done."""
+    slug, share_id = share["slug"], share["id"]
+    store = client.storage.from_(_BUCKET)
+    try:
+        revisions = await asyncio.to_thread(
+            lambda: client.table("share_revisions").select("id").eq("share_id", share_id).execute()
+        )
+        versions = await asyncio.to_thread(
+            lambda: client.table("share_versions")
+            .select("id, storage_path")
+            .eq("share_slug", slug)
+            .is_("enc_version", "null")
+            .execute()
+        )
+        orphans = await asyncio.to_thread(store.list, f"versions/{slug}/")
+        paths = list(dict.fromkeys(
+            [p for p in live_paths if p]
+            + [v["storage_path"] for v in versions.data or [] if v.get("storage_path")]
+            + [k for k in orphans if not k.endswith(".dxe")]
+        ))
+        if paths:
+            await asyncio.to_thread(store.remove, [thumbnail_key(p) for p in paths])
+        key = f"{_PREFIX}{share_id}/{secrets.token_hex(8)}.json"
+        body = json.dumps({
+            "share": {k: share.get(k) for k in ("id", "slug", "user_id", "source")},
+            "paths": paths,
+            "version_ids": [v["id"] for v in versions.data or []],
+            "revision_ids": [r["id"] for r in revisions.data or []],
+            "image_keys": image_keys or [],
+            "written": time.time(),
+        }).encode()
+        await asyncio.to_thread(
+            store.upload, key, body, file_options={"content-type": "application/json"}
+        )
+    except Exception as exc:
+        logger.error("Could not prepare slug=%s for encryption: %s", slug, db_error(exc))
+        raise HTTPException(
+            status_code=500, detail="Failed to prepare the share for encryption; retry the request"
+        ) from exc
+    return key
+
+
+async def forget(client, key: str) -> None:
+    """Drop a record whose copies are gone. A record left behind is harmless:
+    removing what it lists again changes nothing."""
+    try:
+        await asyncio.to_thread(client.storage.from_(_BUCKET).remove, [key])
+    except Exception:
+        logger.warning("Failed to remove the cleanup record %s", key, exc_info=True)
+
+
+async def _load(client, key: str) -> dict:
+    return json.loads(await asyncio.to_thread(client.storage.from_(_BUCKET).download, key))
+
+
+async def hidden_history(client, share: dict) -> tuple[set, set]:
+    """(version ids, revision ids) of an encrypted share that wait for removal
+    and must not be served. `share` needs id, encrypted and enc_version."""
+    versions: set = set()
+    revisions: set = set()
+    if not _is_encrypted(share):
+        return versions, revisions
+    try:
+        keys = await asyncio.to_thread(
+            client.storage.from_(_BUCKET).list, f"{_PREFIX}{share['id']}/"
+        )
+        for key in keys:
+            record = await _load(client, key)
+            versions.update(record["version_ids"])
+            revisions.update(record["revision_ids"])
+    except Exception as exc:
+        # Not knowing what is left over, serving history could show it.
+        logger.error("Failed to read the cleanup records of share %s: %s", share["id"], exc)
+        raise HTTPException(status_code=500, detail="Failed to load history") from exc
+    return versions, revisions
+
+
+async def _remove_recorded(client, record: dict) -> bool:
+    """Remove what one record lists. False when some of it is still stored."""
+    from app.internal.content_swap import retire_object
+    from app.internal.page_images import retire_page_images
+    from app.v1.document_helpers import bucket_for
+
+    share = record["share"]
+    # Rows first: they name the objects, and an object a row names stays.
+    for table, ids in (
+        ("share_revisions", record["revision_ids"]),
+        ("share_versions", record["version_ids"]),
+    ):
+        if ids:
+            await asyncio.to_thread(
+                lambda t=table, i=ids: client.table(t).delete().in_("id", i).execute()
+            )
+    removed = True
+    for bucket in dict.fromkeys([bucket_for(share), _BUCKET]):
+        for path in record["paths"]:
+            removed = await retire_object(bucket, path) and removed
+    return await retire_page_images(client, share, record["image_keys"]) and removed
+
+
+async def cleanup_plain_leftovers() -> int:
+    """Finish the removals that failed. Returns the number of records cleared."""
+    client = get_admin_client()
+    try:
+        keys = await asyncio.to_thread(client.storage.from_(_BUCKET).list, _PREFIX)
+    except Exception as exc:
+        logger.error("Failed to list the plain copies to remove: %s", exc)
+        return 0
+
+    cleared = 0
+    for key in keys:
+        try:
+            record = await _load(client, key)
+            share_id = record["share"]["id"]
+            found = await asyncio.to_thread(
+                lambda: client.table("shares")
+                .select("encrypted, enc_version")
+                .eq("id", share_id)
+                .execute()
+            )
+            if found.data and not _is_encrypted(found.data[0]):
+                # Still plain: nothing here is a leftover.
+                if time.time() - record["written"] > _STALE_AFTER:
+                    await forget(client, key)
+                continue
+            if await _remove_recorded(client, record):
+                await forget(client, key)
+                cleared += 1
+        except Exception as exc:
+            logger.error("Failed to remove the plain copies of %s: %s", key, db_error(exc))
+    return cleared
