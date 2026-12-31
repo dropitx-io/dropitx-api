@@ -92,8 +92,9 @@ END;
 $$ LANGUAGE plpgsql;
 
 -- The rate limiter of every route: the same name, arguments and answers as in
--- 01_schema.sql. The row is now inserted or locked before it is read, so calls
--- that arrive together are counted one after another.
+-- 01_schema.sql. A call that may pass inserts or locks the row before it counts,
+-- so calls that arrive together are counted one after another. A call over the
+-- limit only reads: a count never goes down inside its window.
 CREATE OR REPLACE FUNCTION check_rate_limit(
     p_key TEXT,
     p_max_attempts INTEGER,
@@ -104,6 +105,13 @@ DECLARE
     v_window_start TIMESTAMPTZ;
     v_window INTERVAL := (p_window_secs || ' seconds')::interval;
 BEGIN
+    SELECT r.count, r.window_start INTO v_count, v_window_start
+    FROM rate_limits r WHERE r.key = p_key;
+    IF FOUND AND v_count >= p_max_attempts AND now() - v_window_start <= v_window THEN
+        RETURN QUERY SELECT false, 0, v_window_start + v_window;
+        RETURN;
+    END IF;
+
     LOOP
         INSERT INTO rate_limits (key, count, window_start) VALUES (p_key, 1, now())
         ON CONFLICT (key) DO NOTHING;

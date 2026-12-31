@@ -177,3 +177,21 @@ def test_the_last_place_is_given_once():
         return first["success"], (await asyncio.wait_for(second, timeout=10))["success"]
 
     assert _with_connections(2, work) == (True, False)
+
+
+def test_a_refused_call_neither_waits_for_the_row_nor_writes():
+    """A flood over the limit must not queue on the row or cost a disk write."""
+    key = f"t:{uuid.uuid4().hex}"
+
+    async def work(connections):
+        holder, caller = connections
+        await holder.execute("INSERT INTO rate_limits (key, count) VALUES ($1, 30)", key)
+        async with holder.transaction():
+            await holder.execute("SELECT 1 FROM rate_limits WHERE key = $1 FOR UPDATE", key)
+            await caller.execute("SET lock_timeout = '2s'")
+            async with caller.transaction():
+                row = await caller.fetchrow(_CHECK, key, 30, 60)
+                wrote_as = await caller.fetchval("SELECT pg_current_xact_id_if_assigned()::text")
+        return row["success"], row["remaining"], wrote_as
+
+    assert _with_connections(2, work) == (False, 0, None)

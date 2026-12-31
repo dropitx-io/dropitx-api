@@ -348,9 +348,29 @@ def test_a_list_answers_100_at_most_by_default(client, seed):
     assert len(body["grants"]) == 100 and body["next_cursor"]
 
 
-def _cursor(created_at: str) -> str:
+def test_a_hand_made_cursor_shows_only_the_callers_own_active_rows(client, seed):
+    """The rows that share the cursor's time are filtered like the rest."""
+    owner, vault_id, items = _owner_with_items(client, seed, 3)
+    _, first_name = _recipient_with_key(client, seed)
+    second, second_name = _recipient_with_key(client, seed)
+    act_as(owner)
+    of_first = grant(client, vault_id, items[0], first_name).json()["id"]
+    of_second = grant(client, vault_id, items[1], second_name).json()["id"]
+    ended = grant(client, vault_id, items[2], second_name).json()["id"]
+    assert client.delete(f"{_shares_path(vault_id, items[2])}/{ended}", headers=unique_ip()).status_code == 204
+    _sql("UPDATE vault_item_keys SET created_at = '2026-01-01T00:00:00Z' WHERE granter_id = $1", owner.id)
+    cursor = _cursor("2026-01-01T00:00:00+00:00", uuid.UUID(int=2**128 - 1))
+
+    act_as(second)
+    assert [g["id"] for g in _incoming(client, before=cursor)["grants"]] == [of_second]
+    act_as(owner)
+    page = client.get(_shares_path(vault_id, items[0]), params={"before": cursor}, headers=unique_ip())
+    assert [g["id"] for g in page.json()["grants"]] == [of_first]
+
+
+def _cursor(created_at: str, grant_id: uuid.UUID = uuid.UUID(int=0)) -> str:
     """A `before` value written by hand, in the shape of the server's own."""
-    return base64.urlsafe_b64encode(f"{created_at}|{uuid.UUID(int=0)}".encode()).rstrip(b"=").decode()
+    return base64.urlsafe_b64encode(f"{created_at}|{grant_id}".encode()).rstrip(b"=").decode()
 
 
 @pytest.mark.parametrize(
