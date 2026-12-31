@@ -14,6 +14,13 @@ from pydantic import BaseModel, Field
 
 from app.dashboard.team_helpers import record_share_removed, record_team_event
 from app.dependencies import ApiKeyAuth, ensure_scope, get_api_key, require_scope
+from app.internal.content_swap import (
+    finishes_once_started,
+    remove_moved_content,
+    remove_object,
+    retire_object,
+    sweep_share_objects,
+)
 from app.internal.storage import ensure_storage_capacity
 from app.internal.upload_body import DOCUMENT_BODY, UploadRoute, bounded_body, call_dependency
 from app.v1.document_helpers import (
@@ -24,7 +31,9 @@ from app.v1.document_helpers import (
     etag_for,
     expected_revision_from,
     extract_plain_text,
+    ContentMoved,
     fetch_content,
+    fetch_content_following,
     fetch_listing_content,
     find_document,
     encrypted_conflict,
@@ -32,10 +41,10 @@ from app.v1.document_helpers import (
     revision_conflict,
     share_gone_now,
     storage_content_type,
+    swap_content,
     swap_revision,
     snapshot_author,
     team_key_may_read,
-    undo_swap,
     writer_columns,
     author_of,
 )
@@ -380,13 +389,14 @@ async def get_document(
         # hands its bytes out — the metadata above is the whole document.
         content = ""
     else:
-        content = await fetch_content(client, row, binary_as_empty=True)
+        content = await fetch_content_following(client, row, binary_as_empty=True)
     response.headers["ETag"] = etag_for(row)
     return _to_response(row, content, await comment_activity(client, slug))
 
 
 @router.patch("/{slug}", response_model=DocumentResponse, summary="Update document")
 @bounded_body(_DOCUMENT_WRITE)
+@finishes_once_started
 async def update_document(
     slug: str,
     body: DocumentUpdate,
@@ -487,7 +497,14 @@ async def update_document(
                 sanitized_storage_limit,
             )
             from app.v1.revisions import save_revision
-            current_content = await fetch_content(client, row)
+            try:
+                current_content = await fetch_content(client, row)
+            except ContentMoved as exc:
+                # Another writer replaced the content under this read: the same
+                # as losing the claim below.
+                if attempt == attempts - 1:
+                    raise revision_conflict(await current_revision(client, row["id"])) from exc
+                continue
             # Storage capacity (PR 3): the bytes count under the share owner's
             # account (rules a and d), not the caller's — a team member or a
             # granted editor writes into the owner's quota, so the owner's
@@ -533,9 +550,16 @@ async def update_document(
         if body.encryption_salt is not None:
             update_data["encryption_salt"] = body.encryption_salt
 
-        # Claim the next revision on the row first, then write the object.
+        # One update claims the next revision; new content is stored under its
+        # own key before it, so a failed write leaves the document as it was.
         try:
-            updated = await swap_revision(client, row, update_data)
+            if body.content:
+                updated = await swap_content(
+                    client, row, update_data, body.content.encode("utf-8"),
+                    storage_content_type(update_data.get("filename", row.get("filename"))),
+                )
+            else:
+                updated = await swap_revision(client, row, update_data)
         except Exception as exc:
             logger.error("Document update failed for %s: %s", slug, db_error(exc))
             raise HTTPException(status_code=500, detail="Failed to update document") from exc
@@ -555,36 +579,14 @@ async def update_document(
             raise revision_conflict(await current_revision(client, row["id"]))
 
     if body.content:
-        try:
-            await asyncio.to_thread(
-                lambda: client.storage.from_(bucket_for(row)).update(
-                    path=row["storage_path"],
-                    file=body.content.encode("utf-8"),
-                    file_options={"content-type": storage_content_type(
-                        update_data.get("filename", row.get("filename")),
-                    )},
-                ),
-            )
-        except Exception as exc:
-            logger.error("Document storage update failed for %s: %s", slug, exc)
-            await undo_swap(client, row, updated, update_data)
-            raise HTTPException(status_code=500, detail="Failed to update document") from exc
-
-        # The object landed after the claim; a retire that ran in between
-        # removed it and marked the row. One more read: gone means this
-        # object sits on a tombstone, so it comes back down (best effort).
-        # The response stays the success the claim already was.
+        # A retire that ran after the switch may have read the row before it:
+        # then the new object sits on a tombstone and comes back down. The
+        # response stays the success the switch already was.
         if await share_gone_now(client, slug):
-            try:
-                await asyncio.to_thread(
-                    lambda: client.storage.from_(bucket_for(row)).remove([row["storage_path"]])
-                )
-            except Exception:
-                logger.warning(
-                    "Failed to remove the raced object of slug=%s", slug, exc_info=True
-                )
+            await remove_object(bucket_for(row), updated["storage_path"])
+        await retire_object(bucket_for(row), row["storage_path"])
 
-    final_content = body.content if body.content else await fetch_content(client, row)
+    final_content = body.content if body.content else await fetch_content_following(client, updated)
     response.headers["ETag"] = etag_for(updated)
     return _to_response(updated, final_content)
 
@@ -607,11 +609,14 @@ async def delete_document(
         )
     except Exception as exc:
         logger.warning("Storage removal failed for %s: %s", row["storage_path"], exc)
+    # What an interrupted rewrite or a failed removal left under this slug.
+    await sweep_share_objects(row["slug"])
 
     try:
-        await asyncio.to_thread(
+        deleted = await asyncio.to_thread(
             lambda: client.table("shares").delete().eq("id", row["id"]).execute(),
         )
+        await remove_moved_content(row, deleted.data)
     except Exception as exc:
         logger.error("Share delete failed for %s: %s", slug, db_error(exc))
         raise HTTPException(status_code=500, detail="Failed to delete document") from exc

@@ -119,9 +119,8 @@ def test_restoring_an_encrypted_version_onto_a_plain_share_removes_the_plain_his
 
 def _plant_inside_transition(seed, slug, share_id):
     """The hook that plants a plain version row with its snapshot, an
-    orphan snapshot object and a plain revision row while the transition sits
-    inside step 3 (after its revision-row delete, before the share-row
-    update). Runs on its own thread; the caller's hook yields until it is
+    orphan snapshot object and a plain revision row while the transition is
+    right after its own revision-row delete, before the purge. Runs on its own thread; the caller's hook yields until it is
     done — a sync shim call from the loop's own thread would deadlock."""
     import threading
 
@@ -204,7 +203,7 @@ def test_a_failure_in_the_purges_revision_block_still_lets_the_other_blocks_run(
         resp = _encrypt_slug(client, slug, container, dek)
     monkeypatch.undo()
     assert resp.status_code == 200, resp.text
-    # only step 3's revision delete counted: block A's raised instead
+    # only step 4's revision delete counted: block A's raised instead
     assert revision_deletes["n"] == 1
     assert any(
         "revision rows of slug" in rec.getMessage() for rec in caplog.records
@@ -245,7 +244,7 @@ def test_a_failure_in_the_purges_object_removal_still_leaves_no_plain_version_ro
     failed_removes = {"n": 0}
 
     def remove_boom_once(self, paths):
-        # Only after the plant (so the transition's strict step-2 removal
+        # Only after the plant (so the transition's step-4 removal
         # passes): the first object removal touching versions/{slug}/ is
         # block B's — it fails once, C's removal afterwards goes through.
         if revision_deletes["n"] >= 1 and any(

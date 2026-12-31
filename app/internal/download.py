@@ -119,6 +119,26 @@ def _build_zip(files: list[tuple[str, StorageBucket, str]]) -> tempfile.SpooledT
     return out
 
 
+async def _group_archive(slug: str, user: User | None) -> tempfile.SpooledTemporaryFile:
+    """The ZIP of the group's files as their rows name them now."""
+    # Fetch shares in group
+    shares = await _fetch_group_shares(slug, user)
+    if not shares:
+        raise HTTPException(status_code=404, detail="No files found in this group")
+
+    client = get_admin_client()
+
+    entries: list[tuple[str, StorageBucket, str]] = []
+    for share in shares:
+        storage_path = share["storage_path"]
+        filename = share.get("filename") or storage_path.split("/")[-1]
+        source = share.get("source", "")
+        bucket = "html-files" if source in ("upload", "editor") else "shares"
+        entries.append((filename, client.storage.from_(bucket), storage_path))
+
+    return await asyncio.to_thread(_build_zip, entries)
+
+
 @router.get("/download/group/{slug}", tags=["Download"], summary="Bulk download group as ZIP")
 async def bulk_download_group(
     slug: str,
@@ -139,29 +159,18 @@ async def bulk_download_group(
     # Verify group exists
     group = await _fetch_group(slug)
 
-    # Fetch shares in group
-    shares = await _fetch_group_shares(slug, user)
-    if not shares:
-        raise HTTPException(status_code=404, detail="No files found in this group")
-
-    client = get_admin_client()
-
-    entries: list[tuple[str, StorageBucket, str]] = []
-    for share in shares:
-        storage_path = share["storage_path"]
-        filename = share.get("filename") or storage_path.split("/")[-1]
-        source = share.get("source", "")
-        bucket = "html-files" if source in ("upload", "editor") else "shares"
-        entries.append((filename, client.storage.from_(bucket), storage_path))
-
+    # A member a rewrite moved under the archive is read again, once.
     try:
-        archive = await asyncio.to_thread(_build_zip, entries)
-    except _MemberReadError as exc:
-        logger.error("Failed to download %s: %s", exc.storage_path, exc.__cause__)
-        raise HTTPException(
-            status_code=500,
-            detail=f"Failed to download file: {exc.filename}",
-        ) from exc
+        archive = await _group_archive(slug, user)
+    except _MemberReadError:
+        try:
+            archive = await _group_archive(slug, user)
+        except _MemberReadError as exc:
+            logger.error("Failed to download %s: %s", exc.storage_path, exc.__cause__)
+            raise HTTPException(
+                status_code=500,
+                detail=f"Failed to download file: {exc.filename}",
+            ) from exc
 
     zip_filename = f"{slug}.zip"
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import codecs
 import contextlib
+import functools
 import logging
 import re
 from datetime import datetime, timezone
@@ -12,6 +13,7 @@ from datetime import datetime, timezone
 from fastapi import HTTPException
 
 from app.dependencies import ApiKeyAuth
+from app.internal.content_swap import new_content_key, write_then_switch
 from app.internal.stored_file import CHUNK
 from models.share import Author
 from app.public._share_auth import role_allows, viewer_access
@@ -153,6 +155,47 @@ async def share_gone_now(client, slug: str) -> bool:
     return content_is_gone(rows[0])
 
 
+async def content_moved(client, row: dict) -> bool:
+    """Whether the row now points at another object than the one this request
+    read: a rewrite landed in between and removed the old one (NEX-65)."""
+    try:
+        resp = await asyncio.to_thread(
+            lambda: client.table("shares").select("storage_path").eq("id", row["id"]).execute()
+        )
+    except Exception:
+        logger.warning("Failed to re-read the row of %s", row.get("slug"), exc_info=True)
+        return False
+    rows = resp.data or []
+    return bool(rows) and rows[0]["storage_path"] != row.get("storage_path")
+
+
+class ContentMoved(HTTPException):
+    """409: the object this request was reading was replaced under it."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            status_code=409,
+            detail={
+                "code": "share_state_conflict",
+                "message": "The share changed while it was being read; reload it and try again",
+            },
+        )
+
+
+def rereads_moved_content(handler):
+    """A reader that was overtaken by a rewrite starts once more, so it reads the
+    new row and the new object together instead of failing."""
+
+    @functools.wraps(handler)
+    async def wrapper(*args, **kwargs):
+        try:
+            return await handler(*args, **kwargs)
+        except ContentMoved:
+            return await handler(*args, **kwargs)
+
+    return wrapper
+
+
 def content_gone_410() -> HTTPException:
     """410: the share's content was retired while this request was in flight."""
     return HTTPException(status_code=410, detail="This share's content is gone")
@@ -174,6 +217,8 @@ async def fetch_content(client, row: dict, *, binary_as_empty: bool = False) -> 
         logger.error("Content download failed for %s: %s", storage_path, exc)
         raise HTTPException(status_code=500, detail="Failed to fetch document content") from exc
     except Exception as exc:
+        if await content_moved(client, row):
+            raise ContentMoved() from exc
         logger.error("Content download failed for %s: %s", storage_path, exc)
         raise HTTPException(status_code=500, detail="Failed to fetch document content") from exc
 
@@ -193,13 +238,28 @@ def _read_text(store, path: str) -> str:
     return "".join(parts)
 
 
+async def fetch_content_following(client, row: dict, **kwargs) -> str:
+    """fetch_content for an answer that must not fail because a rewrite landed in
+    between: `row` is brought up to date in place and its content read again."""
+    try:
+        return await fetch_content(client, row, **kwargs)
+    except ContentMoved:
+        resp = await asyncio.to_thread(
+            lambda: client.table("shares").select("*").eq("id", row["id"]).execute()
+        )
+        if not resp.data:
+            raise
+        row.update(resp.data[0])
+        return await fetch_content(client, row, **kwargs)
+
+
 async def fetch_listing_content(client, row: dict) -> str:
     """Content for one item of a document list: an unreadable document reads as "" so it never fails the list."""
     if content_is_gone(row) or row.get("enc_version") is not None:
         # A ciphertext-only row's bytes are an opaque container, never list content.
         return ""
     try:
-        return await fetch_content(client, row, binary_as_empty=True)
+        return await fetch_content_following(client, row, binary_as_empty=True)
     except HTTPException:
         logger.warning("Listing document %s without content", row.get("slug"))
         return ""
@@ -302,9 +362,21 @@ async def current_revision(client, share_id: str) -> int | None:
 # schema inventory test can check every name against infra/init.
 _SWAPPABLE = (
     "content_text", "file_size", "filename", "mime_type", "title", "is_private",
-    "encryption_iv", "encryption_salt",
+    "encryption_iv", "encryption_salt", "storage_path",
     "updated_by_user_id", "updated_by_key_id", "updated_by_key_name",
 )
+
+
+def _revision_swap(client, row: dict, values: dict):
+    """The compare-and-swap query behind `swap_revision` and `swap_content`."""
+    revision = row["revision"]
+    payload = {k: v for k, v in values.items() if k in _SWAPPABLE}
+    payload["revision"] = revision + 1
+    cond = client.table("shares").update(payload).eq("id", row["id"]).eq("revision", revision)
+    if "storage_path" in payload:
+        # The encryption and restore routes move content without a revision.
+        cond = cond.eq("storage_path", row["storage_path"])
+    return guard_content_not_gone(cond)
 
 
 async def swap_revision(client, row: dict, values: dict) -> dict | None:
@@ -312,27 +384,25 @@ async def swap_revision(client, row: dict, values: dict) -> dict | None:
     at `row["revision"]` and its content is not gone (a retire that raced this
     claim matches nothing). Returns the updated row, or None when another writer
     got there first or the row was retired."""
-    revision = row["revision"]
-    payload = {k: v for k, v in values.items() if k in _SWAPPABLE}
-    payload["revision"] = revision + 1
-    cond = client.table("shares").update(payload).eq("id", row["id"]).eq("revision", revision)
-    cond = guard_content_not_gone(cond)
-    resp = await asyncio.to_thread(cond.execute)
+    resp = await asyncio.to_thread(_revision_swap(client, row, values).execute)
     rows = resp.data or []
     return rows[0] if rows else None
 
 
-async def undo_swap(client, row: dict, updated: dict, values: dict) -> None:
-    """Best effort: put the row back as it was when the storage write that followed failed."""
-    previous = {k: row.get(k) for k in values if k in _SWAPPABLE}
-    previous["revision"] = row["revision"]
-    try:
-        await asyncio.to_thread(
-            lambda: client.table("shares")
-            .update(previous)
-            .eq("id", row["id"])
-            .eq("revision", updated["revision"])
-            .execute(),
-        )
-    except Exception:
-        logger.error("Could not roll back share %s to revision %s", row.get("slug"), row["revision"], exc_info=True)
+async def swap_content(client, row: dict, values: dict, content: bytes, content_type: str) -> dict | None:
+    """`swap_revision` for a write that changes the content: `content` is stored
+    under a new key first and the same update moves the row to it, so the row
+    never names content that is not stored in full (NEX-65). None as for
+    `swap_revision`; then nothing of this request is stored."""
+    bucket = bucket_for(row)
+    key = new_content_key(row["slug"], row.get("storage_path"))
+    cond = _revision_swap(client, row, {**values, "storage_path": key})
+    return await write_then_switch(
+        slug=row["slug"],
+        bucket=bucket,
+        key=key,
+        put=lambda: client.storage.from_(bucket).upload(
+            path=key, file=content, file_options={"content-type": content_type}
+        ),
+        switch=cond.execute,
+    )

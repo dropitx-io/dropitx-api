@@ -485,7 +485,7 @@ def test_k6_restore_and_transition_leave_one_live_key(client, seed):
     transition each leave exactly the row's key under shares/<slug>/; the key
     the row pointed at before is gone.
     Mutations: the restore's superseded-object removal removed → fails; the
-    transition's step-2 plain-object removal removed → fails."""
+    transition's step-4 plain-object removal removed → fails."""
     owner = seed.user()
     act_as(owner)
 

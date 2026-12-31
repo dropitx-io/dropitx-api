@@ -26,9 +26,15 @@ from app.v1.document_helpers import (
     share_gone_now,
     snapshot_author,
     storage_content_type,
-    swap_revision,
-    undo_swap,
+    swap_content,
+    ContentMoved,
     writer_columns,
+)
+from app.internal.content_swap import (
+    finishes_once_started,
+    history_not_saved,
+    remove_object,
+    retire_object,
 )
 from app.since import parse_since
 from models.share import ShareRevision, RevisionListResponse
@@ -86,8 +92,9 @@ async def save_revision(
         )
         logger.info("Saved revision %d for share %s", revision, share_id)
     except Exception as exc:
-        # Non-fatal: the edit itself must not fail because history could not be written.
+        # The content is replaced only once it is kept.
         logger.error("Failed to save revision %d for share %s: %s", revision, share_id, db_error(exc))
+        raise history_not_saved() from exc
 
 
 async def delete_saved_revision(share_id: str, revision: int) -> None:
@@ -195,6 +202,7 @@ async def get_revision(
 
 
 @router.post("/{revision}/restore", response_model=RestoreResponse, summary="Restore a revision")
+@finishes_once_started
 async def restore_revision(
     slug: str,
     revision: int,
@@ -264,7 +272,10 @@ async def restore_revision(
     restored_content = rev_row["content"]
 
     # Snapshot the content being replaced under its own revision number
-    current_content = await fetch_content(client, row)
+    try:
+        current_content = await fetch_content(client, row)
+    except ContentMoved as exc:
+        raise revision_conflict(await current_revision(client, share_id)) from exc
     # Storage capacity (PR 3): the bytes count under the share owner's account
     # (rules a and d), not the caller's — the owner's numbers are hidden from
     # a caller who is not the owner.
@@ -315,12 +326,17 @@ async def restore_revision(
     if filename != row.get("filename"):
         restored_meta["mime_type"] = infer_mime(filename)
 
-    # Claim the next revision on the row first, then write the object.
+    # The restored content is stored under a new key, then one update claims the
+    # next revision and moves the row to it.
     try:
-        updated = await swap_revision(client, row, restored_meta)
+        updated = await swap_content(
+            client, row, restored_meta, restored_content.encode("utf-8"),
+            storage_content_type(filename),
+        )
     except Exception as exc:
-        logger.error("DB update failed during restore: %s", db_error(exc))
-        raise HTTPException(status_code=500, detail="Failed to update share") from exc
+        logger.error("Restore failed for %s: %s", slug, db_error(exc))
+        detail = "Failed to restore content" if getattr(exc, "content_not_stored", False) else "Failed to update share"
+        raise HTTPException(status_code=500, detail=detail) from exc
     if updated is None:
         # The claim matched nothing: another writer got there first, or the
         # row was retired while this request was saving (security review
@@ -332,32 +348,11 @@ async def restore_revision(
             raise content_gone_410()
         raise revision_conflict(await current_revision(client, share_id))
 
-    try:
-        await asyncio.to_thread(
-            lambda: client.storage.from_(bucket_for(row)).update(
-                path=row["storage_path"],
-                file=restored_content.encode("utf-8"),
-                file_options={"content-type": storage_content_type(filename)},
-            ),
-        )
-    except Exception as exc:
-        logger.error("Storage update failed during restore: %s", exc)
-        await undo_swap(client, row, updated, restored_meta)
-        raise HTTPException(status_code=500, detail="Failed to restore content") from exc
-
-    # The object landed after the claim; a retire that ran in between removed
-    # it and marked the row. One more read: gone means this object sits on a
-    # tombstone, so it comes back down (best effort). The response stays the
-    # success the claim already was.
+    # A retire that ran after the switch may have read the row before it: then
+    # the new object sits on a tombstone and comes back down (best effort).
     if await share_gone_now(client, slug):
-        try:
-            await asyncio.to_thread(
-                lambda: client.storage.from_(bucket_for(row)).remove([row["storage_path"]])
-            )
-        except Exception:
-            logger.warning(
-                "Failed to remove the raced object of slug=%s", slug, exc_info=True
-            )
+        await remove_object(bucket_for(row), updated["storage_path"])
+    await retire_object(bucket_for(row), row["storage_path"])
 
     response.headers["ETag"] = etag_for(updated)
     return RestoreResponse(

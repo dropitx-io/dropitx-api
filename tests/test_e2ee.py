@@ -1289,9 +1289,9 @@ def test_a_custom_slug_needs_at_least_one_letter_or_digit(client, seed):
         seed.adopt(resp.json()["slug"])
 
 
-def test_a_failed_row_phase_answers_json_and_the_row_stays_plain(client, seed, monkeypatch):
-    """T8: a failure in the row phase answers the retryable JSON detail, keeps
-    the row plain, and a retry completes the work."""
+def test_a_failed_history_delete_after_the_switch_is_pending(client, seed, monkeypatch):
+    """T8, NEX-65: the version and revision rows go after the switch; when that
+    fails the share is encrypted and the answer says the cleanup is pending."""
     owner = seed.user()
     act_as(owner)
     published = client.post(
@@ -1311,15 +1311,10 @@ def test_a_failed_row_phase_answers_json_and_the_row_stays_plain(client, seed, m
     monkeypatch.setattr(QueryBuilder, "delete", delete_boom)
     resp = _encrypt_slug(client, slug, container, dek)
     monkeypatch.undo()
-    assert resp.status_code == 500
-    assert resp.json()["detail"] == "Failed to switch the share to encrypted; retry the request"
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["cleanup_pending"] is True
     row = row_of(seed, slug)
-    assert row["enc_version"] is None
-    assert row["content_text"] is not None
-    assert CANARY in row["content_text"]
-
-    retry = _encrypt_slug(client, slug, container, dek)
-    assert retry.status_code == 200, retry.text
+    assert row["enc_version"] == 1
     content = client.get(f"/api/shares/{slug}/content", headers=unique_ip()).json()
     assert base64.b64decode(content["content"]) == container
     assert CANARY not in row_json(seed, slug)
@@ -1420,7 +1415,7 @@ def test_a_restore_upload_landing_after_the_transition_is_removed(client, seed, 
 
 
 def test_a_plain_write_racing_inside_the_transition_is_swept(client, seed, monkeypatch):
-    """A plain writer can race inside step 3: its plain version row and
+    """A plain writer can race inside step 4: its plain version row and
     snapshot object, an orphan snapshot object, and a v1 revision row all
     survive the sweeps — step 5 takes them down."""
     owner = seed.user()

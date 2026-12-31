@@ -4,11 +4,20 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
 
 from app.dependencies import User, get_current_user
+from app.internal.content_swap import (
+    finishes_once_started,
+    history_not_saved,
+    new_content_key,
+    remove_object,
+    retire_object,
+    write_then_switch,
+)
 from app.internal.stored_file import content_json_response, file_size as handle_size, spool
 from app.internal.upload_body import put_stored, stored_body
 from app.v1.document_helpers import (
@@ -186,6 +195,7 @@ class RestoreResponse(BaseModel):
     slug: str
     version_num: int
     detail: str
+    cleanup_pending: bool = False  # encrypted again, but a readable copy is still stored
 
 
 def _share_state_conflict() -> HTTPException:
@@ -289,77 +299,8 @@ async def _discard_saved_version(client, saved_version_row: dict | None) -> None
         )
 
 
-async def _remove_upload_if_unreferenced(client, slug: str, uploaded_path: str | None) -> None:
-    """Remove the object this request uploaded, unless the row points at that
-    key now (the write may have landed after all). A gone row means remove.
-    Keys are per write, so the row names this key only if this request won.
-    The deciding re-read runs twice when it fails (a transient failure must
-    not leave an uncounted object behind), and after the object is removed
-    one more re-read sets `storage_path` to NULL on a row that landed on the
-    now-removed key in between — a plain row keeps its text column, so the
-    account is still counted."""
-    if not uploaded_path:
-        return
-    _UNSET = object()
-    current: object = _UNSET
-    for attempt in range(2):
-        try:
-            resp = await asyncio.to_thread(
-                lambda: client.table("shares")
-                .select("storage_path")
-                .eq("slug", slug)
-                .execute()
-            )
-        except Exception:
-            logger.warning(
-                "Failed to re-read the row of slug=%s (read %d)", slug, attempt + 1,
-                exc_info=True,
-            )
-            continue
-        current = (resp.data or [{}])[0].get("storage_path")
-        break
-    if current is _UNSET:
-        return  # both re-reads failed: when in doubt, keep
-    if current == uploaded_path:
-        return
-    try:
-        await asyncio.to_thread(
-            lambda: client.storage.from_(_BUCKET).remove([uploaded_path])
-        )
-    except Exception:
-        logger.warning("Failed to remove the raced upload %s", uploaded_path, exc_info=True)
-        return
-    # One more read: a row that landed on the removed key while the removal
-    # was in flight must stop pointing at it — the object is gone.
-    try:
-        resp = await asyncio.to_thread(
-            lambda: client.table("shares")
-            .select("id, storage_path")
-            .eq("slug", slug)
-            .execute()
-        )
-        for landed in resp.data or []:
-            if landed.get("storage_path") != uploaded_path:
-                continue
-            await asyncio.to_thread(
-                lambda lid=landed["id"]: client.table("shares")
-                .update({"storage_path": None})
-                .eq("id", lid)
-                .execute()
-            )
-            logger.info(
-                "share row id=%s pointed at the removed upload %s of "
-                "slug=%s; its storage_path was set to NULL",
-                landed["id"], uploaded_path, slug,
-            )
-    except Exception:
-        logger.warning(
-            "Failed to re-read the row landing on the removed upload of slug=%s",
-            slug, exc_info=True,
-        )
-
-
 @router.post("/shares/{slug}/versions/{version_num}/restore", response_model=RestoreResponse, tags=["Shares"])
+@finishes_once_started
 async def restore_version(
     slug: str,
     version_num: int,
@@ -367,8 +308,8 @@ async def restore_version(
 ):
     """Restore a share to a specific version.
 
-    Saves the current state as a new version, then overwrites the share
-    with the content from the target version.
+    Saves the current state as a new version, stores the target version's content
+    under a new key and moves the share to it (NEX-65).
     """
     client = get_admin_client()
 
@@ -423,24 +364,25 @@ async def restore_version(
     expected_enc = share_row.get("enc_version")
     expected_path = share_row.get("storage_path")
     from app.internal.e2ee import _new_container_path
+    from app.v1.document_helpers import bucket_for
+    # A new key per write: the restore never writes over the live object, and
+    # the key the row pointed at is removed after the row update, its content
+    # saved in the snapshot below (NEX-65). A plain version restored onto an
+    # encrypted row gives the share its plain identity back (security review S1).
+    live_bucket = bucket_for(share_row)
+    target_bucket = _BUCKET if restored_enc is not None or expected_enc is not None else live_bucket
     if restored_enc is not None:
-        # A fresh container key per write: the restore uploads to its own key
-        # and never overwrites a live container; the key the row pointed at
-        # is removed after the row update, its content saved in the snapshot
-        # below.
         share_storage_path = _new_container_path(slug)
-    elif expected_enc is not None:
-        # A plain version restored onto an encrypted row gives the share its
-        # plain identity back (security review S1).
-        share_storage_path = f"shares/{slug}.html"
     else:
-        share_storage_path = expected_path or f"shares/{slug}.html"
+        share_storage_path = new_content_key(
+            slug, expected_path, ext=".html" if expected_enc is not None else None
+        )
 
     # Versions saved before snapshots existed point at the live object: nothing to restore from.
-    if not restored_storage_path or restored_storage_path == share_storage_path:
+    if not restored_storage_path or restored_storage_path in (expected_path, f"shares/{slug}.html"):
         raise HTTPException(status_code=409, detail="This version has no saved content to restore")
 
-    # Copy the version's own snapshot over the share's live object
+    # Copy the version's own snapshot to the share's new object
     if restored_enc is not None:
         content_type = "application/octet-stream"
     else:
@@ -492,20 +434,8 @@ async def restore_version(
         enc_version=share_row.get("enc_version"),
         dek_wrapped_owner=share_row.get("dek_wrapped_owner"),
         file_size=share_row.get("file_size"),
+        bucket=live_bucket,
     )
-
-    try:
-        await asyncio.to_thread(
-            lambda: put_stored(
-                client.storage.from_(_BUCKET),
-                share_storage_path,
-                restored_body,
-                {"content-type": content_type, "upsert": "true"},
-            ),
-        )
-    except Exception as exc:
-        logger.error("Storage update failed during restore: %s", exc)
-        raise HTTPException(status_code=500, detail="Failed to restore content") from exc
 
     # Restoring an encrypted version keeps the share encrypted (the row shape
     # comes from the one encrypted write path); a plain version restores plain.
@@ -525,10 +455,10 @@ async def restore_version(
         update_data["dek_wrapped_owner"] = None
         if restored_content_text is not None:
             update_data["content_text"] = restored_content_text
+        update_data["storage_path"] = share_storage_path
         if expected_enc is not None:
             # Plain identity again: the object the row points at, its type and
             # its filename come from the plain version (security review S1).
-            update_data["storage_path"] = share_storage_path
             update_data["mime_type"] = "text/html"
             update_data["filename"] = f"{slug}.html"
 
@@ -547,86 +477,81 @@ async def restore_version(
         cond = cond.eq("storage_path", expected_path)
     cond = guard_content_not_gone(cond)
     try:
-        updated = await asyncio.to_thread(cond.execute)
-    except Exception as exc:
-        logger.error("DB update failed during restore: %s", db_error(exc))
+        switched = await write_then_switch(
+            slug=slug,
+            bucket=target_bucket,
+            key=share_storage_path,
+            put=lambda: put_stored(
+                client.storage.from_(target_bucket),
+                share_storage_path,
+                restored_body,
+                {"content-type": content_type, "upsert": "true"},
+            ),
+            switch=cond.execute,
+        )
+    except TimeoutError as exc:
+        # The update may still commit, so the snapshot stays with it.
         raise HTTPException(status_code=500, detail="Failed to update share") from exc
+    except Exception as exc:
+        logger.error("Restore of slug=%s failed: %s", slug, db_error(exc))
+        await _discard_saved_version(client, saved_version_row)
+        detail = (
+            "Failed to restore content" if getattr(exc, "content_not_stored", False)
+            else "Failed to update share"
+        )
+        raise HTTPException(status_code=500, detail=detail) from exc
 
-    if not (updated.data or []):
+    if switched is None:
+        # Lost the race: take this request's snapshot back down (its object is
+        # already gone), then ask the client to reload. A gone row answers 410
+        # and must hold nothing, so the object it still names comes down too.
         gone = await share_gone_now(client, slug)
-        # Lost the race: take this request's snapshot and its uploaded object
-        # back down, then ask the client to reload — a gone row answers 410
-        # and must hold nothing, so its object comes down whatever the row
-        # points at (the plain restore overwrites the live key the row still
-        # names).
         await _discard_saved_version(client, saved_version_row)
         if gone:
-            try:
-                await asyncio.to_thread(
-                    lambda: client.storage.from_(_BUCKET).remove([share_storage_path])
-                )
-            except Exception:
-                logger.warning(
-                    "Failed to remove the raced upload of slug=%s", slug, exc_info=True
-                )
+            if expected_path:
+                await remove_object(live_bucket, expected_path)
             raise content_gone_410()
-        await _remove_upload_if_unreferenced(client, slug, share_storage_path)
         raise _share_state_conflict()
 
+    purged = True
     if restored_enc is not None and expected_enc is None:
         # The row was plain and is encrypted again: the plain history the
         # turned-off period left beside it must go, exactly as the
         # plain-to-encrypted transition removes it — the one purge helper, so
         # the two paths cannot drift. Best effort after the row update: a
-        # failure logs a warning and never fails the request. Encrypted
+        # failure never fails the request, it is answered as cleanup_pending. Encrypted
         # version rows and .dxe snapshots stay. A restore of an encrypted
         # version onto an already-encrypted row has no plain past, and the
         # key the row points at is a container key, not a plain one — the
         # purge must not run there.
         from app.internal.e2ee import _purge_plain_history
-        from app.v1.document_helpers import bucket_for
-        await _purge_plain_history(
+        purged = await _purge_plain_history(
             client,
             slug,
             share_row["id"],
             [expected_path] if expected_path else [],
-            bucket_for(share_row),
+            live_bucket,
         )
         from app.internal.page_images import retire_page_images
         await retire_page_images(client, share_row, restore_page_image_keys)
 
-    # The restore won: drop the superseded live object. In both directions the
-    # key the row pointed at differs from the target now (a container restored
-    # onto a turned-off row leaves the plain .html behind; a plain version
-    # restored onto an encrypted row leaves the container behind). The state
-    # was saved as a version snapshot above, so nothing is lost. The thumbnail
-    # of the superseded path goes here too, in this step's own try: the purge's
-    # best-effort block B is the only other remover of it, and a failure there
-    # must not leave the plain thumbnail of the turned-off period readable
-    # (review note L4).
-    if expected_path and expected_path != share_storage_path:
-        from app.v1.document_helpers import bucket_for
-        from core.thumbnail import thumbnail_key
-        superseded = list(dict.fromkeys(
-            [expected_path, thumbnail_key(expected_path)]
-        ))
-        sup_buckets = list(dict.fromkeys([bucket_for(share_row), _BUCKET]))
-        try:
-            for bucket in sup_buckets:
-                await asyncio.to_thread(
-                    lambda b=bucket: client.storage.from_(b).remove(superseded)
-                )
-        except Exception:
-            logger.warning(
-                "Failed to remove the superseded object %s of slug=%s",
-                expected_path, slug, exc_info=True,
-            )
+    # The restore won: drop the superseded live object and its thumbnail. Its
+    # content was saved as a version snapshot above, so nothing is lost.
+    retired = await retire_object(live_bucket, expected_path)
+    cleanup_pending = (
+        restored_enc is not None and expected_enc is None and not (purged and retired)
+    )
+    if cleanup_pending:
+        logger.error(
+            "Share slug=%s is encrypted but a readable copy from before could not be removed", slug
+        )
 
     return RestoreResponse(
         id=share_row["id"],
         slug=slug,
         version_num=version_num,
         detail=f"Restored to version {version_num}",
+        cleanup_pending=cleanup_pending,
     )
 
 
@@ -638,17 +563,19 @@ async def save_version(
     enc_version: int | None = None,
     dek_wrapped_owner: str | None = None,
     file_size: int | None = None,
+    bucket: str = _BUCKET,
 ) -> dict | None:
     """Save a version snapshot for a share (called on publish/update). A8.
 
-    The live object at ``storage_path`` is copied to the version's own key, because
-    the live object is overwritten by the update that follows. An encrypted state
+    The live object at ``storage_path`` in ``bucket`` is copied to the version's own
+    key, because the update that follows removes it. An encrypted state
     (``enc_version`` set) is snapshotted as its own DXE1 container with its own
     wrapped data key — never any extracted text.
 
-    Returns the row the database gave back for its insert, or None when nothing
-    was saved, so a caller that loses a race can delete exactly this snapshot.
-    Callers that do not race ignore the return value.
+    Returns the row the database gave back for its insert, so a caller that loses
+    a race can delete exactly this snapshot, or None when an encrypted share has
+    no object to save. A copy or a row that cannot be saved raises 503
+    ``history_not_saved``: the caller changes nothing (NEX-65).
     """
     client = get_admin_client()
     is_encrypted = enc_version is not None
@@ -674,7 +601,7 @@ async def save_version(
     if storage_path:
         candidate = _version_storage_path(slug, next_version, encrypted=is_encrypted)
         try:
-            handle = await asyncio.to_thread(spool, client.storage.from_(_BUCKET), storage_path)
+            handle = await asyncio.to_thread(spool, client.storage.from_(bucket), storage_path)
             size = handle_size(handle)
             body = stored_body(handle, size)  # a reader of its own
             handle.close()
@@ -696,9 +623,13 @@ async def save_version(
             # review note on the over-count edge).
             snapshot_size = size
             snapshot_path = candidate
-        except Exception:
+        except Exception as exc:
             logger.warning("Failed to snapshot %s for version %d of slug=%s",
                            storage_path, next_version, slug, exc_info=True)
+            # No object at all (a share that lost it earlier) leaves nothing to
+            # save; anything else is a history that would be lost.
+            if not _is_missing_object(exc):
+                raise history_not_saved() from exc
 
     # Insert version record
     if is_encrypted and storage_path and snapshot_path is None:
@@ -708,6 +639,7 @@ async def save_version(
                        storage_path, slug)
         return None
     record: dict = {
+        "id": str(uuid.uuid4()),  # known before the insert, so a lost reply can be undone
         "share_slug": slug,
         "content_text": None if is_encrypted else content_text,
         "storage_path": snapshot_path,
@@ -725,9 +657,18 @@ async def save_version(
             lambda: client.table("share_versions").insert(record).execute()
         )
         return (resp.data or [None])[0]
-    except Exception:
+    except Exception as exc:
         logger.warning("Failed to save version for slug=%s", slug, exc_info=True)
-        return None
+        await _discard_saved_version(
+            client, {"id": record["id"], "storage_path": snapshot_path}
+        )
+        raise history_not_saved() from exc
+
+
+def _is_missing_object(exc: Exception) -> bool:
+    """Whether storage answered that the object does not exist."""
+    code = str(getattr(exc, "response", None) and exc.response.get("Error", {}).get("Code"))
+    return code in ("NoSuchKey", "404")
 
 
 # ---------------------------------------------------------------------------

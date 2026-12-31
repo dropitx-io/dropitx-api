@@ -19,6 +19,8 @@ from app.public._share_auth import (
     require_share_accessible,
     viewer_access,
 )
+from app.v1.document_helpers import ContentMoved, content_moved, rereads_moved_content
+from app.internal.content_swap import remove_moved_content, sweep_share_objects
 from app.internal.stored_file import (
     CHUNK,
     content_json_response,
@@ -200,6 +202,8 @@ async def _remove_share_storage(row: dict) -> None:
             )
         except Exception:
             logger.warning("Failed to remove storage file %s", storage_path, exc_info=True)
+    # What an interrupted rewrite or a failed removal left under this slug.
+    await sweep_share_objects(row["slug"])
 
 
 async def delete_share_row(row: dict, actor_id: str | None = None) -> None:
@@ -222,9 +226,10 @@ async def delete_share_row(row: dict, actor_id: str | None = None) -> None:
     await record_share_removed(row, actor_id)
     await _remove_share_storage(row)
     try:
-        await asyncio.to_thread(
+        deleted = await asyncio.to_thread(
             lambda: client.table("shares").delete().eq("id", row["id"]).execute()
         )
+        await remove_moved_content(row, deleted.data)
     except Exception:
         logger.warning("Failed to delete share row %s", row["id"], exc_info=True)
     try:
@@ -360,7 +365,12 @@ async def get_share_content(
     rate = check_public_read_rate_limit(ip)
     if not rate.success:
         raise rate_limit_exceeded(rate)
+    return await _share_content(slug, user)
 
+
+@rereads_moved_content
+async def _share_content(slug: str, user: User | None):
+    """The `/content` answer from one read of the row and its object."""
     row = await _fetch_share(slug, viewer=user, enforce_private=True)
 
     # Check download limit
@@ -396,6 +406,8 @@ async def get_share_content(
     try:
         stored = await asyncio.to_thread(spool, client.storage.from_(bucket), storage_path)
     except Exception as exc:
+        if await content_moved(client, row):
+            raise ContentMoved() from exc
         logger.error("Content download failed for %s: %s", storage_path, exc)
         raise HTTPException(status_code=500, detail="Failed to fetch content") from exc
 
@@ -672,7 +684,12 @@ async def unlock_share(
     rate = check_password_rate_limit(ip, slug)
     if not rate.success:
         raise rate_limit_exceeded(rate, "Too many attempts. Try again later.")
+    return await _unlocked(slug, body.password, user)
 
+
+@rereads_moved_content
+async def _unlocked(slug: str, password: str, user: User | None):
+    """The unlock answer from one read of the row and its object."""
     row = await _fetch_share(slug, viewer=user, enforce_private=True)
 
     # Check download limit
@@ -682,7 +699,7 @@ async def unlock_share(
     if not stored_hash:
         raise HTTPException(status_code=400, detail="Share is not password-protected")
 
-    if not verify_password(body.password, stored_hash):
+    if not verify_password(password, stored_hash):
         raise HTTPException(status_code=401, detail="Incorrect password")
 
     # After successful unlock, return content and handle burn-after-reading
@@ -695,6 +712,9 @@ async def unlock_share(
     try:
         stored = await asyncio.to_thread(spool, client.storage.from_(bucket), storage_path)
     except Exception as exc:
+        # Before anything is consumed: a rewrite moved the content.
+        if await content_moved(client, row):
+            raise ContentMoved() from exc
         logger.error("Content download failed for %s: %s", storage_path, exc)
 
     # Increment view count
@@ -777,6 +797,12 @@ async def download_share(
     if not rate.success:
         raise rate_limit_exceeded(rate)
 
+    return await _downloaded(slug, request, password, user)
+
+
+@rereads_moved_content
+async def _downloaded(slug: str, request: Request, password: str | None, user: User | None):
+    """The download from one read of the row and its object."""
     row = await _fetch_share(slug, viewer=user, enforce_private=True)
 
     # Check download limit BEFORE serving
@@ -816,6 +842,8 @@ async def download_share(
             pieces = store.iter_range(storage_path, 0, length - 1, etag, CHUNK)
             body = await asyncio.to_thread(primed, pieces)
     except Exception as exc:
+        if await content_moved(client, row):
+            raise ContentMoved() from exc
         logger.error("Download failed for %s: %s", storage_path, exc)
         raise HTTPException(status_code=500, detail="Failed to download content") from exc
 
@@ -903,6 +931,12 @@ async def view_share_file(
     if not rate.success:
         raise rate_limit_exceeded(rate)
 
+    return await _inline_view(slug, request, user)
+
+
+@rereads_moved_content
+async def _inline_view(slug: str, request: Request, user: User | None):
+    """The inline answer from one read of the row and its object."""
     row = await _fetch_share(slug, viewer=user, enforce_private=True)
     _check_download_limit(row)
 
@@ -917,10 +951,13 @@ async def view_share_file(
 
     storage_path = row["storage_path"]
     bucket = "html-files" if row.get("source", "") in ("upload", "editor") else "shares"
-    store = get_admin_client().storage.from_(bucket)
+    client = get_admin_client()
+    store = client.storage.from_(bucket)
     try:
         size, etag = await asyncio.to_thread(store.stat, storage_path)
     except Exception as exc:
+        if await content_moved(client, row):
+            raise ContentMoved() from exc
         logger.error("Inline view failed for %s: %s", storage_path, exc)
         raise HTTPException(status_code=500, detail="Failed to fetch content") from exc
 
@@ -930,6 +967,8 @@ async def view_share_file(
         pieces = store.iter_range(storage_path, start, end, etag, CHUNK)
         body = await asyncio.to_thread(primed, pieces)
     except Exception as exc:
+        if await content_moved(client, row):
+            raise ContentMoved() from exc
         logger.error("Inline view failed for %s: %s", storage_path, exc)
         raise HTTPException(status_code=500, detail="Failed to fetch content") from exc
 
