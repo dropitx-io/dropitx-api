@@ -444,8 +444,20 @@ async def update_publish(
         file_size=existing.get("file_size"),
     )
 
-    # Upload new content; the share keeps the content type it was published with
-    storage_path = f"shares/{slug}.html"
+    # Upload new content; the share keeps the content type it was published with.
+    # A plain share is rewritten at the key its row names, whatever that key is:
+    # readers follow the row, so a write to any other key would answer success
+    # and keep showing the old text. Turning encryption off writes the share's
+    # plain key and moves the row to it below.
+    fixed_path = f"shares/{slug}.html"
+    storage_path = fixed_path if was_encrypted else (expected_path or fixed_path)
+    # Writing in place over any other key replaces the only copy, so it needs
+    # the history copy saved first.
+    if storage_path != fixed_path and not (saved_version_row or {}).get("storage_path"):
+        from app.public.versions import _discard_saved_version
+        await _discard_saved_version(client, saved_version_row)
+        logger.error("No history copy for slug=%s; update refused", slug)
+        raise HTTPException(status_code=500, detail="Failed to update share")
     mime_type = existing.get("mime_type") or "text/html"
     if was_encrypted:
         # Plain again: the content type is the editor's, not the container's.
