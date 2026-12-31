@@ -538,7 +538,11 @@ def test_a_turn_off_landing_after_a_completed_encrypted_update_loses(client, see
 
     def upload_with_race(self, path, file, file_options=None):
         result = original_upload(self, path, file, file_options)
-        if path == f"shares/{slug}.html" and not raced["done"]:
+        if (
+            path.startswith(f"shares/{slug}/")
+            and path.endswith(".html")
+            and not raced["done"]
+        ):
             raced["done"] = True
             # The encrypted update runs to completion while the turn-off
             # sits between its read and its row write.
