@@ -163,42 +163,27 @@ def _hook_pause_point(monkeypatch, slug, first_kind, second_call):
     upload from re-triggering on the second writer's own uploads."""
     raced = {"done": False}
 
-    if first_kind in ("update", "transition"):
-        from app.internal import e2ee as e2ee_module
-
-        original = e2ee_module._upload_container
-
-        async def paused_upload(path_, container_):
-            await original(path_, container_)
-            if not raced["done"]:
-                raced["done"] = True
-                second_call()
-
-        monkeypatch.setattr(e2ee_module, "_upload_container", paused_upload)
-        return
-
     from core.db import StorageBucket
 
     original = StorageBucket.upload
 
-    if first_kind == "turnoff":
-        def paused_upload(self, path, file, file_options=None):
-            result = original(self, path, file, file_options)
-            if path == f"shares/{slug}.html" and not raced["done"]:
-                raced["done"] = True
-                second_call()
-            return result
-    else:  # restore: its fresh target key upload
-        def paused_upload(self, path, file, file_options=None):
-            result = original(self, path, file, file_options)
-            if (
-                path.startswith(f"shares/{slug}/")
-                and path.endswith(".dxe")
-                and not raced["done"]
-            ):
-                raced["done"] = True
-                second_call()
-            return result
+    # Every rewrite uploads its fresh content key through StorageBucket.upload:
+    # pause inside that write, so `second` runs before `first`'s row write.
+    if first_kind in ("update", "transition", "restore"):
+        suffix = ".dxe"
+    else:  # turnoff: the fresh plain key
+        suffix = ".html"
+
+    def paused_upload(self, path, file, file_options=None):
+        result = original(self, path, file, file_options)
+        if (
+            path.startswith(f"shares/{slug}/")
+            and path.endswith(suffix)
+            and not raced["done"]
+        ):
+            raced["done"] = True
+            second_call()
+        return result
 
     monkeypatch.setattr(StorageBucket, "upload", paused_upload)
 

@@ -190,7 +190,14 @@ async def get_encryption_info(
 
 async def _switch_to_ciphertext(
     client, slug: str, row: dict, bucket: str, key: str, ciphertext: bytes,
-    update_data: dict, expected_updated_at,
+    expected_updated_at, *,
+    encrypted: bool | None = None,
+    encryption_iv: str | None = None,
+    encryption_salt: str | None = None,
+    password_hash: str | None = None,
+    file_size: int | None = None,
+    storage_path: str | None = None,
+    clear_plain_content: bool = False,
 ) -> None:
     """Store `ciphertext` at `key` and point the row at it, or change nothing.
 
@@ -200,6 +207,21 @@ async def _switch_to_ciphertext(
     matches nothing and answers 409. Of two writers exactly one wins, and each
     only ever removes its own new object.
     """
+    # Built here as a literal so the schema inventory can read the columns.
+    update_data: dict = {
+        "storage_path": storage_path,
+        "file_size": file_size,
+    }
+    if encrypted is not None:
+        update_data["encrypted"] = encrypted
+        update_data["encryption_iv"] = encryption_iv
+        update_data["encryption_salt"] = encryption_salt
+    if password_hash is not None:
+        update_data["password_hash"] = password_hash
+    if clear_plain_content:
+        update_data["content"] = None
+        update_data["content_html"] = None
+        update_data["content_text"] = None
     cond = client.table("shares").update(update_data).eq("id", row["id"])
     cond = guard_content_not_gone(cond)
     cond = cond.eq("updated_at", expected_updated_at).eq("storage_path", row["storage_path"])
@@ -239,8 +261,8 @@ async def _remove_plain_past(client, slug: str, row: dict, bucket: str, record: 
         list(dict.fromkeys([row["storage_path"], f"shares/{slug}.html"])), bucket,
     )
     if removed:
-        await forget(client, record)
-    else:
+        removed = await forget(client, record)
+    if not removed:
         logger.error(
             "Share slug=%s is encrypted but a readable copy from before could not be removed", slug
         )
@@ -376,22 +398,18 @@ async def encrypt_share(
     # salt that open the new one (NEX-65).
     from core.security import hash_password
     key = new_content_key(slug, storage_path)
-    update_data = {
-        "encrypted": True,
-        "encryption_iv": result.iv,
-        "encryption_salt": result.salt,
-        "password_hash": hash_password(body.password),
-        "content": None,  # No readable copy stays in the row
-        "content_html": None,
-        "content_text": None,  # Clear searchable plaintext
-        "file_size": len(result.ciphertext),  # the row matches its object (PR 3)
-        "storage_path": key,
-    }
     record = await record_plain_past(
         client, row, [row["storage_path"], f"shares/{slug}.html"]
     )
     await _switch_to_ciphertext(
-        client, slug, row, bucket, key, result.ciphertext, update_data, expected_updated_at,
+        client, slug, row, bucket, key, result.ciphertext, expected_updated_at,
+        encrypted=True,
+        encryption_iv=result.iv,
+        encryption_salt=result.salt,
+        password_hash=hash_password(body.password),
+        file_size=len(result.ciphertext),
+        storage_path=key,
+        clear_plain_content=True,
     )
     cleanup_pending = not await _remove_plain_past(client, slug, row, bucket, record)
 
@@ -553,18 +571,16 @@ async def reencrypt_share(
     # the iv and salt that open it stay together until that update.
     from core.security import hash_password
     key = new_content_key(slug, storage_path)
-    update_data = {
-        "encryption_iv": result.iv,
-        "encryption_salt": result.salt,
-        "password_hash": hash_password(body.new_password),
-        "file_size": len(result.ciphertext),  # the row matches its object (PR 3)
-        "storage_path": key,
-    }
     record = await record_plain_past(
         client, row, [row["storage_path"], f"shares/{slug}.html"]
     )
     await _switch_to_ciphertext(
-        client, slug, row, bucket, key, result.ciphertext, update_data, expected_updated_at,
+        client, slug, row, bucket, key, result.ciphertext, expected_updated_at,
+        encryption_iv=result.iv,
+        encryption_salt=result.salt,
+        password_hash=hash_password(body.new_password),
+        file_size=len(result.ciphertext),
+        storage_path=key,
     )
     cleanup_pending = not await _remove_plain_past(client, slug, row, bucket, record)
 

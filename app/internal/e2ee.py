@@ -811,9 +811,10 @@ async def update_encrypted_share(
             raise HTTPException(status_code=500, detail="Failed to update share") from exc
         except Exception as exc:
             # The row still names its old container and nothing of this request
-            # stays stored (NEX-65).
+            # stays stored (NEX-65). The history copy stays: it snapshots the
+            # content that is still live, so it remains valid history. Only a
+            # lost race takes its own snapshot back down.
             logger.error("Encrypted update of slug=%s failed: %s", slug, db_error(exc))
-            await _discard_saved_version(client, saved_version_row)
             detail = (
                 "Failed to upload content" if getattr(exc, "content_not_stored", False)
                 else "Failed to update share"
@@ -1019,12 +1020,11 @@ async def _transition_plain_to_encrypted(
     plain_bucket = bucket_for(existing)
     # A snapshot stays while its version row may still name it.
     every_path = live_paths + (snapshot_paths if rows_deleted else [])
-    removal = list(dict.fromkeys(every_path + [thumbnail_key(p) for p in every_path]))
-    if removal:
+    if every_path:
         for bucket in dict.fromkeys([plain_bucket, "html-files"]):
             try:
                 await asyncio.to_thread(
-                    lambda b=bucket: client.storage.from_(b).remove(removal)
+                    lambda b=bucket, p=every_path: client.storage.from_(b).remove(p)
                 )
             except Exception:
                 removed = False
@@ -1032,6 +1032,17 @@ async def _transition_plain_to_encrypted(
                     "Failed to retire plain objects of slug=%s from %s",
                     slug, bucket, exc_info=True,
                 )
+    # The public thumbnails go on their own, so a failed object removal cannot
+    # leave one readable. The fixed key's thumbnail covers a plain era whose
+    # object is gone already.
+    thumbs = list(dict.fromkeys(
+        [thumbnail_key(p) for p in every_path] + [thumbnail_key(f"shares/{slug}.html")]
+    ))
+    try:
+        await asyncio.to_thread(lambda t=thumbs: client.storage.from_("html-files").remove(t))
+    except Exception:
+        removed = False
+        logger.error("Failed to retire the plain thumbnails of slug=%s", slug, exc_info=True)
 
     # A plain writer that raced the removal may have re-created the page's
     # object with a new image. Lenient: the share is already encrypted.
@@ -1055,8 +1066,8 @@ async def _transition_plain_to_encrypted(
     ):
         removed = False
     if removed:
-        await forget(client, record)
-    else:
+        removed = await forget(client, record)
+    if not removed:
         logger.error(
             "Share slug=%s is encrypted but a readable copy from before could not be removed", slug
         )
@@ -1108,6 +1119,7 @@ async def _purge_plain_history(
     # B. Plain version rows, then their snapshot objects — the database
     # deletes first, so a failed object removal never leaves the row beside
     # its text.
+    snapshot_paths: list = []
     try:
         plain_versions = await asyncio.to_thread(
             lambda: client.table("share_versions")
@@ -1117,6 +1129,7 @@ async def _purge_plain_history(
             .execute()
         )
         rows = plain_versions.data or []
+        snapshot_paths = [r["storage_path"] for r in rows if r.get("storage_path")]
         if rows:
             await asyncio.to_thread(
                 lambda ids=[r["id"] for r in rows]: client.table("share_versions")
@@ -1124,22 +1137,37 @@ async def _purge_plain_history(
                 .in_("id", ids)
                 .execute()
             )
-        from core.thumbnail import thumbnail_key
-        snapshot_paths = [r["storage_path"] for r in rows if r.get("storage_path")]
-        every_path = plain_paths + snapshot_paths
-        removal = list(dict.fromkeys(
-            every_path + [thumbnail_key(p) for p in every_path]
-        ))
-        if removal:
-            for bucket in dict.fromkeys(["html-files", plain_bucket]):
-                await asyncio.to_thread(
-                    lambda b=bucket: client.storage.from_(b).remove(removal)
-                )
     except Exception:
         removed = False
         logger.warning(
-            "Plain-history purge: plain version rows or objects of slug=%s failed",
-            slug, exc_info=True,
+            "Plain-history purge: plain version rows of slug=%s failed", slug, exc_info=True
+        )
+    every_path = list(dict.fromkeys(list(plain_paths) + snapshot_paths))
+    if every_path:
+        for bucket in dict.fromkeys(["html-files", plain_bucket]):
+            try:
+                await asyncio.to_thread(
+                    lambda b=bucket, p=every_path: client.storage.from_(b).remove(p)
+                )
+            except Exception:
+                removed = False
+                logger.warning(
+                    "Plain-history purge: objects of slug=%s failed in %s",
+                    slug, bucket, exc_info=True,
+                )
+    # The public thumbnails go on their own, so a failed object removal cannot
+    # leave one readable. The fixed key's thumbnail covers a plain era whose
+    # object is gone already.
+    from core.thumbnail import thumbnail_key
+    thumbs = list(dict.fromkeys(
+        [thumbnail_key(p) for p in every_path] + [thumbnail_key(f"shares/{slug}.html")]
+    ))
+    try:
+        await asyncio.to_thread(lambda t=thumbs: client.storage.from_("html-files").remove(t))
+    except Exception:
+        removed = False
+        logger.warning(
+            "Plain-history purge: thumbnails of slug=%s failed", slug, exc_info=True
         )
 
     # C. Orphan plain snapshots under versions/{slug}/: everything that is

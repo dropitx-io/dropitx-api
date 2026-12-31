@@ -39,13 +39,12 @@ class Moved:
         act_as(self.owner)
         share = seed.share(self.owner, content_text="private body", mime_type=mime)
         self.slug = share["slug"]
-        self.key = f"shares/{self.slug}/{uuid.uuid4().hex}.{ext}"
         self.fixed = f"shares/{self.slug}.html"
+        # at_fixed: the content sits at the fixed key, as an editor share does.
+        self.key = self.fixed if at_fixed else f"shares/{self.slug}/{uuid.uuid4().hex}.{ext}"
         bucket = seed.db.storage.from_("html-files")
         bucket.upload(self.key, OLD if body is None else body, file_options={"content-type": mime})
         seed.db.table("shares").update({"storage_path": self.key}).eq("slug", self.slug).execute()
-        if not at_fixed:
-            bucket.remove([self.fixed])
         seed.objects.append(self.key)
 
     def row(self) -> dict:

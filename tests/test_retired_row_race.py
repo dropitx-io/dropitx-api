@@ -88,17 +88,20 @@ def _hook_save_revision(monkeypatch, row: dict, *, burned: bool) -> dict:
 
 
 def _hook_storage_update(monkeypatch, row: dict, *, burned: bool) -> dict:
-    """Run the retire to completion just before a storage object write lands
-    (the retire runs inside the worker thread, so it owns its own loop)."""
-    real = StorageBucket.update
+    """Run the retire to completion just before the route's fresh-key content
+    write lands (the retire runs inside the worker thread, so it owns its own
+    loop). A rewrite stores new content at shares/<slug>/<token>, so the hook
+    fires on that upload, before the row write."""
+    real = StorageBucket.upload
     seen: dict = {}
 
     def hooked(self, path, file, file_options=None):
-        asyncio.run(_retire_share_content(row, burned=burned))
-        seen["retired"] = True
+        if path.startswith(f"shares/{row['slug']}/"):
+            asyncio.run(_retire_share_content(row, burned=burned))
+            seen["retired"] = True
         return real(self, path, file, file_options)
 
-    monkeypatch.setattr(StorageBucket, "update", hooked)
+    monkeypatch.setattr(StorageBucket, "upload", hooked)
     return seen
 
 

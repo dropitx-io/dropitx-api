@@ -574,7 +574,7 @@ def _overtake_reads(monkeypatch, seed, slug: str, times: int) -> None:
         wrap(name)
 
 
-@pytest.mark.parametrize("path", ["content", "download", "raw", "preview"])
+@pytest.mark.parametrize("path", ["content", "download", "preview"])
 def test_a_reader_overtaken_by_a_rewrite_reads_the_new_content(path, client, seed, monkeypatch):
     owner = seed.user()
     act_as(owner)

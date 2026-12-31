@@ -510,7 +510,8 @@ def test_restoring_a_version_copies_through_a_file(world, size):
     world.s3.seeded["shares/s1.mp4"] = size
     answer = upload_measured("/api/shares/s1/versions/1/restore", raw(0, "application/json"))
     assert answer.status == 200, answer.body
-    assert world.s3.stored["shares/s1.mp4"] == (size, sha(size))
+    final_path = world.db.rows["shares"][0]["storage_path"]
+    assert world.s3.stored[final_path] == (size, sha(size))
 
 
 # ---------------------------------------------------------------------------

@@ -135,17 +135,27 @@ async def write_then_switch(*, slug: str, bucket: str, key: str, put, switch) ->
 async def _is_named(key: str) -> bool | None:
     """Whether a share or a version row points at `key`; None when that cannot be read."""
     try:
-        for table in ("shares", "share_versions"):
-            resp = await asyncio.to_thread(
-                lambda t=table: get_admin_client()
-                .table(t)
-                .select("id")
-                .eq("storage_path", key)
-                .limit(1)
-                .execute()
-            )
-            if resp.data:
-                return True
+        # Two literal reads: the schema inventory reads literal table names.
+        shares = await asyncio.to_thread(
+            lambda: get_admin_client()
+            .table("shares")
+            .select("id")
+            .eq("storage_path", key)
+            .limit(1)
+            .execute()
+        )
+        if shares.data:
+            return True
+        versions = await asyncio.to_thread(
+            lambda: get_admin_client()
+            .table("share_versions")
+            .select("id")
+            .eq("storage_path", key)
+            .limit(1)
+            .execute()
+        )
+        if versions.data:
+            return True
     except Exception:
         logger.warning("Failed to read who names %s", key, exc_info=True)
         return None

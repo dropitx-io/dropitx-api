@@ -23,7 +23,6 @@ from fastapi import HTTPException
 
 from core.db import db_error
 from core.supabase import get_admin_client
-from core.thumbnail import thumbnail_key
 
 logger = logging.getLogger(__name__)
 
@@ -41,9 +40,10 @@ def _is_encrypted(row: dict) -> bool:
 async def record_plain_past(
     client, share: dict, live_paths: list[str], image_keys: list[str] | None = None
 ) -> str:
-    """Call before the switch. Removes the public thumbnails, which no route
-    can hide, and records everything else that is readable now. Raises 500, with
-    the share unchanged, when either cannot be done."""
+    """Call before the switch: records everything that is readable now, so the
+    post-switch removal and the cleanup loop know what to take down. Raises
+    500, with the share unchanged, when the record cannot be written. The
+    public thumbnails go after the switch, with the rest."""
     slug, share_id = share["slug"], share["id"]
     store = client.storage.from_(_BUCKET)
     try:
@@ -63,8 +63,6 @@ async def record_plain_past(
             + [v["storage_path"] for v in versions.data or [] if v.get("storage_path")]
             + [k for k in orphans if not k.endswith(".dxe")]
         ))
-        if paths:
-            await asyncio.to_thread(store.remove, [thumbnail_key(p) for p in paths])
         key = f"{_PREFIX}{share_id}/{secrets.token_hex(8)}.json"
         body = json.dumps({
             "share": {k: share.get(k) for k in ("id", "slug", "user_id", "source")},
@@ -85,13 +83,15 @@ async def record_plain_past(
     return key
 
 
-async def forget(client, key: str) -> None:
-    """Drop a record whose copies are gone. A record left behind is harmless:
-    removing what it lists again changes nothing."""
+async def forget(client, key: str) -> bool:
+    """Drop a record whose copies are gone. False when it stays behind: the
+    cleanup loop retries it, and the caller answers cleanup_pending."""
     try:
         await asyncio.to_thread(client.storage.from_(_BUCKET).remove, [key])
     except Exception:
         logger.warning("Failed to remove the cleanup record %s", key, exc_info=True)
+        return False
+    return True
 
 
 async def _load(client, key: str) -> dict:
@@ -128,14 +128,21 @@ async def _remove_recorded(client, record: dict) -> bool:
 
     share = record["share"]
     # Rows first: they name the objects, and an object a row names stays.
-    for table, ids in (
-        ("share_revisions", record["revision_ids"]),
-        ("share_versions", record["version_ids"]),
-    ):
-        if ids:
-            await asyncio.to_thread(
-                lambda t=table, i=ids: client.table(t).delete().in_("id", i).execute()
-            )
+    # Two literal deletes: the schema inventory reads literal table names.
+    if record["revision_ids"]:
+        await asyncio.to_thread(
+            lambda: client.table("share_revisions")
+            .delete()
+            .in_("id", record["revision_ids"])
+            .execute()
+        )
+    if record["version_ids"]:
+        await asyncio.to_thread(
+            lambda: client.table("share_versions")
+            .delete()
+            .in_("id", record["version_ids"])
+            .execute()
+        )
     removed = True
     for bucket in dict.fromkeys([bucket_for(share), _BUCKET]):
         for path in record["paths"]:

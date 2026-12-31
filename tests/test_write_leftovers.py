@@ -280,7 +280,9 @@ def test_t2_a_second_turn_off_whose_row_write_fails_keeps_the_named_object(
     assert first.status_code == 200, first.text
     row = row_of(seed, slug)
     assert row["enc_version"] is None
-    assert row["storage_path"] == f"shares/{slug}.html"
+    plain_key = row["storage_path"]
+    assert plain_key.startswith(f"shares/{slug}/")
+    assert plain_key.endswith(".html")
 
     from core.db import QueryBuilder
 
@@ -300,7 +302,7 @@ def test_t2_a_second_turn_off_whose_row_write_fails_keeps_the_named_object(
     assert resp.status_code == 500, resp.text
     # the plain object the winner's row names stays, and the page reads
     assert seed.db.storage.from_("html-files").list(prefix=f"shares/{slug}") == [
-        f"shares/{slug}.html"
+        plain_key
     ]
     _assert_page(client, slug, plain_text="turned off")
 
@@ -341,17 +343,16 @@ def test_r1_a_v1_update_whose_claim_lands_before_a_burn_completes_answers_200(
 
     from core.db import StorageBucket
 
-    original_update = StorageBucket.update
+    original_upload = StorageBucket.upload
     raced = {"done": False}
-    target_path = row_of(seed, slug)["storage_path"]
 
-    def update_after_the_burn(self, path, file, file_options=None):
-        if path == target_path and not raced["done"]:
+    def upload_after_the_burn(self, path, file, file_options=None):
+        if path.startswith(f"shares/{slug}/") and not raced["done"]:
             raced["done"] = True
             burn_inside_the_gap()
-        return original_update(self, path, file, file_options)
+        return original_upload(self, path, file, file_options)
 
-    monkeypatch.setattr(StorageBucket, "update", update_after_the_burn)
+    monkeypatch.setattr(StorageBucket, "upload", upload_after_the_burn)
     act_as(owner)
     patched = client.patch(
         f"/api/v1/documents/{slug}",

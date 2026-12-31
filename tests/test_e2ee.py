@@ -864,7 +864,9 @@ def test_turning_encryption_off_and_reencrypting_keeps_the_page_readable(client,
     assert off.status_code == 200, off.text
     row = row_of(seed, slug)
     assert row["enc_version"] is None
-    assert row["storage_path"] == f"shares/{slug}.html"
+    # the plain page sits at a fresh key of its own (NEX-65)
+    assert row["storage_path"].startswith(f"shares/{slug}/")
+    assert row["storage_path"].endswith(".html")
     assert row["mime_type"] == "text/html"
 
     read = client.get(f"/api/shares/{slug}/content", headers=unique_ip())
@@ -926,7 +928,8 @@ def test_restoring_a_plain_version_onto_an_encrypted_row_gives_the_plain_identit
 
     row = row_of(seed, slug)
     assert row["enc_version"] is None
-    assert row["storage_path"] == f"shares/{slug}.html"
+    assert row["storage_path"].startswith(f"shares/{slug}/")
+    assert row["storage_path"].endswith(".html")
     assert row["mime_type"] == "text/html"
     assert row["filename"] == f"{slug}.html"
     assert row["content_text"] == "restored plain"
@@ -1026,7 +1029,8 @@ def test_restoring_an_encrypted_version_after_a_turn_off_serves_the_container(cl
     ).status_code == 200
     row = row_of(seed, slug)
     assert row["enc_version"] is None
-    assert row["storage_path"] == f"shares/{slug}.html"
+    assert row["storage_path"].startswith(f"shares/{slug}/")
+    assert row["storage_path"].endswith(".html")
     # the turn-off saved the encrypted state as version 1
     versions = seed.db.table("share_versions").select("*").eq("share_slug", slug).execute().data
     assert [v["version_num"] for v in versions] == [1]
@@ -1110,13 +1114,14 @@ def test_restoring_a_plain_version_onto_an_encrypted_row_removes_the_container(c
 
     row = row_of(seed, slug)
     assert row["enc_version"] is None
-    assert row["storage_path"] == f"shares/{slug}.html"
+    assert row["storage_path"].startswith(f"shares/{slug}/")
+    assert row["storage_path"].endswith(".html")
     assert row["mime_type"] == "text/html"
     assert row["filename"] == f"{slug}.html"
     read = client.get(f"/api/shares/{slug}/content", headers=unique_ip())
     assert read.status_code == 200, read.text
     # the container is gone from every bucket
-    assert html.list(prefix=f"shares/{slug}") == [f"shares/{slug}.html"]
+    assert html.list(prefix=f"shares/{slug}") == [row["storage_path"]]
     assert seed.db.storage.from_("shares").list(prefix=f"shares/{slug}") == []
 
 

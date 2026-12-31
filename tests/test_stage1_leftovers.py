@@ -73,6 +73,17 @@ def test_a1_failed_history_delete_is_pending_and_leaves_no_image(client, seed, m
     img = upload_image(client, seed, owner)
     content = img_reference(img["url"])
     slug = publish_page(client, seed, owner, content)
+    # a plain history snapshot, so there is a history delete to race
+    html = seed.db.storage.from_("html-files")
+    version_path = f"versions/{slug}/1.html"
+    html.upload(version_path, content.encode(), file_options={"content-type": "text/html"})
+    seed.objects.append(version_path)
+    seed.db.table("share_versions").insert({
+        "share_slug": slug,
+        "content_text": "page",
+        "storage_path": version_path,
+        "version_num": 1,
+    }).execute()
 
     original_delete = QueryBuilder.delete
 
@@ -713,11 +724,11 @@ def test_c3_encrypt_row_changed_during_the_upload_answers_409(client, seed, monk
     original_update = StorageBucket.update
 
     def update_and_touch(self, path, file, file_options=None):
-        result = original_update(self, path, file, file_options)
+        result = original_upload(self, path, file, file_options)
         _touch_row(seed, share)
         return result
 
-    monkeypatch.setattr(StorageBucket, "update", update_and_touch)
+    monkeypatch.setattr(StorageBucket, "upload", update_and_touch)
     resp = client.post(
         f"/api/shares/{share['slug']}/encrypt",
         json={"password": "pw-" + CANARY, "delete_token": share["delete_token"]},
@@ -776,14 +787,14 @@ def test_c3_reencrypt_row_changed_before_the_reread_refuses(client, seed, monkey
 def test_c3_reencrypt_row_changed_during_the_upload_answers_409(client, seed, monkeypatch):
     owner = seed.user()
     share = _plain_password_share(client, seed, owner)
-    original_update = StorageBucket.update
+    original_upload = StorageBucket.upload
 
     def update_and_touch(self, path, file, file_options=None):
-        result = original_update(self, path, file, file_options)
+        result = original_upload(self, path, file, file_options)
         _touch_row(seed, share)
         return result
 
-    monkeypatch.setattr(StorageBucket, "update", update_and_touch)
+    monkeypatch.setattr(StorageBucket, "upload", update_and_touch)
     resp = client.post(
         f"/api/shares/{share['slug']}/reencrypt",
         json={

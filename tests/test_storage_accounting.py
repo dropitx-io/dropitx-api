@@ -1116,10 +1116,9 @@ def test_retired_rows_refuse_encrypted_updates(client, seed):
             assert used_of(db, owner.id) == 0
 
 
-def test_failed_snapshot_upload_keeps_a_plain_versions_row(client, seed, monkeypatch):
-    """A plain version row is the fallback copy: when its snapshot upload
-    fails the row stays, with the text, no key and no size (the legacy shape,
-    whose text rule (c) counts); the live update still succeeds."""
+def test_a_failed_snapshot_upload_refuses_a_plain_update(client, seed, monkeypatch):
+    """NEX-65, L-1: the history copy cannot be saved, so the update is refused
+    with 503 and changes nothing — also for a share at the fixed key."""
     db = seed.db
     from core.db import StorageBucket
     original = StorageBucket.upload
@@ -1144,23 +1143,17 @@ def test_failed_snapshot_upload_keeps_a_plain_versions_row(client, seed, monkeyp
     second = client.put(
         f"/api/publish/{slug}", json={"content": "<h1>two</h1>"}, headers=unique_ip(),
     )
-    assert second.status_code == 200, second.text
+    assert second.status_code == 503, second.text
+    assert second.json()["detail"]["code"] == "history_not_saved"
 
-    rows = db.table("share_versions").select(
-        "content_text, storage_path, file_size"
-    ).eq("share_slug", slug).execute().data
-    assert len(rows) == 1
-    assert rows[0]["content_text"] == "one"  # the extracted text
-    assert rows[0]["storage_path"] is None
-    assert rows[0]["file_size"] is None
-    # the old content's row bytes are replaced by the new content's row bytes,
-    # and the version row adds its text bytes — nothing phantom
-    assert used_of(db, owner.id) == used_before - len("<h1>one</h1>") + len("<h1>two</h1>") + len("one")
+    # nothing changed: no version row, the row and its bytes as before
+    assert db.table("share_versions").select("id").eq("share_slug", slug).execute().data == []
+    assert used_of(db, owner.id) == used_before
 
 
-def test_failed_snapshot_upload_skips_an_encrypted_row(client, seed, monkeypatch):
-    """An encrypted snapshot with no object is nothing to restore and the
-    CHECK requires its key: no row; the live update still succeeds."""
+def test_a_failed_snapshot_upload_refuses_an_encrypted_update(client, seed, monkeypatch):
+    """NEX-65, L-1: the history copy cannot be saved, so the update is refused
+    with 503 and changes nothing."""
     db = seed.db
     from core.db import StorageBucket
     original = StorageBucket.upload
@@ -1191,12 +1184,12 @@ def test_failed_snapshot_upload_skips_an_encrypted_row(client, seed, monkeypatch
         data={"dek_wrapped_owner": b64url(os.urandom(60))},
         headers=unique_ip(),
     )
-    assert updated.status_code == 200, updated.text
+    assert updated.status_code == 503, updated.text
+    assert updated.json()["detail"]["code"] == "history_not_saved"
 
     assert db.table("share_versions").select("*").eq("share_slug", slug).execute().data == []
-    # the new container is counted; no phantom snapshot size on top
-    new_container = container(250)
-    assert used_of(db, owner.id) == used_before - len(container(200)) + len(new_container)
+    # nothing was stored, so the usage is unchanged
+    assert used_of(db, owner.id) == used_before
 
 
 def test_retired_row_410_comes_after_the_owner_check(client, seed):

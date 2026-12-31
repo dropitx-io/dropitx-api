@@ -72,7 +72,7 @@ def test_updating_a_markdown_publish_keeps_it_markdown(client, seed):
     updated = seed.db.table("shares").select("*").eq("id", row["id"]).execute().data[0]
     assert updated["mime_type"] == "text/markdown"
     assert updated["content_text"] == "Second"
-    assert _object_type(seed, row["storage_path"]).startswith("text/markdown")
+    assert _object_type(seed, updated["storage_path"]).startswith("text/markdown")
 
 
 def test_restoring_a_markdown_version_keeps_it_markdown(client, seed):
@@ -85,5 +85,6 @@ def test_restoring_a_markdown_version_keeps_it_markdown(client, seed):
     resp = client.post(f"/api/shares/{row['slug']}/versions/1/restore")
 
     assert resp.status_code == 200, resp.text
-    assert _object_type(seed, row["storage_path"]).startswith("text/markdown")
+    restored = seed.db.table("shares").select("*").eq("id", row["id"]).execute().data[0]
+    assert _object_type(seed, restored["storage_path"]).startswith("text/markdown")
     assert _download_type(client, row["slug"]) == "text/markdown"
