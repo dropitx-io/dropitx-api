@@ -174,6 +174,9 @@ class Seed:
 @pytest.fixture
 def seed():
     s = Seed()
+    # Limiter rows live up to ten minutes. Some tests send a fixed or small-range
+    # address, so a row an earlier test left can refuse a call in this one.
+    s.db.table("rate_limits").delete().execute()
     yield s
     s.cleanup()
 

@@ -261,6 +261,61 @@ def test_two_vaults_may_hold_an_item_with_the_same_id_and_both_grant_it(client, 
     assert [g["id"] for g in listed.json()["grants"]] == [first.json()["id"]]
 
 
+def test_one_item_may_be_granted_to_two_recipients(client, seed):
+    """Pins the recipient column of the unique index."""
+    owner = seed.user()
+    act_as(owner)
+    vault = create_vault(client)
+    item_id = put_item(client, vault["id"])
+    first, first_name = _recipient_with_key(client, seed)
+    second, second_name = _recipient_with_key(client, seed)
+
+    act_as(owner)
+    assert grant(client, vault["id"], item_id, first_name).status_code == 201
+    assert grant(client, vault["id"], item_id, second_name).status_code == 201
+    listed = client.get(
+        f"/api/vaults/{vault['id']}/items/{item_id}/shares", headers=unique_ip()
+    )
+    assert sorted(g["username"] for g in listed.json()["grants"]) == sorted(
+        [first_name.lower(), second_name.lower()]
+    )
+
+
+def test_two_items_of_one_vault_may_be_granted_to_one_recipient(client, seed):
+    """Pins the item column of the unique index."""
+    owner = seed.user()
+    act_as(owner)
+    vault = create_vault(client)
+    item_a = put_item(client, vault["id"])
+    item_b = put_item(client, vault["id"])
+    recipient, recipient_name = _recipient_with_key(client, seed)
+
+    act_as(owner)
+    assert grant(client, vault["id"], item_a, recipient_name).status_code == 201
+    assert grant(client, vault["id"], item_b, recipient_name).status_code == 201
+
+
+def test_a_revoked_grant_leaves_room_for_a_new_one(client, seed):
+    """Pins the status predicate of the unique index."""
+    owner = seed.user()
+    act_as(owner)
+    vault = create_vault(client)
+    item_id = put_item(client, vault["id"])
+    recipient, recipient_name = _recipient_with_key(client, seed)
+
+    act_as(owner)
+    first = grant(client, vault["id"], item_id, recipient_name)
+    assert first.status_code == 201, first.text
+    revoked = client.delete(
+        f"/api/vaults/{vault['id']}/items/{item_id}/shares/{first.json()['id']}",
+        headers=unique_ip(),
+    )
+    assert revoked.status_code == 204, revoked.text
+    again = grant(client, vault["id"], item_id, recipient_name)
+    assert again.status_code == 201, again.text
+    assert again.json()["id"] != first.json()["id"]
+
+
 def test_a_deleted_item_cannot_be_granted(client, seed):
     owner = seed.user()
     act_as(owner)

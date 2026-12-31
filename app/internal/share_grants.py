@@ -8,9 +8,9 @@ the grant is active, so a revoke stops the next pull (advisory until a DEK
 rotation ships — the recipient may hold plaintext already read).
 
 - POST   /api/vaults/{vault_id}/items/{item_id}/shares              grant {username, wrap}
-- GET    /api/vaults/{vault_id}/items/{item_id}/shares              the item's grants (owner)
+- GET    /api/vaults/{vault_id}/items/{item_id}/shares              the item's grants (owner, paged)
 - DELETE /api/vaults/{vault_id}/items/{item_id}/shares/{grant_id}   revoke (owner, idempotent)
-- GET    /api/share-grants/incoming                                 grants granted to me (active)
+- GET    /api/share-grants/incoming                                 grants granted to me (active, paged)
 - GET    /api/share-grants/{grant_id}/item                          the granted container (active)
 
 Every vault, item or grant that is not the caller's answers 404, never 403:
@@ -18,12 +18,19 @@ ids are capability-shaped and an answer must not confirm existence. The wrap
 is opaque — canonical base64url of exactly 60 bytes, the same shape as every
 other wrap — and the recipient is resolved through the same gate as the A2
 lookup: exact username, key present, not a low-order point; any miss is 404.
+
+Deleting an item ends its grants, and restoring it does not bring them back
+(a database trigger, infra/init/14). A sharer's active grants are limited, in
+total and to one recipient, counted in the same transaction as the insert. A
+grant write counts against the address and the account, and is refused when it
+cannot be counted. Every database call here runs off the event loop.
 """
 
 from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import logging
 import uuid
 from datetime import datetime, timezone
@@ -35,13 +42,19 @@ from pydantic import BaseModel
 from app.dependencies import get_client_ip
 from app.internal.e2ee import (
     AccountIdentity,
+    _bad,
     decode_b64url,
     identity_reader,
     identity_writer,
 )
 from app.internal.share_keys import resolve_share_target
+from app.internal.vaults import _parse_limit
 from core.db import db_error
-from core.rate_limit import check_grant_rate_limit, rate_limit_exceeded
+from core.rate_limit import (
+    check_grant_rate_limit,
+    check_grant_user_rate_limit,
+    rate_limit_exceeded,
+)
 from core.supabase import get_admin_client
 
 logger = logging.getLogger(__name__)
@@ -51,6 +64,20 @@ router = APIRouter()
 _NO_STORE = {"Cache-Control": "no-store"}
 _NOT_FOUND = {"code": "not_found"}
 _RECIPIENT_UNAVAILABLE = {"code": "share_key_unavailable"}
+
+# A sharer's active grants. Revoked ones, and those ended by a delete, do not
+# count. There is no limit on what one account may receive: one sharer could
+# fill it and block everyone else.
+MAX_ACTIVE_SHARES_PER_SHARER = 1000
+MAX_ACTIVE_SHARES_PER_RECIPIENT = 100
+
+# What vault_grant_item refuses, as the answer.
+_GRANT_REFUSALS = {
+    "not_found": (404, _NOT_FOUND),
+    "exists": (409, {"code": "grant_exists"}),
+    "limit_total": (409, {"code": "share_limit_total"}),
+    "limit_per_recipient": (409, {"code": "share_limit_per_recipient"}),
+}
 
 
 class GrantRequest(BaseModel):
@@ -90,6 +117,104 @@ def _own_vault_item(client, identity: AccountIdentity, vault_id: str, item_id: s
     return bool(items) and not items[0]["deleted"]
 
 
+def _page_cursor(row: dict) -> str:
+    """Where a page ended: the last row's time and id, opaque to the client."""
+    raw = f"{row['created_at']}|{row['id']}".encode("ascii")
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def _parse_before(value: str | None) -> tuple[str, str] | None:
+    if value is None or value == "":
+        return None
+    try:
+        raw = base64.b64decode(value + "=" * (-len(value) % 4), altchars=b"-_", validate=True)
+        created_at, grant_id = raw.decode("ascii").split("|")
+        moment = datetime.fromisoformat(created_at)
+        if moment.tzinfo is None:
+            raise ValueError("no time zone")
+        # The database reads the time in UTC, so it must still be a date there.
+        return moment.astimezone(timezone.utc).isoformat(), str(uuid.UUID(grant_id))
+    except (ValueError, OverflowError) as exc:
+        raise _bad("invalid_cursor", "before must be a next_cursor from an earlier answer") from exc
+
+
+def _grants_page(
+    client,
+    limit: int,
+    before: tuple[str, str] | None,
+    *,
+    vault_id: str | None = None,
+    item_id: str | None = None,
+    recipient_id: str | None = None,
+) -> tuple[list[dict], str | None]:
+    """One page of one item's grants, or of the active grants to `recipient_id`,
+    newest first (time, then id), and the cursor of the next page or None. Sync.
+
+    The queries are written out so tests/test_schema_inventory.py can read them."""
+    if recipient_id is None:
+        same_time = (
+            client.table("vault_item_keys")
+            .select("id, recipient_id, status, created_at, revoked_at")
+            .eq("vault_id", vault_id)
+            .eq("item_id", item_id)
+        )
+        older = (
+            client.table("vault_item_keys")
+            .select("id, recipient_id, status, created_at, revoked_at")
+            .eq("vault_id", vault_id)
+            .eq("item_id", item_id)
+        )
+    else:
+        same_time = (
+            client.table("vault_item_keys")
+            .select("id, vault_id, item_id, granter_id, created_at")
+            .eq("recipient_id", recipient_id)
+            .eq("status", "active")
+        )
+        older = (
+            client.table("vault_item_keys")
+            .select("id, vault_id, item_id, granter_id, created_at")
+            .eq("recipient_id", recipient_id)
+            .eq("status", "active")
+        )
+
+    rows: list[dict] = []
+    if before is not None:
+        created_at, grant_id = before
+        # First the rest of the rows that share the cursor's time.
+        rows = (
+            same_time.eq("created_at", created_at)
+            .lt("id", grant_id)
+            .order("id", desc=True)
+            .limit(limit + 1)
+            .execute()
+        ).data or []
+        older = older.lt("created_at", created_at)
+    if len(rows) <= limit:
+        rows += (
+            older.order("created_at", desc=True)
+            .order("id", desc=True)
+            .limit(limit + 1 - len(rows))
+            .execute()
+        ).data or []
+    if len(rows) <= limit:
+        return rows, None
+    return rows[:limit], _page_cursor(rows[limit - 1])
+
+
+def _usernames(client, user_ids: list[str]) -> dict[str, str]:
+    """Profile names by user id. Sync."""
+    if not user_ids:
+        return {}
+    profiles = (
+        client.table("user_profiles")
+        .select("user_id, username")
+        .in_("user_id", sorted(set(user_ids)))
+        .execute()
+    )
+    return {p["user_id"]: p["username"] for p in profiles.data or []}
+
+
 @router.post("/vaults/{vault_id}/items/{item_id}/shares", tags=["Share grants"], status_code=201)
 async def grant_item(
     vault_id: str,
@@ -100,6 +225,9 @@ async def grant_item(
 ):
     ip = get_client_ip(request)
     rate = await asyncio.to_thread(check_grant_rate_limit, ip)
+    if not rate.success:
+        raise rate_limit_exceeded(rate)
+    rate = await asyncio.to_thread(check_grant_user_rate_limit, identity.user_id)
     if not rate.success:
         raise rate_limit_exceeded(rate)
 
@@ -134,26 +262,27 @@ async def grant_item(
         raise HTTPException(status_code=400, detail={"code": "self_share_not_allowed"}, headers=_NO_STORE)
 
     try:
-        created = await asyncio.to_thread(
-            lambda: client.table("vault_item_keys")
-            .insert(
+        answer = await asyncio.to_thread(
+            lambda: client.rpc(
+                "vault_grant_item",
                 {
-                    "vault_id": vault_uuid,
-                    "item_id": item_uuid,
-                    "granter_id": identity.user_id,
-                    "recipient_id": recipient_id,
-                    "wrap": wrap_stored,
-                    "status": "active",
-                }
-            )
-            .execute()
+                    "p_user_id": identity.user_id,
+                    "p_vault_id": vault_uuid,
+                    "p_item_id": item_uuid,
+                    "p_recipient_id": recipient_id,
+                    "p_wrap": wrap_stored,
+                    "p_max_total": MAX_ACTIVE_SHARES_PER_SHARER,
+                    "p_max_per_recipient": MAX_ACTIVE_SHARES_PER_RECIPIENT,
+                },
+            ).execute()
         )
     except Exception as exc:
-        if getattr(exc, "code", None) == "23505" or "duplicate key" in str(exc).lower():
-            raise HTTPException(status_code=409, detail={"code": "grant_exists"}, headers=_NO_STORE) from exc
         logger.error("share grant failed for user=%s: %s", identity.user_id, db_error(exc))
         raise HTTPException(status_code=500, detail={"code": "grant_failed"}, headers=_NO_STORE) from exc
-    row = (created.data or [{}])[0]
+    row = json.loads(answer.data) if isinstance(answer.data, str) else (answer.data or {})
+    if row.get("status") != "created":
+        status_code, detail = _GRANT_REFUSALS.get(row.get("status"), (500, {"code": "grant_failed"}))
+        raise HTTPException(status_code=status_code, detail=detail, headers=_NO_STORE)
     logger.info(
         "share grant created user=%s grant=%s", identity.user_id, row.get("id"),
     )
@@ -174,45 +303,33 @@ async def grant_item(
 async def list_item_grants(
     vault_id: str,
     item_id: str,
+    limit: str | None = None,
+    before: str | None = None,
     identity: AccountIdentity = Depends(identity_reader),
 ):
     vault_uuid = _uuid_or_none(vault_id)
     item_uuid = _uuid_or_none(item_id)
     if vault_uuid is None or item_uuid is None:
         raise HTTPException(status_code=404, detail=_NOT_FOUND, headers=_NO_STORE)
+    size = _parse_limit(limit)
+    after = _parse_before(before)
 
     client = get_admin_client()
+
+    def read():
+        if not _own_vault_item(client, identity, vault_uuid, item_uuid):
+            return None
+        rows, next_cursor = _grants_page(client, size, after, vault_id=vault_uuid, item_id=item_uuid)
+        return rows, _usernames(client, [r["recipient_id"] for r in rows]), next_cursor
+
     try:
-        owned = await asyncio.to_thread(_own_vault_item, client, identity, vault_uuid, item_uuid)
-        if owned:
-            grants = (
-                client.table("vault_item_keys")
-                .select("id, recipient_id, status, created_at, revoked_at")
-                .eq("vault_id", vault_uuid)
-                .eq("item_id", item_uuid)
-                .order("created_at", desc=True)
-                .execute()
-            )
-        else:
-            grants = None
+        page = await asyncio.to_thread(read)
     except Exception as exc:
         logger.error("share grant list failed for user=%s: %s", identity.user_id, db_error(exc))
         raise HTTPException(status_code=500, detail={"code": "grant_failed"}, headers=_NO_STORE) from exc
-    if not owned:
+    if page is None:
         raise HTTPException(status_code=404, detail=_NOT_FOUND, headers=_NO_STORE)
-    rows = grants.data or []
-
-    names: dict[str, str] = {}
-    recipient_ids = [r["recipient_id"] for r in rows]
-    if recipient_ids:
-        profiles = (
-            client.table("user_profiles")
-            .select("user_id, username")
-            .in_("user_id", recipient_ids)
-            .execute()
-        )
-        for p in profiles.data or []:
-            names[p["user_id"]] = p["username"]
+    rows, names, next_cursor = page
     return JSONResponse(
         status_code=200,
         content={
@@ -225,7 +342,8 @@ async def list_item_grants(
                     "revoked_at": r["revoked_at"],
                 }
                 for r in rows
-            ]
+            ],
+            "next_cursor": next_cursor,
         },
         headers=_NO_STORE,
     )
@@ -249,7 +367,8 @@ async def revoke_grant(
         raise HTTPException(status_code=404, detail=_NOT_FOUND, headers=_NO_STORE)
 
     client = get_admin_client()
-    try:
+
+    def find() -> list[dict]:
         vault = (
             client.table("vaults")
             .select("id")
@@ -258,20 +377,22 @@ async def revoke_grant(
             .limit(1)
             .execute()
         )
-        if vault.data or []:
-            grants = (
-                client.table("vault_item_keys")
-                .select("id, status")
-                .eq("id", grant_uuid)
-                .eq("vault_id", vault_uuid)
-                .eq("item_id", item_uuid)
-                .eq("granter_id", identity.user_id)
-                .limit(1)
-                .execute()
-            )
-            grant_rows = grants.data or []
-        else:
-            grant_rows = []
+        if not (vault.data or []):
+            return []
+        grants = (
+            client.table("vault_item_keys")
+            .select("id, status")
+            .eq("id", grant_uuid)
+            .eq("vault_id", vault_uuid)
+            .eq("item_id", item_uuid)
+            .eq("granter_id", identity.user_id)
+            .limit(1)
+            .execute()
+        )
+        return grants.data or []
+
+    try:
+        grant_rows = await asyncio.to_thread(find)
     except Exception as exc:
         logger.error("share revoke failed for user=%s: %s", identity.user_id, db_error(exc))
         raise HTTPException(status_code=500, detail={"code": "grant_failed"}, headers=_NO_STORE) from exc
@@ -295,32 +416,24 @@ async def revoke_grant(
 
 
 @router.get("/share-grants/incoming", tags=["Share grants"])
-async def incoming_grants(identity: AccountIdentity = Depends(identity_reader)):
+async def incoming_grants(
+    limit: str | None = None,
+    before: str | None = None,
+    identity: AccountIdentity = Depends(identity_reader),
+):
+    size = _parse_limit(limit)
+    after = _parse_before(before)
     client = get_admin_client()
+
+    def read():
+        rows, next_cursor = _grants_page(client, size, after, recipient_id=identity.user_id)
+        return rows, _usernames(client, [r["granter_id"] for r in rows]), next_cursor
+
     try:
-        grants = (
-            client.table("vault_item_keys")
-            .select("id, vault_id, item_id, granter_id, created_at")
-            .eq("recipient_id", identity.user_id)
-            .eq("status", "active")
-            .order("created_at", desc=True)
-            .execute()
-        )
+        rows, names, next_cursor = await asyncio.to_thread(read)
     except Exception as exc:
         logger.error("incoming grants failed for user=%s: %s", identity.user_id, db_error(exc))
         raise HTTPException(status_code=500, detail={"code": "grant_failed"}, headers=_NO_STORE) from exc
-    rows = grants.data or []
-    granter_ids = [r["granter_id"] for r in rows]
-    names: dict[str, str] = {}
-    if granter_ids:
-        profiles = (
-            client.table("user_profiles")
-            .select("user_id, username")
-            .in_("user_id", granter_ids)
-            .execute()
-        )
-        for p in profiles.data or []:
-            names[p["user_id"]] = p["username"]
     return JSONResponse(
         status_code=200,
         content={
@@ -333,7 +446,8 @@ async def incoming_grants(identity: AccountIdentity = Depends(identity_reader)):
                     "created_at": r["created_at"],
                 }
                 for r in rows
-            ]
+            ],
+            "next_cursor": next_cursor,
         },
         headers=_NO_STORE,
     )
@@ -346,7 +460,8 @@ async def granted_item(grant_id: str, identity: AccountIdentity = Depends(identi
         raise HTTPException(status_code=404, detail=_NOT_FOUND, headers=_NO_STORE)
 
     client = get_admin_client()
-    try:
+
+    def read() -> tuple[list[dict], list[dict]]:
         grants = (
             client.table("vault_item_keys")
             .select("vault_id, item_id, wrap")
@@ -357,25 +472,24 @@ async def granted_item(grant_id: str, identity: AccountIdentity = Depends(identi
             .execute()
         )
         grant_rows = grants.data or []
-        item_rows = []
-        if grant_rows:
-            items = (
-                client.table("vault_items")
-                .select("revision, blob, deleted")
-                .eq("vault_id", grant_rows[0]["vault_id"])
-                .eq("id", grant_rows[0]["item_id"])
-                .limit(1)
-                .execute()
-            )
-            item_rows = items.data or []
+        if not grant_rows:
+            return [], []
+        items = (
+            client.table("vault_items")
+            .select("revision, blob, deleted")
+            .eq("vault_id", grant_rows[0]["vault_id"])
+            .eq("id", grant_rows[0]["item_id"])
+            .limit(1)
+            .execute()
+        )
+        return grant_rows, items.data or []
+
+    try:
+        grant_rows, item_rows = await asyncio.to_thread(read)
     except Exception as exc:
         logger.error("granted item failed for user=%s: %s", identity.user_id, db_error(exc))
         raise HTTPException(status_code=500, detail={"code": "grant_failed"}, headers=_NO_STORE) from exc
-    # Tombstone ruling (23 Dec 2026): deleting a shared item ends its grants;
-    # restoring the item does not bring them back — the owner grants again.
-    # Enforcement (revoke on delete, hide from the incoming list) ships with
-    # the Low-2 follow-up; until then the rows stay active and this fetch
-    # already answers 404 for a tombstone.
+    # A delete revokes the item's grants; the tombstone is refused here as well.
     if not grant_rows or not item_rows or item_rows[0]["deleted"]:
         raise HTTPException(status_code=404, detail=_NOT_FOUND, headers=_NO_STORE)
     blob = bytes(item_rows[0]["blob"])
