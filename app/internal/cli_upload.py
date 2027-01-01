@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import uuid
 from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, Header, Request, UploadFile, File, Form
@@ -19,7 +20,11 @@ from fastapi.exceptions import HTTPException
 from fastapi.responses import JSONResponse
 
 from app.dependencies import ApiKeyAuth, User, ensure_scope, get_client_ip, get_optional_user
-from app.internal.cancelled_upload import insert_with_cancel_rollback, upload_with_cancel_rollback
+from app.internal.cancelled_upload import (
+    insert_with_cancel_rollback,
+    own_insert_state,
+    upload_with_cancel_rollback,
+)
 from app.internal.stored_file import file_size
 from app.internal.upload_body import (
     MAX_TEXT_FIELD_BYTES,
@@ -324,22 +329,43 @@ async def cli_upload(
     # insert is the atomic claim. A taken slug answers 409 here, before a byte
     # is stored — the storage upsert that used to run first overwrote the
     # existing share's file, and the failed insert then deleted that object.
-    # Two racing requests are decided by this same insert.
-    try:
-        resp = await insert_with_cancel_rollback(
-            lambda: client.table("shares").insert(row_data).execute(),
-            row=row_data,
-        )
-        share_row = resp.data[0]
-    except Exception as exc:
-        if getattr(exc, "sqlstate", None) == "23505":  # unique_violation: slug taken
-            logger.info("CLI upload refused, slug already taken: slug=%s", slug)
-            raise HTTPException(status_code=409, detail="Slug already taken") from exc
-        logger.error("CLI DB insert failed for slug=%s: %s", slug, db_error(exc))
-        raise HTTPException(status_code=500, detail="Failed to save share") from exc
+    # Two racing requests are decided by this same insert. A lost insert
+    # reply does not strand the slug: the re-read finds the row this request
+    # committed and the share continues below.
+    async def claim_row() -> dict:
+        try:
+            resp = await insert_with_cancel_rollback(
+                lambda: client.table("shares").insert(row_data).execute(),
+                row=row_data,
+            )
+            return resp.data[0]
+        except Exception as exc:
+            if getattr(exc, "sqlstate", None) == "23505":  # unique_violation: slug taken
+                logger.info("CLI upload refused, slug already taken: slug=%s", slug)
+                raise HTTPException(status_code=409, detail="Slug already taken") from exc
+            state, committed = await own_insert_state(client, row_data)
+            if state == "committed":
+                logger.warning(
+                    "CLI upload insert reply for slug=%s was lost after commit; the share continues.",
+                    slug,
+                )
+                return committed
+            if state == "in_doubt":
+                logger.error(
+                    "CLI upload insert for slug=%s is in doubt (request_id=%s);"
+                    " the row is kept and the request answers 500.",
+                    slug,
+                    uuid.uuid4().hex[:12],
+                )
+            else:
+                logger.error("CLI DB insert failed for slug=%s: %s", slug, db_error(exc))
+            raise HTTPException(status_code=500, detail="Failed to save share") from exc
+
+    share_row = await claim_row()
 
     # Upload to storage only after the row has claimed the slug. If it fails,
-    # remove the row this request inserted so the slug is free again.
+    # take the object down first — the put can have stored before raising —
+    # and then remove the row this request inserted so the slug is free.
     try:
         body = stored_body(file.file, size)  # its own reader: the thread may outlive `file`
         await upload_with_cancel_rollback(
@@ -356,6 +382,16 @@ async def cli_upload(
         )
     except Exception as exc:
         logger.error("CLI upload failed for slug=%s: %s", slug, exc)
+        try:
+            await asyncio.to_thread(
+                lambda: client.storage.from_("html-files").remove([storage_path]),
+            )
+        except Exception as obj_exc:
+            logger.warning(
+                "Failed to remove the stored object for slug=%s: %s",
+                slug,
+                type(obj_exc).__name__,
+            )
         try:
             await asyncio.to_thread(
                 lambda: client.table("shares").delete().eq("id", share_row["id"]).execute(),
@@ -503,22 +539,43 @@ async def cli_upload_text(
     # insert is the atomic claim. A taken slug answers 409 here, before a byte
     # is stored — the storage upsert that used to run first overwrote the
     # existing share's file, and the failed insert then deleted that object.
-    # Two racing requests are decided by this same insert.
-    try:
-        resp = await insert_with_cancel_rollback(
-            lambda: client.table("shares").insert(row_data).execute(),
-            row=row_data,
-        )
-        share_row = resp.data[0]
-    except Exception as exc:
-        if getattr(exc, "sqlstate", None) == "23505":  # unique_violation: slug taken
-            logger.info("CLI text upload refused, slug already taken: slug=%s", slug)
-            raise HTTPException(status_code=409, detail="Slug already taken") from exc
-        logger.error("CLI text DB insert failed for slug=%s: %s", slug, db_error(exc))
-        raise HTTPException(status_code=500, detail="Failed to save share") from exc
+    # Two racing requests are decided by this same insert. A lost insert
+    # reply does not strand the slug: the re-read finds the row this request
+    # committed and the share continues below.
+    async def claim_row() -> dict:
+        try:
+            resp = await insert_with_cancel_rollback(
+                lambda: client.table("shares").insert(row_data).execute(),
+                row=row_data,
+            )
+            return resp.data[0]
+        except Exception as exc:
+            if getattr(exc, "sqlstate", None) == "23505":  # unique_violation: slug taken
+                logger.info("CLI text upload refused, slug already taken: slug=%s", slug)
+                raise HTTPException(status_code=409, detail="Slug already taken") from exc
+            state, committed = await own_insert_state(client, row_data)
+            if state == "committed":
+                logger.warning(
+                    "CLI text insert reply for slug=%s was lost after commit; the share continues.",
+                    slug,
+                )
+                return committed
+            if state == "in_doubt":
+                logger.error(
+                    "CLI text insert for slug=%s is in doubt (request_id=%s);"
+                    " the row is kept and the request answers 500.",
+                    slug,
+                    uuid.uuid4().hex[:12],
+                )
+            else:
+                logger.error("CLI text DB insert failed for slug=%s: %s", slug, db_error(exc))
+            raise HTTPException(status_code=500, detail="Failed to save share") from exc
+
+    share_row = await claim_row()
 
     # Upload to storage only after the row has claimed the slug. If it fails,
-    # remove the row this request inserted so the slug is free again.
+    # take the object down first — the put can have stored before raising —
+    # and then remove the row this request inserted so the slug is free.
     try:
         await upload_with_cancel_rollback(
             lambda: client.storage.from_("html-files").upload(
@@ -533,6 +590,16 @@ async def cli_upload_text(
         )
     except Exception as exc:
         logger.error("CLI text upload failed for slug=%s: %s", slug, exc)
+        try:
+            await asyncio.to_thread(
+                lambda: client.storage.from_("html-files").remove([storage_path]),
+            )
+        except Exception as obj_exc:
+            logger.warning(
+                "Failed to remove the stored object for slug=%s: %s",
+                slug,
+                type(obj_exc).__name__,
+            )
         try:
             await asyncio.to_thread(
                 lambda: client.table("shares").delete().eq("id", share_row["id"]).execute(),

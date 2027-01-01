@@ -66,6 +66,32 @@ async def _remove_own_share_row(row: dict) -> bool:
     return bool(removed.data)
 
 
+async def own_insert_state(client, row: dict) -> tuple[str, dict | None]:
+    """Re-read whether this request's shares insert committed.
+
+    Found by the row's slug and its own ``delete_token`` — a fresh token
+    never matches another request's share. Answers ``"committed"`` with the
+    stored row, ``"not_committed"`` when there is none, and ``"in_doubt"``
+    when the re-read itself failed: the caller keeps the row and answers
+    500, because removing a row that may have committed would strand a
+    reader, and answering success without proof would strand the upload.
+    """
+    _own_token(row)
+    try:
+        found = await asyncio.to_thread(
+            lambda: client.table("shares")
+            .select("*")
+            .eq("slug", row["slug"])
+            .eq("delete_token", row["delete_token"])
+            .execute(),
+        )
+    except Exception:
+        return "in_doubt", None
+    if found.data:
+        return "committed", found.data[0]
+    return "not_committed", None
+
+
 async def remove_own_share_rows(rows: list[dict]) -> list[dict]:
     """Undo the shares of an upload that failed partway; the answer is the
     rows that could not be removed. Their files must stay: a share without its
@@ -139,6 +165,43 @@ async def insert_with_cancel_rollback(insert_call, *, row: dict):
         raise
 
 
+async def _undo_upload(fut, *, bucket: str, key: str, row_id: str, slug: str) -> None:
+    """Wait a cancelled caller's upload thread, then take the object and the
+    row down. Runs in a task of its own: a task that was cancelled once can
+    have the cancellation re-delivered at its next await, which used to cut
+    this undo short and leave both the object and the row behind (measured
+    on 0e8a66b). A fresh task has no cancellation to deliver."""
+    try:
+        await asyncio.wait([fut], timeout=10)
+    except Exception:
+        pass
+    try:
+        await asyncio.to_thread(
+            lambda: get_admin_client().storage.from_(bucket).remove([key]),
+        )
+    except Exception as exc:
+        logger.error(
+            "Upload for share slug=%s was cancelled and the object could not"
+            " be taken down (%s); the row is kept.",
+            slug,
+            type(exc).__name__,
+        )
+        return
+    try:
+        await asyncio.to_thread(
+            lambda: get_admin_client().table("shares").delete().eq("id", row_id).execute(),
+        )
+    except Exception as exc:
+        logger.error(
+            "Upload for share slug=%s was cancelled and the row could not be"
+            " deleted (%s); the row is kept.",
+            slug,
+            type(exc).__name__,
+        )
+        return
+    logger.warning("Removed share slug=%s after its request was cancelled.", slug)
+
+
 async def upload_with_cancel_rollback(
     upload_call,
     *,
@@ -152,52 +215,26 @@ async def upload_with_cancel_rollback(
     ``upload_call`` is a zero-argument callable (the site's storage upload).
     An ``Exception`` from it moves on to the site's own ``except Exception``
     branch, which keeps today's behaviour for a caller that is still there.
-    A ``CancelledError`` from the await is handled here: wait for the thread
-    through a shield, take the object down through the app's own remove, and
-    only then delete the row; every failure keeps the row and re-raises the
-    ``CancelledError``.
+    A ``CancelledError`` from the await is handled here: the undo waits for
+    the thread in a task of its own, takes the object down through the
+    app's own remove, and only then deletes the row; every failure keeps
+    the row and is logged, and the caller's ``CancelledError`` re-raises.
     """
     fut = asyncio.ensure_future(asyncio.to_thread(upload_call))
     fut.add_done_callback(_retrieve_outcome)
     try:
         await asyncio.shield(fut)
     except asyncio.CancelledError as cancel:
+        undo = asyncio.create_task(_undo_upload(fut, bucket=bucket, key=key, row_id=row_id, slug=slug))
+        _undo_tasks.add(undo)
+        undo.add_done_callback(_undo_tasks.discard)
         try:
-            await asyncio.shield(fut)
+            await asyncio.shield(undo)
         except asyncio.CancelledError:
+            # The undo survives this re-delivery: it runs in its own task and
+            # is kept alive in _undo_tasks until it is done.
             logger.warning(
-                "Upload for share slug=%s: its end was not awaited, the row is kept.",
+                "Upload for share slug=%s: its undo continues in the background.",
                 slug,
             )
-            raise cancel
-        except Exception:
-            # The thread failed after the cancel: the key holds nothing or a
-            # partial object. The remove below still runs — it is not an
-            # error for a key that is not there.
-            pass
-        try:
-            await asyncio.to_thread(
-                lambda: get_admin_client().storage.from_(bucket).remove([key]),
-            )
-        except Exception as exc:
-            logger.error(
-                "Upload for share slug=%s was cancelled and the object could not"
-                " be taken down (%s); the row is kept.",
-                slug,
-                type(exc).__name__,
-            )
-            raise cancel
-        try:
-            await asyncio.to_thread(
-                lambda: get_admin_client().table("shares").delete().eq("id", row_id).execute(),
-            )
-        except Exception as exc:
-            logger.error(
-                "Upload for share slug=%s was cancelled and the row could not be"
-                " deleted (%s); the row is kept.",
-                slug,
-                type(exc).__name__,
-            )
-            raise cancel
-        logger.warning("Removed share slug=%s after its request was cancelled.", slug)
         raise cancel
