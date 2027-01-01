@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import datetime, timezone
+import uuid
+from datetime import datetime, timedelta, timezone
 from app.internal.plain_leftovers import cleanup_plain_leftovers
 from core.anon_quota import prune_old_anon_quota_rows
 from core.db import db_error
@@ -116,6 +117,78 @@ async def cleanup_expired_shares() -> int:
     return deleted
 
 
+# NEX-65 3B-3: a create route that kept its row in doubt (insert committed,
+# then the re-read or the undo failed) leaves a row whose object never
+# appeared; it holds the slug until expires_at. This sweep frees it after a
+# grace window.
+OBJECTLESS_GRACE_MINUTES = 30
+OBJECTLESS_BATCH = 50
+
+
+async def cleanup_objectless_shares() -> int:
+    """Delete old share rows whose object never appeared.
+
+    A row counts when it names a file (``storage_path`` set), is not a
+    burned tombstone (a burn removes the content and keeps the row by
+    design), and is older than the grace window — long past any request
+    that could still store the file. The row is deleted only when the
+    object listing under its exact key comes back empty, and that listing
+    is the only evidence: a failed listing keeps the row and is logged,
+    never treated as an empty one. ``share_files`` go with the row
+    (ON DELETE CASCADE). Returns the number of shares deleted.
+    """
+    client = get_admin_client()
+    cutoff = (datetime.now(timezone.utc) - timedelta(minutes=OBJECTLESS_GRACE_MINUTES)).isoformat()
+
+    try:
+        resp = await asyncio.to_thread(
+            lambda: client.table("shares")
+            .select("id, slug, storage_path")
+            .not_.is_("storage_path", "null")
+            .eq("burned", False)
+            .lt("created_at", cutoff)
+            .limit(OBJECTLESS_BATCH)
+            .execute(),
+        )
+        rows = resp.data or []
+    except Exception as exc:
+        logger.error("Failed to query objectless shares: %s", exc)
+        return 0
+
+    deleted = 0
+    for row in rows:
+        try:
+            found = await asyncio.to_thread(
+                lambda key=row["storage_path"]: client.storage.from_("html-files").list(prefix=key),
+            )
+        except Exception as exc:
+            logger.error(
+                "Objectless sweep: the object check for slug=%s failed (%s);"
+                " the row is kept. request_id=%s",
+                row["slug"],
+                type(exc).__name__,
+                uuid.uuid4().hex[:12],
+            )
+            continue
+        if found:
+            continue
+        try:
+            await asyncio.to_thread(
+                lambda rid=row["id"]: client.table("shares").delete().eq("id", rid).execute(),
+            )
+            deleted += 1
+            logger.info("Deleted objectless share %s (slug=%s)", row["id"], row["slug"])
+        except Exception as exc:
+            logger.error(
+                "Failed to delete objectless share %s (slug=%s): %s",
+                row["id"],
+                row["slug"],
+                db_error(exc),
+            )
+
+    return deleted
+
+
 async def cleanup_old_revisions(keep_per_share: int = 50) -> int:
     """Remove old revisions beyond the limit per share.
 
@@ -189,6 +262,11 @@ async def run_cleanup_loop() -> None:
             file_requests = await cleanup_expired_file_requests()
             if file_requests:
                 logger.info("Cleanup: deactivated %d expired file requests", file_requests)
+
+            # NEX-65 3B-3: rows kept in doubt whose object never appeared.
+            objectless = await cleanup_objectless_shares()
+            if objectless:
+                logger.info("Cleanup: deleted %d objectless shares", objectless)
 
             # NEX-65: readable copies a share still holds after it was encrypted.
             leftovers = await cleanup_plain_leftovers()
