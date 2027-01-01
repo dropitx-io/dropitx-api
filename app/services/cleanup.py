@@ -162,6 +162,10 @@ async def cleanup_objectless_shares() -> int:
     # and app/services is imported at startup (plain_leftovers does the same).
     from app.v1.document_helpers import bucket_for, content_is_gone
 
+    # The running-put registry: a row whose put is in flight keeps its claim
+    # even when the object has not landed yet (a put has no upper bound).
+    from app.internal.cancelled_upload import RUNNING_PUT_ROW_IDS
+
     client = get_admin_client()
     now = datetime.now(timezone.utc)
     cutoff = (now - timedelta(minutes=OBJECTLESS_GRACE_MINUTES)).isoformat()
@@ -191,6 +195,8 @@ async def cleanup_objectless_shares() -> int:
             break
         for row in rows:
             if content_is_gone(row):
+                continue
+            if row["id"] in RUNNING_PUT_ROW_IDS:
                 continue
             try:
                 found = await asyncio.to_thread(
@@ -259,6 +265,15 @@ async def cleanup_objectless_shares() -> int:
     deleted = 0
     for row in candidates:
         if bucket_for(row) not in alive_buckets:
+            continue
+        if row["id"] in RUNNING_PUT_ROW_IDS:
+            # The listing is older than the delete: a put may have started
+            # since it was collected, so the claim is re-checked here.
+            logger.info(
+                "Objectless sweep keeps slug=%s: a put for it started while"
+                " the sweep ran.",
+                row["slug"],
+            )
             continue
         rid, key, count = row["id"], row["storage_path"], row["download_count"] or 0
         try:
