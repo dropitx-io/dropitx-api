@@ -882,6 +882,24 @@ class StorageBucket:
         )
         return [obj["Key"] for obj in resp.get("Contents", [])]
 
+    def list_paginated(self, prefix: str = "", limit: int = 1000):
+        """Every key under `prefix`, following S3 continuation tokens. The
+        shared `list` keeps its single-page contract; callers that must see
+        all keys (the cleanup loop) use this (NEX-65 3A)."""
+        keys: list[str] = []
+        token = None
+        while True:
+            kwargs = {"Bucket": self._bucket, "Prefix": prefix, "MaxKeys": limit}
+            if token:
+                kwargs["ContinuationToken"] = token
+            resp = self._client().list_objects_v2(**kwargs)
+            keys += [obj["Key"] for obj in resp.get("Contents", [])]
+            if not resp.get("IsTruncated"):
+                return keys
+            token = resp.get("NextContinuationToken")
+            if not token:
+                return keys
+
 
 class StorageNamespace:
     def from_(self, bucket: str) -> StorageBucket:
