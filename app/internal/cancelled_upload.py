@@ -10,8 +10,10 @@ stays attached when the task is cancelled; when the thread has ended and the
 caller is gone, the share is removed the way the app's own delete does —
 object first, then the row — and the ``CancelledError`` moves on. A request
 that completes normally never takes the rollback path, and a request whose
-cleanup fails keeps its row (the expiry sweep or the owner can still remove
-it); a row whose upload has started is never deleted alone. The undo waits
+cleanup fails keeps its row (the objectless-row sweep removes a kept row
+once its grace has passed unless a put for it is still registered as
+running; the expiry sweep or the owner remove it later); a row whose upload
+has started is never deleted alone. The undo waits
 for the thread at most ``UPLOAD_UNDO_WAIT`` on the caller's clock; past the
 cap it keeps the row (the row is the slug's claim on its key) and goes on
 waiting in a task of its own, so a put that is slow can never land on a
@@ -172,6 +174,19 @@ async def insert_with_cancel_rollback(insert_call, *, row: dict):
 UPLOAD_UNDO_WAIT = 10
 """Seconds the undo waits for a cancelled caller's upload thread."""
 
+RUNNING_PUT_ROW_IDS: set[str] = set()
+"""Row ids whose upload thread is in flight, in this process. The API runs
+one uvicorn process, so one set covers every put: a sweep in the same
+process checks it when it collects candidates and again right before each
+delete, and never takes a row whose put can still land. An id enters before
+the put thread starts and leaves only when the thread has settled — on the
+cancel road when the undo that holds the claim has ended."""
+
+
+def _release_running_put(row_id: str) -> None:
+    RUNNING_PUT_ROW_IDS.discard(row_id)
+
+
 SLUG_TAKEN_DETAIL = "Slug already taken — pick another; slugs free up when shares expire."
 """One sentence for every share-slug claim: the old words plus the harmless
 pointer. No countdown, no data about the share holding the slug."""
@@ -196,9 +211,9 @@ async def _delete_share_row(row_id: str, slug: str) -> bool:
 
 async def _undo_upload(fut, *, bucket: str, key: str, row_id: str, slug: str) -> None:
     """Wait a cancelled caller's upload thread, then take the object and the
-    row down. Runs in a task of its own: a task was cancelled once can have
-    the cancellation re-delivered at its next await, which used to cut this
-    undo short and leave both the object and the row behind (measured on
+    row down. Runs in a task of its own: a cancellation that arrives twice
+    would otherwise be re-delivered at this undo's next await, which used to
+    cut it short and leave both the object and the row behind (measured on
     0e8a66b). A fresh task has no cancellation to deliver.
 
     The key is the slug's, so the row is the claim that keeps the key
@@ -264,19 +279,23 @@ async def upload_with_cancel_rollback(
     stays (it is the slug's claim on its key) and the undo goes on alone in
     ``_undo_tasks`` until the thread has settled.
     """
+    RUNNING_PUT_ROW_IDS.add(row_id)
     fut = asyncio.ensure_future(asyncio.to_thread(upload_call))
     fut.add_done_callback(_retrieve_outcome)
     try:
         await asyncio.shield(fut)
     except asyncio.CancelledError as cancel:
-        undo = asyncio.create_task(_undo_upload(fut, bucket=bucket, key=key, row_id=row_id, slug=slug))
+        undo = asyncio.create_task(
+            _undo_upload(fut, bucket=bucket, key=key, row_id=row_id, slug=slug)
+        )
         _undo_tasks.add(undo)
         undo.add_done_callback(_undo_tasks.discard)
+        undo.add_done_callback(lambda _fut: _release_running_put(row_id))
         try:
             await asyncio.wait([undo], timeout=UPLOAD_UNDO_WAIT)
         except asyncio.CancelledError:
-            # The undo survives this re-delivery: it runs in its own task and
-            # is kept alive in _undo_tasks until it is done.
+            # The undo survives this re-delivery: it runs in its own task
+            # and is kept alive in _undo_tasks until it is done.
             pass
         if not undo.done():
             logger.warning(
@@ -284,3 +303,9 @@ async def upload_with_cancel_rollback(
                 slug,
             )
         raise cancel
+    except Exception:
+        # The put settled with a failure: the exception moves on to the
+        # site's own failed-put handling, and the id leaves at the settle.
+        _release_running_put(row_id)
+        raise
+    _release_running_put(row_id)
