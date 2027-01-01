@@ -516,6 +516,14 @@ async def update_document(
         if expected is not None and expected != row["revision"]:
             raise revision_conflict(row["revision"])
 
+        # NEX-157: a public preview may exist only while the share is
+        # unprotected and live (core/thumbnail.py), and is_private hides the
+        # share from everyone but its owner (app/public/_share_auth.py). The
+        # preview goes before the row flips — object first, state last, the
+        # order set_password uses (app/public/shares.py).
+        if body.is_private and row.get("storage_path"):
+            await remove_thumbnail(row["storage_path"])
+
         if row.get("enc_version") is not None:
             # Privacy-only on an encrypted row (content fields refused above):
             # `is_private` is the one column written — no revision claim, no
