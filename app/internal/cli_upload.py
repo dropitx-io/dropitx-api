@@ -342,7 +342,7 @@ async def cli_upload(
         except Exception as exc:
             if getattr(exc, "sqlstate", None) == "23505":  # unique_violation: slug taken
                 logger.info("CLI upload refused, slug already taken: slug=%s", slug)
-                raise HTTPException(status_code=409, detail="Slug already taken") from exc
+                raise HTTPException(status_code=409, detail="Slug already taken — pick another; slugs free up when shares expire.") from exc
             state, committed = await own_insert_state(client, row_data)
             if state == "committed":
                 logger.warning(
@@ -552,7 +552,7 @@ async def cli_upload_text(
         except Exception as exc:
             if getattr(exc, "sqlstate", None) == "23505":  # unique_violation: slug taken
                 logger.info("CLI text upload refused, slug already taken: slug=%s", slug)
-                raise HTTPException(status_code=409, detail="Slug already taken") from exc
+                raise HTTPException(status_code=409, detail="Slug already taken — pick another; slugs free up when shares expire.") from exc
             state, committed = await own_insert_state(client, row_data)
             if state == "committed":
                 logger.warning(

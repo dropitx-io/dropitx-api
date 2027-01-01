@@ -165,16 +165,72 @@ async def insert_with_cancel_rollback(insert_call, *, row: dict):
         raise
 
 
+UPLOAD_UNDO_WAIT = 10
+"""Seconds the undo waits for a cancelled caller's upload thread."""
+
+
+async def _delete_share_row(row_id: str, slug: str) -> bool:
+    """Delete a cancelled share's row by id; every failure keeps the row."""
+    try:
+        await asyncio.to_thread(
+            lambda: get_admin_client().table("shares").delete().eq("id", row_id).execute(),
+        )
+    except Exception as exc:
+        logger.error(
+            "Upload for share slug=%s was cancelled and the row could not be"
+            " deleted (%s); the row is kept.",
+            slug,
+            type(exc).__name__,
+        )
+        return False
+    return True
+
+
 async def _undo_upload(fut, *, bucket: str, key: str, row_id: str, slug: str) -> None:
     """Wait a cancelled caller's upload thread, then take the object and the
     row down. Runs in a task of its own: a task that was cancelled once can
     have the cancellation re-delivered at its next await, which used to cut
     this undo short and leave both the object and the row behind (measured
-    on 0e8a66b). A fresh task has no cancellation to deliver."""
+    on 0e8a66b). A fresh task has no cancellation to deliver.
+
+    At the cap with the put still running, the row goes first — the slug and
+    the delete token stop being held — and the object is taken down right
+    after the thread settles, at this request's own key (never a prefix). A
+    put that landed after the cap used to stay forever with no row."""
     try:
-        await asyncio.wait([fut], timeout=10)
+        await asyncio.wait([fut], timeout=UPLOAD_UNDO_WAIT)
     except Exception:
         pass
+    if not fut.done():
+        if not await _delete_share_row(row_id, slug):
+            return
+        logger.warning(
+            "Removed share slug=%s after its request was cancelled; its upload"
+            " was still in flight and the object follows when the put settles.",
+            slug,
+        )
+        try:
+            await fut
+        except Exception:
+            pass
+        try:
+            await asyncio.to_thread(
+                lambda: get_admin_client().storage.from_(bucket).remove([key]),
+            )
+        except Exception as exc:
+            logger.error(
+                "Upload for share slug=%s was cancelled and the object that"
+                " landed late could not be taken down (%s).",
+                slug,
+                type(exc).__name__,
+            )
+            return
+        logger.warning(
+            "Removed share slug=%s's late-landing object after its request was"
+            " cancelled.",
+            slug,
+        )
+        return
     try:
         await asyncio.to_thread(
             lambda: get_admin_client().storage.from_(bucket).remove([key]),
@@ -187,17 +243,7 @@ async def _undo_upload(fut, *, bucket: str, key: str, row_id: str, slug: str) ->
             type(exc).__name__,
         )
         return
-    try:
-        await asyncio.to_thread(
-            lambda: get_admin_client().table("shares").delete().eq("id", row_id).execute(),
-        )
-    except Exception as exc:
-        logger.error(
-            "Upload for share slug=%s was cancelled and the row could not be"
-            " deleted (%s); the row is kept.",
-            slug,
-            type(exc).__name__,
-        )
+    if not await _delete_share_row(row_id, slug):
         return
     logger.warning("Removed share slug=%s after its request was cancelled.", slug)
 

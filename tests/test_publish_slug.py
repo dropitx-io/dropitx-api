@@ -10,7 +10,7 @@ loser's cleanup removed the object the winner's row points at.
 
 Now the shares row is inserted first: its unique slug is the atomic claim (the
 same mechanism as the CLI upload, `app/internal/cli_upload.py`). A taken slug
-answers 409 "Slug already taken" before a byte is stored — also when the check
+answers 409 "Slug already taken — pick another; slugs free up when shares expire." before a byte is stored — also when the check
 itself fails. If the upload fails afterwards, the row this request inserted is
 removed again and the slug is free. And for a chosen slug that passes the
 shape check (no path separator, no control character), the upload path can
@@ -157,7 +157,7 @@ def test_t1_taken_slug_while_the_slug_check_fails_answers_409_and_keeps_the_orig
         f"second publish answered {second.status_code} {second.text}; "
         f"content read back from {path}: {back!r}"
     )
-    assert second.json()["detail"] == "Slug already taken"
+    assert second.json()["detail"] == "Slug already taken — pick another; slugs free up when shares expire."
     rows = seed.db.table("shares").select("id").eq("slug", slug).execute().data
     assert len(rows) == 1, rows
 
@@ -186,7 +186,7 @@ def test_t2_taken_slug_with_a_working_check_answers_409_and_stores_nothing(
     second = _publish(client, slug, "<h1>must never be stored</h1>")
 
     assert second.status_code == 409, second.text
-    assert second.json()["detail"] == "Slug already taken"
+    assert second.json()["detail"] == "Slug already taken — pick another; slugs free up when shares expire."
     assert uploads == [], uploads
     assert _read_back(path) == b"<h1>original page</h1>"
     rows = seed.db.table("shares").select("id").eq("slug", slug).execute().data
@@ -227,7 +227,7 @@ def test_t3_race_two_publishes_with_the_same_slug_have_exactly_one_winner(
     ]
     winner = next(which for which, response in results if response.status_code == 200)
     loser = next(response for _, response in results if response.status_code == 409)
-    assert loser.json()["detail"] == "Slug already taken"
+    assert loser.json()["detail"] == "Slug already taken — pick another; slugs free up when shares expire."
 
     seed.adopt(slug)
     assert _read_back(f"shares/{slug}.html") == payloads[winner]

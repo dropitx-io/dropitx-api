@@ -22,6 +22,7 @@ import io
 import logging
 import secrets
 import threading
+import time
 import uuid
 
 import pytest
@@ -29,6 +30,7 @@ from fastapi.datastructures import UploadFile
 from starlette.requests import Request
 
 from app.dependencies import User
+from app.internal import cancelled_upload
 from app.internal.cancelled_upload import insert_with_cancel_rollback
 from app.internal.cli_upload import cli_upload, cli_upload_text
 from app.internal.e2ee import AccountIdentity, create_encrypted_share
@@ -135,7 +137,9 @@ async def _row_at_gate(gate: _Gate, slug: str) -> dict:
 
 
 def _key_empty(key: str) -> bool:
-    return not get_admin_client().storage.from_("html-files").list(prefix=key)
+    """The exact key holds no object. Prefix-based emptiness would let a
+    longer sibling key (X12's `.keep` object) stand in for the object."""
+    return key not in get_admin_client().storage.from_("html-files").list(prefix=key)
 
 
 def _publish_call(user: User, slug: str, ip: str):
@@ -521,3 +525,58 @@ async def test_x11_a_row_without_a_delete_token_is_refused(row):
     with pytest.raises(ValueError, match="delete_token"):
         await insert_with_cancel_rollback(lambda: calls.append(1), row={"slug": "cx-no-token", **row})
     assert calls == []
+
+# ---------------------------------------------------------------------------
+# X12 — cancelled, and the put lands after the undo's wait cap: the object
+# goes exactly when it lands, under its own key (publish)
+# ---------------------------------------------------------------------------
+
+async def test_x12_a_put_that_lands_after_the_cap_is_removed_when_it_lands(client, seed, monkeypatch, caplog):
+    """The undo waits a capped 10 seconds for the put thread, then takes the
+    row down. A put that landed after the cap used to stay forever: no row
+    referenced it and no sweep covered it. Now the undo arranges the
+    object's removal for the moment the thread ends, removing exactly that
+    request's own key — never a prefix, so another request's object under a
+    longer key is not touched.
+
+    Red on a72ffd0: the cap passed, the row went, the late put landed and
+    the object stayed behind with no row."""
+    caplog.set_level(logging.WARNING, logger=LOG_NAME)
+    cap = getattr(cancelled_upload, "UPLOAD_UNDO_WAIT", 10)
+    real_upload = StorageBucket.upload
+
+    def late_upload(self, path, file, file_options=None):
+        time.sleep(cap + 1)
+        return real_upload(self, path, file, file_options=file_options)
+
+    monkeypatch.setattr(StorageBucket, "upload", late_upload)
+
+    user = seed.user()
+    slug = f"cx-{uuid.uuid4().hex[:10]}"
+    task = asyncio.create_task(_publish_call(user, slug, _ip())())
+    row = None
+    for _ in range(50):
+        row = await asyncio.to_thread(_row_for, slug)
+        if row is not None:
+            break
+        await asyncio.sleep(0.1)
+    assert row is not None, "no share row for the slug before the cancel"
+
+    # A different request's object under a key this request's key extends:
+    # the late removal must not touch it. Uploaded through the real upload
+    # (unpatched), or it would inherit this test's 11-second put.
+    sibling = row["storage_path"] + ".keep"
+    bucket = get_admin_client().storage.from_("html-files")
+    real_upload(bucket, sibling, b"other request", file_options={"content-type": "text/plain"})
+    seed.objects.append(sibling)
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert _row_for(slug) is None, "the row outlived the undo's wait cap"
+
+    # Wait past the put: it lands after the cap, and its object must go.
+    await asyncio.sleep(2.0)
+    assert _key_empty(row["storage_path"]), "the late put's object stayed behind with no row"
+    assert bucket.download(sibling) == b"other request", "the late removal touched another request's object"
+    assert slug in caplog.text

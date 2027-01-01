@@ -255,7 +255,7 @@ async def publish(
         except Exception as exc:
             if getattr(exc, "sqlstate", None) == "23505":  # unique_violation: slug taken
                 logger.info("Publish refused, slug already taken: slug=%s", slug)
-                raise HTTPException(status_code=409, detail="Slug already taken") from exc
+                raise HTTPException(status_code=409, detail="Slug already taken — pick another; slugs free up when shares expire.") from exc
             state, committed = await own_insert_state(client, share_data)
             if state == "committed":
                 logger.warning(
@@ -349,7 +349,7 @@ async def _resolve_custom_slug(custom_slug: str) -> str:
         )
         if resp.data:
             raise HTTPException(
-                status_code=409, detail="Slug already taken"
+                status_code=409, detail="Slug already taken — pick another; slugs free up when shares expire."
             )
     except HTTPException:
         raise

@@ -627,7 +627,7 @@ async def create_encrypted_share(
         except Exception as exc:
             if getattr(exc, "sqlstate", None) == "23505":  # unique_violation: slug taken
                 logger.info("Encrypted publish refused, slug already taken: slug=%s", slug)
-                raise HTTPException(status_code=409, detail="Slug already taken") from exc
+                raise HTTPException(status_code=409, detail="Slug already taken — pick another; slugs free up when shares expire.") from exc
             state, committed = await own_insert_state(client, row)
             if state == "committed":
                 logger.warning(
