@@ -33,6 +33,13 @@ from app.dependencies import (
     get_optional_user,
 )
 from app.internal.cancelled_upload import insert_with_cancel_rollback, upload_with_cancel_rollback
+from app.internal.content_swap import (
+    finishes_once_started,
+    remove_object,
+    retire_object,
+    write_then_switch,
+)
+from app.internal.plain_leftovers import forget, record_plain_past
 from app.internal.storage import ensure_storage_capacity
 from app.internal.stored_file import file_size as handle_size
 from app.internal.upload_body import (
@@ -45,7 +52,7 @@ from app.internal.upload_body import (
     put_stored,
     stored_body,
 )
-from app.v1.document_helpers import content_gone_410, content_is_gone, guard_content_not_gone, share_gone_now
+from app.v1.document_helpers import content_moved, content_gone_410, content_is_gone, guard_content_not_gone, share_gone_now
 from core.nanoid import generate_delete_token, generate_slug
 from core.rate_limit import check_upload_rate_limit, rate_limit_exceeded
 from core.security import hash_password
@@ -667,6 +674,7 @@ async def create_encrypted_share(
 @items_router.put("/encrypted/{slug}", tags=["Encrypted shares"])
 # No early quota check: a write can replace bytes already counted.
 @bounded_body(BodyRule(max_bytes=lambda: MAX_CONTAINER_BYTES, too_large=_container_too_large))
+@finishes_once_started
 async def update_encrypted_share(
     slug: str,
     request: Request,
@@ -680,9 +688,10 @@ async def update_encrypted_share(
     """Replace a share's container with a new DXE1 one. Owner only.
 
     Encrypted → encrypted: the previous container becomes a version with its
-    own wrapped data key. Plain → encrypted (S2): the same operation removes
-    the earlier plain objects and history first, in the order and with the
-    failure behaviour `_transition_plain_to_encrypted` documents.
+    own wrapped data key. Plain → encrypted (S2): the share is switched to the
+    container and then its earlier plain objects and history are removed, in
+    the order `_transition_plain_to_encrypted` documents; `cleanup_pending` is
+    true when some of them could not be removed.
 
     A share with member files in `share_files` is refused with 409
     `multipart_share_unsupported` before anything is read, uploaded or
@@ -743,7 +752,6 @@ async def update_encrypted_share(
         # Encrypted → encrypted: snapshot the previous container as a version.
         from app.public.versions import (
             _discard_saved_version,
-            _remove_upload_if_unreferenced,
             _share_state_conflict,
             save_version,
         )
@@ -767,7 +775,6 @@ async def update_encrypted_share(
             update["max_downloads"] = max_downloads
         if expires_in is not None:
             update["expires_at"] = _resolve_expires_at(expires_in)
-        await _upload_container(container_path, stored_body(file.file, size))
         # The write matches only while enc_version and storage_path are what
         # `existing` held when read, as in restore_version: a turn-off that
         # lands between this read and this write must not be undone — it
@@ -792,55 +799,57 @@ async def update_encrypted_share(
             cond = cond.eq("storage_path", expected_path)
         cond = guard_content_not_gone(cond)
         try:
-            updated = await asyncio.to_thread(cond.execute)
-        except Exception as exc:
-            # A database error here must not leave this request's container
-            # in storage under the row's old wrap: the row still names its
-            # old key, so take the container back down unless the row names
-            # it, keep the snapshot row (the owner can restore it), and
-            # answer the JSON 500 the other two writers answer.
-            logger.error("DB update failed for slug=%s: %s", slug, db_error(exc))
-            await _remove_upload_if_unreferenced(client, slug, container_path)
+            switched = await write_then_switch(
+                slug=slug,
+                bucket="html-files",
+                key=container_path,
+                put=lambda: _upload_container_sync(container_path, stored_body(file.file, size)),
+                switch=cond.execute,
+            )
+        except TimeoutError as exc:
+            # The update may still commit, so the snapshot stays with it.
             raise HTTPException(status_code=500, detail="Failed to update share") from exc
-        if not (updated.data or []):
-            # Lost the race: take this request's snapshot row and its
-            # uploaded container back down. A gone row must hold nothing and
+        except Exception as exc:
+            # The row still names its old container and nothing of this request
+            # stays stored (NEX-65): the history copy of the failed write goes
+            # with it.
+            logger.error("Encrypted update of slug=%s failed: %s", slug, db_error(exc))
+            await _discard_saved_version(client, saved_version_row)
+            detail = (
+                "Failed to upload content" if getattr(exc, "content_not_stored", False)
+                else "Failed to update share"
+            )
+            raise HTTPException(status_code=500, detail=detail) from exc
+        if switched is None:
+            # Lost the race: take this request's snapshot row back down (its
+            # container is already gone). A gone row must hold nothing and
             # answers 410; anything else asks the client to reload.
             gone = await share_gone_now(client, slug)
             await _discard_saved_version(client, saved_version_row)
-            await _remove_upload_if_unreferenced(
-                client, slug, container_path
-            )
             if gone:
+                if expected_path:
+                    await remove_object("html-files", expected_path)
                 raise content_gone_410()
             raise _share_state_conflict()
-        # Won: the superseded key the row pointed at goes, in its own try —
-        # its content survives in the version snapshot saved above.
-        if expected_path and expected_path != container_path:
-            try:
-                await asyncio.to_thread(
-                    lambda: client.storage.from_("html-files").remove([expected_path])
-                )
-            except Exception:
-                logger.warning(
-                    "Failed to remove the superseded container %s of slug=%s",
-                    expected_path, slug, exc_info=True,
-                )
+        # Won: the superseded key the row pointed at goes — its content survives
+        # in the version snapshot saved above.
+        await retire_object("html-files", expected_path)
         logger.info("encrypted share updated slug=%s size=%d", slug, size)
         return _encrypted_update_response(slug, update)
 
     # Plain → encrypted (S2, design §12): retire every plain copy first.
-    applied = await _transition_plain_to_encrypted(
+    applied, cleanup_pending = await _transition_plain_to_encrypted(
         client, existing, stored_body(file.file, size), size, dek,
         is_private, max_downloads,
         _resolve_expires_at(expires_in) if expires_in is not None else None,
     )
-    logger.info("share encrypted (plain copy retired) slug=%s size=%d", slug, size)
-    return _encrypted_update_response(slug, applied)
+    logger.info("share encrypted slug=%s size=%d cleanup_pending=%s", slug, size, cleanup_pending)
+    return _encrypted_update_response(slug, applied, cleanup_pending)
 
 
-def _encrypted_update_response(slug: str, update: dict) -> dict:
+def _encrypted_update_response(slug: str, update: dict, cleanup_pending: bool = False) -> dict:
     return {
+        "cleanup_pending": cleanup_pending,
         "slug": slug,
         "url": share_page_url(slug),
         "filename": update["filename"],
@@ -867,52 +876,37 @@ async def _transition_plain_to_encrypted(
     is_private: bool | None,
     max_downloads: int | None,
     expires_at: str | None,
-) -> dict:
-    """S2: encrypting a plain share removes its plain past in a fixed order.
+) -> tuple[dict, bool]:
+    """S2: encrypting a plain share, then removing its plain past.
 
-    The data layer has no multi-statement transaction, so the steps are
-    ordered so that every partial state is still a plain share and a retry
-    completes the work:
+    Returns the row fields written and `cleanup_pending`.
+
+    Nothing plain is removed before the row has moved to the container
+    (NEX-65): a request that fails, is cancelled or loses its race leaves the
+    share exactly as it was.
 
     1. the new container lands in the bucket (its own key);
-    2. every plain object is removed strictly — from the bucket the plain row's
-       readers used (`bucket_for(existing)`: html-files for upload/editor, the
-       shares bucket for api documents) and, because version snapshots always
-       land in html-files, from that bucket too; a missing key is a no-op. A
-       failure here answers 500 with the share row untouched and the
-       just-uploaded container dropped, so the share is exactly as it was;
-    3. the version rows go, then the revision rows, and only then the share
-       row: the last write is what turns the share encrypted (and points its
-       readers at html-files via `source`);
-    4. the plain past is swept by `_purge_plain_history` in three independent
-       blocks: the share's revision rows, any plain version row a racing
-       writer left (deleted with its snapshot object), the plain keys a
-       racing publish may have re-created between steps 2 and 3, and every
-       orphan plain snapshot under versions/{slug}/. Best effort — the row
-       never points at those keys again, and a failure in one block never
-       skips the next.
+    2. the version keys and the page's uploaded images are read while the
+       plain page can still be read (strict: a failure drops the container
+       and fails the request);
+    3. one conditional update turns the share encrypted and points it at the
+       container (and its readers at html-files via `source`);
+    4. the version rows and the revision rows read in step 2 go, then every
+       plain object: the live one and its thumbnail, from the bucket the plain
+       row's readers used (`bucket_for(existing)`: html-files for
+       upload/editor, the shares bucket for api documents) and from
+       html-files, where snapshots land. A snapshot is removed only after its
+       version row;
+    5. the plain past is swept again by `_purge_plain_history`, and the
+       page's images are retired. A second collect runs before that, so a
+       plain writer that raced the removal leaves no image behind.
 
-    Between 2 and 3 the row still says plain (with its objects already gone) —
-    a state only an interrupted run leaves behind, and a retry re-runs the
-    whole sequence and completes it. A failed sweep leaves the row exactly as
-    it was too, but when the sweep removed a share's plain keys from one
-    bucket and failed on the other, that first bucket's copies are already
-    gone until the retry's sweep runs there as well.
-
-    The page's uploaded images: collected before step 2, while the plain page
-    can still be read (strict — an unexpected read failure fails the request
-    before anything is removed) and retired right after step 2, whatever its
-    outcome — after a failed step 2 as well, so the retry of a failed step 3
-    leaves no image behind. A second collect runs after the version and
-    revision deletes of step 3, before the row write, from the row's text
-    columns as they are then and from every plain key of `plain_paths` (a
-    plain publish racing the transition re-creates the page's object with a
-    new image); its keys are retired on the won path, after the purge. A plain
-    publish landing between that second collect and the row write can still
-    leave its images: they are collected by no step of this request, and only
-    the next writer of the row sees them.
+    From step 4 on the share is encrypted, so a failure no longer fails the
+    request: it is logged and answered as `cleanup_pending`. Nothing retries
+    that removal on its own.
     """
     slug = existing["slug"]
+    share_id = existing["id"]
     container_path = _new_container_path(slug)
     update: dict = {}
     apply_encrypted_row_fields(update, slug, dek_wrapped_owner=dek_wrapped_owner,
@@ -924,147 +918,57 @@ async def _transition_plain_to_encrypted(
     if expires_at is not None:
         update["expires_at"] = expires_at
 
-    await _upload_container(container_path, container)
-    plain_paths: list[str] = []
-    if existing.get("storage_path"):
-        plain_paths.append(existing["storage_path"])
-    versions = await asyncio.to_thread(
-        lambda: client.table("share_versions")
-        .select("storage_path")
-        .eq("share_slug", slug)
-        .execute()
-    )
-    for v in versions.data or []:
-        if v.get("storage_path"):
-            plain_paths.append(v["storage_path"])
-    from core.thumbnail import thumbnail_key
-    removal = list(dict.fromkeys(plain_paths + [thumbnail_key(p) for p in plain_paths]))
-
-    from app.v1.document_helpers import bucket_for
-    plain_bucket = bucket_for(existing)
-    sweep_buckets = list(dict.fromkeys([plain_bucket, "html-files"]))
-
-    # The page's uploaded images are collected while the plain object can
-    # still be read — step 2 below removes it. The collect is strict: an
-    # unexpected failure of that read fails the request here, before anything
-    # is removed (the just-uploaded container is dropped, the row and every
-    # plain object stay exactly as they were).
     from app.internal.page_images import collect_page_images, retire_page_images
+    from app.v1.document_helpers import bucket_for
+    from core.thumbnail import thumbnail_key
+
     try:
+        await _upload_container(container_path, container)
+    except Exception as exc:
+        # Nothing names the key; a write that only lost its answer has stored it.
+        logger.error("Storage upload failed for slug=%s: %s", slug, exc)
+        await remove_object("html-files", container_path)
+        raise HTTPException(status_code=500, detail="Failed to upload content") from exc
+    try:
+        versions = await asyncio.to_thread(
+            lambda: client.table("share_versions")
+            .select("id, storage_path")
+            .eq("share_slug", slug)
+            .execute()
+        )
         page_image_keys = await collect_page_images(client, existing, strict=True)
     except Exception as read_exc:
         logger.warning(
             "Failed to read the page of slug=%s before encrypting it; "
             "nothing has been removed", slug, exc_info=True,
         )
-        try:
-            await asyncio.to_thread(
-                lambda: client.storage.from_("html-files").remove([container_path])
-            )
-        except Exception:
-            logger.warning("Failed to cleanup new container of slug=%s", slug, exc_info=True)
+        await remove_object("html-files", container_path)
+        if await content_moved(client, existing):
+            from app.public.versions import _share_state_conflict
+            raise _share_state_conflict() from read_exc
         raise HTTPException(
             status_code=500,
             detail="Failed to read the page before encrypting it; retry the request",
         ) from read_exc
 
-    try:
-        if removal:
-            for bucket in sweep_buckets:
-                await asyncio.to_thread(
-                    lambda b=bucket: client.storage.from_(b).remove(removal)
-                )
-    except Exception as exc:
-        logger.error("Failed to retire plain objects of slug=%s: %s", slug, exc)
-        # The plain page can no longer be read after the removals that did
-        # land, so its images go on this path too: a retry of this request
-        # would find nothing to collect and could leave them behind for good.
-        await retire_page_images(client, existing, page_image_keys)
-        # Leave the share exactly as it was: drop the container we just uploaded.
-        try:
-            await asyncio.to_thread(
-                lambda: client.storage.from_("html-files").remove([container_path])
-            )
-        except Exception:
-            logger.warning("Failed to cleanup new container of slug=%s", slug, exc_info=True)
-        raise HTTPException(status_code=500, detail="Failed to retire plain content") from exc
+    version_ids = [v["id"] for v in versions.data or []]
+    snapshot_paths = [v["storage_path"] for v in versions.data or [] if v.get("storage_path")]
+    live_paths = [existing["storage_path"]] if existing.get("storage_path") else []
 
-    # Step 2 is done either way: the page can no longer be read, so its
-    # images go now, before the row write. A failed step 3 leaves a plain row
-    # whose retry collects nothing (the image_uploads rows are gone) — these
-    # keys are what stands between a failed attempt and a permanent image.
-    await retire_page_images(client, existing, page_image_keys)
-
-    share_id = existing["id"]
     try:
-        await asyncio.to_thread(
-            lambda: client.table("share_versions").delete().eq("share_slug", slug).execute()
-        )
-        await asyncio.to_thread(
-            lambda: client.table("share_revisions").delete().eq("share_id", share_id).execute()
-        )
-    except Exception as exc:
-        logger.error("Failed to switch share slug=%s to encrypted: %s", slug, db_error(exc))
-        # The row stays plain; a retry re-runs the whole sequence and completes it.
-        raise HTTPException(
-            status_code=500,
-            detail="Failed to switch the share to encrypted; retry the request",
-        ) from exc
-
-    # A plain publish racing this transition re-creates the page's object and
-    # updates the row's text columns; both are read again here — after the
-    # version and revision deletes, before the row write — so the re-created
-    # references are collected too. The collect is strict like the first one:
-    # an unexpected failure answers the same retryable 500 (the container is
-    # dropped; the version and revision rows are already deleted and the
-    # retry re-runs the whole sequence). The keys this second collect finds
-    # are retired on the won path, after the purge below. A plain publish
-    # landing between this collect and the row write can still leave its
-    # images (see the docstring).
-    try:
-        fresh_resp = await asyncio.to_thread(
-            lambda: client.table("shares")
-            .select(
-                "id, user_id, slug, source, storage_path, content, "
-                "content_html, content_text"
-            )
-            .eq("id", share_id)
-            .execute()
-        )
-        fresh_row = (fresh_resp.data or [existing])[0]
-        page_image_keys_after = await collect_page_images(
-            client, fresh_row, strict=True, extra_paths=tuple(plain_paths),
-        )
+        record = await record_plain_past(client, existing, live_paths, page_image_keys)
     except HTTPException:
+        await remove_object("html-files", container_path)
         raise
-    except Exception as read_exc:
-        logger.warning(
-            "Failed to re-read the page of slug=%s before its row write; the "
-            "plain objects are already removed and the first collect's images "
-            "retired, the container just uploaded is dropped", slug, exc_info=True,
-        )
-        try:
-            await asyncio.to_thread(
-                lambda: client.storage.from_("html-files").remove([container_path])
-            )
-        except Exception:
-            logger.warning("Failed to cleanup new container of slug=%s", slug, exc_info=True)
-        raise HTTPException(
-            status_code=500,
-            detail="Failed to read the page before encrypting it; retry the request",
-        ) from read_exc
 
     try:
-        # The last write is what turns the share encrypted (and points its
-        # readers at html-files via `source`) — and like every other writer,
-        # it is conditional on the plain state this request read: a competing
-        # owner write that landed first (a restore of an encrypted version,
-        # say) has already made the row encrypted and moved storage_path to
-        # its own fresh key, so this update matches nothing and this
-        # request's just-uploaded container comes back down instead of
-        # orphaning beside the winner's page. It also requires the row not
-        # gone: a retire that ran while this request was saving must win
-        # (security review finding 2).
+        # The write that turns the share encrypted is, like every other
+        # writer's, conditional on the plain state this request read: a
+        # competing owner write that landed first (a restore of an encrypted
+        # version, say) has already moved storage_path to its own fresh key, so
+        # this update matches nothing and this request's container comes back
+        # down. It also requires the row not gone: a retire that ran while this
+        # request was saving must win (security review finding 2).
         cond = client.table("shares").update(update).eq("id", share_id)
         if existing.get("enc_version") is None:
             cond = cond.is_("enc_version", "null")
@@ -1075,46 +979,99 @@ async def _transition_plain_to_encrypted(
         else:
             cond = cond.eq("storage_path", existing.get("storage_path"))
         cond = guard_content_not_gone(cond)
-        switched = await asyncio.to_thread(cond.execute)
+        switched = await write_then_switch(
+            slug=slug,
+            bucket="html-files",
+            key=container_path,
+            put=lambda: None,  # step 1 stored it
+            switch=cond.execute,
+        )
     except Exception as exc:
         logger.error("Failed to switch share slug=%s to encrypted: %s", slug, db_error(exc))
-        # The row stays plain; a retry re-runs the whole sequence and completes it.
         raise HTTPException(
             status_code=500,
             detail="Failed to switch the share to encrypted; retry the request",
         ) from exc
-    if not (switched.data or []):
-        # Lost the race: the share is already encrypted under another write's
-        # fresh key, and the plain past this request removed is gone either
-        # way. The container uploaded in step 1 names no row now, so it goes,
-        # and the client reloads — unless the row is a tombstone now, which
-        # answers 410 instead (security review finding 2).
+    if switched is None:
+        # Lost the race: nothing was removed and the container is gone
+        # already. A tombstone answers 410 (security review finding 2), anything
+        # else asks the client to reload.
         from app.public.versions import _share_state_conflict
-        gone = await share_gone_now(client, slug)
-        try:
-            await asyncio.to_thread(
-                lambda: client.storage.from_("html-files").remove([container_path])
-            )
-        except Exception:
-            logger.warning(
-                "Failed to remove the raced container of slug=%s", slug, exc_info=True
-            )
-        if gone:
+        if await share_gone_now(client, slug):
             raise content_gone_410()
         raise _share_state_conflict()
 
-    # Steps 4 and 5, in the one purge helper the restore of an encrypted
-    # version shares: a plain publish that raced the transition can have
-    # re-created an object after step 2, and a plain writer or a v1 PATCH
-    # that raced inside step 3 can have left a plain version row with its
-    # snapshot object, an orphan snapshot object and a v1 revision row —
-    # none of which is legitimate on an encrypted share. Best effort: a
-    # failure logs a warning and never fails the request.
-    await _purge_plain_history(
-        client, slug, share_id, plain_paths, plain_bucket,
-    )
-    await retire_page_images(client, fresh_row, page_image_keys_after)
-    return update
+    # The share is encrypted from here on. Every block has its own try.
+    removed = True
+    rows_deleted = False
+    try:
+        if version_ids:
+            await asyncio.to_thread(
+                lambda: client.table("share_versions").delete().in_("id", version_ids).execute()
+            )
+        await asyncio.to_thread(
+            lambda: client.table("share_revisions").delete().eq("share_id", share_id).execute()
+        )
+        rows_deleted = True
+    except Exception as exc:
+        removed = False
+        logger.error("Failed to delete the plain history rows of slug=%s: %s", slug, db_error(exc))
+
+    plain_bucket = bucket_for(existing)
+    # A snapshot stays while its version row may still name it.
+    every_path = live_paths + (snapshot_paths if rows_deleted else [])
+    if every_path:
+        for bucket in dict.fromkeys([plain_bucket, "html-files"]):
+            try:
+                await asyncio.to_thread(
+                    lambda b=bucket, p=every_path: client.storage.from_(b).remove(p)
+                )
+            except Exception:
+                removed = False
+                logger.error(
+                    "Failed to retire plain objects of slug=%s from %s",
+                    slug, bucket, exc_info=True,
+                )
+    # The public thumbnails go on their own, so a failed object removal cannot
+    # leave one readable. The fixed key's thumbnail covers a plain era whose
+    # object is gone already.
+    thumbs = list(dict.fromkeys(
+        [thumbnail_key(p) for p in every_path] + [thumbnail_key(f"shares/{slug}.html")]
+    ))
+    try:
+        await asyncio.to_thread(lambda t=thumbs: client.storage.from_("html-files").remove(t))
+    except Exception:
+        removed = False
+        logger.error("Failed to retire the plain thumbnails of slug=%s", slug, exc_info=True)
+
+    # A plain writer that raced the removal may have re-created the page's
+    # object with a new image. Lenient: the share is already encrypted.
+    late_keys: list[str] = []
+    try:
+        fresh_resp = await asyncio.to_thread(
+            lambda: client.table("shares")
+            .select("content, content_html, content_text")
+            .eq("id", share_id)
+            .execute()
+        )
+        fresh_row = {**existing, **(fresh_resp.data or [{}])[0]}
+        late_keys = await collect_page_images(client, fresh_row, extra_paths=tuple(snapshot_paths))
+    except Exception:
+        logger.warning("Failed to re-read the page of slug=%s after encrypting it", slug, exc_info=True)
+
+    if not await _purge_plain_history(client, slug, share_id, live_paths, plain_bucket):
+        removed = False
+    if not await retire_page_images(
+        client, existing, list(dict.fromkeys(page_image_keys + late_keys))
+    ):
+        removed = False
+    if removed:
+        removed = await forget(client, record)
+    if not removed:
+        logger.error(
+            "Share slug=%s is encrypted but a readable copy from before could not be removed", slug
+        )
+    return update, not removed
 
 
 async def _purge_plain_history(
@@ -1123,7 +1080,7 @@ async def _purge_plain_history(
     share_id: str,
     plain_paths: list[str],
     plain_bucket: str,
-) -> None:
+) -> bool:
     """Remove the plain past of a share whose row is now encrypted.
 
     The one helper for both writers that leave a row encrypted — the
@@ -1140,9 +1097,11 @@ async def _purge_plain_history(
        html-files and from the bucket the plain row's readers used
        (`plain_bucket`); a missing key is a no-op;
     C. the orphan sweep: every key under versions/{slug}/ that is not a .dxe
-       container snapshot. The listing runs after the deletes, so objects a
-       racing plain writer created in between are included.
+       container snapshot and that no version row names. The listing runs after
+       the deletes, so objects a racing plain writer created in between are
+       included.
     """
+    removed = True
     # A. Revision rows first: they are the plaintext in the database.
     try:
         await asyncio.to_thread(
@@ -1152,6 +1111,7 @@ async def _purge_plain_history(
             .execute()
         )
     except Exception:
+        removed = False
         logger.warning(
             "Plain-history purge: revision rows of slug=%s failed", slug, exc_info=True
         )
@@ -1159,6 +1119,7 @@ async def _purge_plain_history(
     # B. Plain version rows, then their snapshot objects — the database
     # deletes first, so a failed object removal never leaves the row beside
     # its text.
+    snapshot_paths: list = []
     try:
         plain_versions = await asyncio.to_thread(
             lambda: client.table("share_versions")
@@ -1168,6 +1129,7 @@ async def _purge_plain_history(
             .execute()
         )
         rows = plain_versions.data or []
+        snapshot_paths = [r["storage_path"] for r in rows if r.get("storage_path")]
         if rows:
             await asyncio.to_thread(
                 lambda ids=[r["id"] for r in rows]: client.table("share_versions")
@@ -1175,21 +1137,37 @@ async def _purge_plain_history(
                 .in_("id", ids)
                 .execute()
             )
-        from core.thumbnail import thumbnail_key
-        snapshot_paths = [r["storage_path"] for r in rows if r.get("storage_path")]
-        every_path = plain_paths + snapshot_paths
-        removal = list(dict.fromkeys(
-            every_path + [thumbnail_key(p) for p in every_path]
-        ))
-        if removal:
-            for bucket in dict.fromkeys(["html-files", plain_bucket]):
-                await asyncio.to_thread(
-                    lambda b=bucket: client.storage.from_(b).remove(removal)
-                )
     except Exception:
+        removed = False
         logger.warning(
-            "Plain-history purge: plain version rows or objects of slug=%s failed",
-            slug, exc_info=True,
+            "Plain-history purge: plain version rows of slug=%s failed", slug, exc_info=True
+        )
+    every_path = list(dict.fromkeys(list(plain_paths) + snapshot_paths))
+    if every_path:
+        for bucket in dict.fromkeys(["html-files", plain_bucket]):
+            try:
+                await asyncio.to_thread(
+                    lambda b=bucket, p=every_path: client.storage.from_(b).remove(p)
+                )
+            except Exception:
+                removed = False
+                logger.warning(
+                    "Plain-history purge: objects of slug=%s failed in %s",
+                    slug, bucket, exc_info=True,
+                )
+    # The public thumbnails go on their own, so a failed object removal cannot
+    # leave one readable. The fixed key's thumbnail covers a plain era whose
+    # object is gone already.
+    from core.thumbnail import thumbnail_key
+    thumbs = list(dict.fromkeys(
+        [thumbnail_key(p) for p in every_path] + [thumbnail_key(f"shares/{slug}.html")]
+    ))
+    try:
+        await asyncio.to_thread(lambda t=thumbs: client.storage.from_("html-files").remove(t))
+    except Exception:
+        removed = False
+        logger.warning(
+            "Plain-history purge: thumbnails of slug=%s failed", slug, exc_info=True
         )
 
     # C. Orphan plain snapshots under versions/{slug}/: everything that is
@@ -1198,12 +1176,25 @@ async def _purge_plain_history(
         snapshot_keys = await asyncio.to_thread(
             lambda: client.storage.from_("html-files").list(prefix=f"versions/{slug}/")
         )
-        plain_snapshots = [k for k in snapshot_keys if not k.endswith(".dxe")]
+        # A snapshot a version row still names stays (its row delete failed).
+        named = await asyncio.to_thread(
+            lambda: client.table("share_versions")
+            .select("storage_path")
+            .eq("share_slug", slug)
+            .execute()
+        )
+        kept = {r.get("storage_path") for r in named.data or []}
+        plain = [k for k in snapshot_keys if not k.endswith(".dxe")]
+        plain_snapshots = [k for k in plain if k not in kept]
+        if len(plain_snapshots) < len(plain):
+            removed = False
         if plain_snapshots:
             await asyncio.to_thread(
                 lambda: client.storage.from_("html-files").remove(plain_snapshots)
             )
     except Exception:
+        removed = False
         logger.warning(
             "Plain-history purge: orphan sweep of slug=%s failed", slug, exc_info=True
         )
+    return removed

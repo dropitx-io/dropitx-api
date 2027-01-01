@@ -30,18 +30,24 @@ PNG = (
 class Moved:
     """A plain upload share whose content sits at a key the slug does not give."""
 
-    def __init__(self, client, seed, ext: str = "html", mime: str = "text/html", body: bytes | None = None):
+    def __init__(
+        self, client, seed, ext: str = "html", mime: str = "text/html",
+        body: bytes | None = None, at_fixed: bool = False,
+    ):
         self.client, self.seed = client, seed
         self.owner = seed.user()
         act_as(self.owner)
         share = seed.share(self.owner, content_text="private body", mime_type=mime)
         self.slug = share["slug"]
-        self.key = f"shares/{self.slug}/{uuid.uuid4().hex}.{ext}"
         self.fixed = f"shares/{self.slug}.html"
+        # at_fixed: the content sits at the fixed key, as an editor share does.
+        self.key = self.fixed if at_fixed else f"shares/{self.slug}/{uuid.uuid4().hex}.{ext}"
         bucket = seed.db.storage.from_("html-files")
         bucket.upload(self.key, OLD if body is None else body, file_options={"content-type": mime})
         seed.db.table("shares").update({"storage_path": self.key}).eq("slug", self.slug).execute()
-        bucket.remove([self.fixed])
+        if not at_fixed:
+            # the seeded share had no object at the fixed key
+            bucket.remove([self.fixed])
         seed.objects.append(self.key)
 
     def row(self) -> dict:
@@ -125,6 +131,8 @@ def test_an_update_of_a_non_text_share_refuses(ext, mime, client, seed):
     assert moved.row()["storage_path"] == moved.key
     assert moved.stored(moved.key) == OLD
     assert moved.versions() == versions_before
+    # Nothing was stored anywhere either: not at the fixed key, not at a new one.
+    assert moved.stored(moved.fixed) is None
 
 
 def test_an_update_without_a_history_copy_changes_nothing(moved, monkeypatch):
@@ -142,6 +150,27 @@ def test_an_update_without_a_history_copy_changes_nothing(moved, monkeypatch):
     assert resp.status_code >= 500, resp.text
     assert moved.stored(moved.key) == OLD
     rows = moved.seed.db.table("share_versions").select("id").eq("share_slug", moved.slug).execute()
+    assert rows.data == []
+
+
+def test_a_fixed_key_update_without_a_history_copy_changes_nothing(client, seed, monkeypatch):
+    share = Moved(client, seed, at_fixed=True)
+    real = StorageBucket.upload
+
+    def upload(self, path, *args, **kwargs):
+        if path.startswith("versions/"):
+            raise RuntimeError("storage is down")
+        return real(self, path, *args, **kwargs)
+
+    monkeypatch.setattr(StorageBucket, "upload", upload)
+
+    resp = share.publish()
+
+    assert resp.status_code == 503, resp.text
+    assert resp.json()["detail"]["code"] == "history_not_saved"
+    assert share.row()["storage_path"] == share.fixed
+    assert share.stored(share.fixed) == OLD
+    rows = share.seed.db.table("share_versions").select("id").eq("share_slug", share.slug).execute()
     assert rows.data == []
 
 

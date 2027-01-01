@@ -119,9 +119,8 @@ def test_restoring_an_encrypted_version_onto_a_plain_share_removes_the_plain_his
 
 def _plant_inside_transition(seed, slug, share_id):
     """The hook that plants a plain version row with its snapshot, an
-    orphan snapshot object and a plain revision row while the transition sits
-    inside step 3 (after its revision-row delete, before the share-row
-    update). Runs on its own thread; the caller's hook yields until it is
+    orphan snapshot object and a plain revision row while the transition is
+    right after its own revision-row delete, before the purge. Runs on its own thread; the caller's hook yields until it is
     done — a sync shim call from the loop's own thread would deadlock."""
     import threading
 
@@ -204,7 +203,7 @@ def test_a_failure_in_the_purges_revision_block_still_lets_the_other_blocks_run(
         resp = _encrypt_slug(client, slug, container, dek)
     monkeypatch.undo()
     assert resp.status_code == 200, resp.text
-    # only step 3's revision delete counted: block A's raised instead
+    # only step 4's revision delete counted: block A's raised instead
     assert revision_deletes["n"] == 1
     assert any(
         "revision rows of slug" in rec.getMessage() for rec in caplog.records
@@ -245,7 +244,7 @@ def test_a_failure_in_the_purges_object_removal_still_leaves_no_plain_version_ro
     failed_removes = {"n": 0}
 
     def remove_boom_once(self, paths):
-        # Only after the plant (so the transition's strict step-2 removal
+        # Only after the plant (so the transition's step-4 removal
         # passes): the first object removal touching versions/{slug}/ is
         # block B's — it fails once, C's removal afterwards goes through.
         if revision_deletes["n"] >= 1 and any(
@@ -329,7 +328,8 @@ def test_restoring_a_plain_version_onto_an_encrypted_row_keeps_the_dxe_snapshots
 
     row = row_of(seed, slug)
     assert row["enc_version"] is None
-    assert row["storage_path"] == f"shares/{slug}.html"
+    assert row["storage_path"].startswith(f"shares/{slug}/")
+    assert row["storage_path"].endswith(".html")
     # the encrypted snapshot survives with its row and its object (the
     # restore's own snapshot of the encrypted state is a third, encrypted one)
     versions = seed.db.table("share_versions").select("*").eq("share_slug", slug).execute().data
@@ -460,12 +460,17 @@ def test_an_encrypted_update_losing_a_turn_off_race_answers_409_and_leaves_nothi
     seed.adopt(slug)
     container, dek = make_container(canary=CANARY)
 
-    from app.internal import e2ee as e2ee_module
-    original_upload_container = e2ee_module._upload_container
+    from core.db import StorageBucket
+    original_upload = StorageBucket.upload
     raced = {"done": False}
 
-    async def upload_container_after_turnoff(path_, container_):
-        if not raced["done"]:
+    def upload_container_after_turnoff(self, path, file, file_options=None):
+        result = original_upload(self, path, file, file_options)
+        if (
+            path.startswith(f"shares/{slug}/")
+            and path.endswith(".dxe")
+            and not raced["done"]
+        ):
             raced["done"] = True
             # The turn-off runs to completion BEFORE this request's container
             # upload lands, so the loser's own cleanup is the only thing that
@@ -476,9 +481,9 @@ def test_an_encrypted_update_losing_a_turn_off_race_answers_409_and_leaves_nothi
                 headers=unique_ip(),
             )
             assert r.status_code == 200, r.text
-        await original_upload_container(path_, container_)
+        return result
 
-    monkeypatch.setattr(e2ee_module, "_upload_container", upload_container_after_turnoff)
+    monkeypatch.setattr(StorageBucket, "upload", upload_container_after_turnoff)
     lost = client.put(
         f"/api/encrypted/{slug}",
         files={"file": ("item.dxe", container, "application/octet-stream")},
@@ -491,13 +496,14 @@ def test_an_encrypted_update_losing_a_turn_off_race_answers_409_and_leaves_nothi
 
     row = row_of(seed, slug)
     assert row["enc_version"] is None
-    assert row["storage_path"] == f"shares/{slug}.html"
+    assert row["storage_path"].startswith(f"shares/{slug}/")
+    assert row["storage_path"].endswith(".html")
     read = client.get(f"/api/shares/{slug}/content", headers=unique_ip())
     assert read.status_code == 200, read.text
     assert "turned off" in read.json()["content"]
     # no .dxe object under the live keys in either bucket
     html = seed.db.storage.from_("html-files")
-    assert html.list(prefix=f"shares/{slug}") == [f"shares/{slug}.html"]
+    assert html.list(prefix=f"shares/{slug}") == [row["storage_path"]]
     assert seed.db.storage.from_("shares").list(prefix=f"shares/{slug}") == []
     # no version row of the loser; the turn-off's encrypted snapshot survives
     versions = seed.db.table("share_versions").select("*").eq("share_slug", slug).execute().data
@@ -532,7 +538,11 @@ def test_a_turn_off_landing_after_a_completed_encrypted_update_loses(client, see
 
     def upload_with_race(self, path, file, file_options=None):
         result = original_upload(self, path, file, file_options)
-        if path == f"shares/{slug}.html" and not raced["done"]:
+        if (
+            path.startswith(f"shares/{slug}/")
+            and path.endswith(".html")
+            and not raced["done"]
+        ):
             raced["done"] = True
             # The encrypted update runs to completion while the turn-off
             # sits between its read and its row write.

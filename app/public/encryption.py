@@ -16,10 +16,18 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from app.dependencies import User, get_client_ip, get_current_user, get_optional_user
+from app.internal.content_swap import (
+    finishes_once_started,
+    new_content_key,
+    remove_object,
+    write_then_switch,
+)
+from app.internal.plain_leftovers import forget, record_plain_past
 from app.public._share_auth import authorize_owner, require_share_visible
 from app.v1.document_helpers import (
     content_gone_410,
     content_is_gone,
+    content_moved,
     guard_content_not_gone,
     share_gone_now,
 )
@@ -42,7 +50,6 @@ from core.rate_limit import (
 )
 from core.db import db_error
 from core.supabase import get_admin_client
-from core.thumbnail import remove_thumbnail
 
 logger = logging.getLogger(__name__)
 
@@ -89,6 +96,10 @@ class EncryptResponse(BaseModel):
     encryption_salt: str
     share_url: str = Field(description="Share URL with encryption key in fragment")
     detail: str = "Share encrypted successfully"
+    cleanup_pending: bool = Field(
+        default=False,
+        description="The share is encrypted, but an older readable copy could not be removed from storage",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -177,12 +188,95 @@ async def get_encryption_info(
 # POST /shares/{slug}/encrypt — encrypt existing share with password
 # ---------------------------------------------------------------------------
 
+async def _switch_to_ciphertext(
+    client, slug: str, row: dict, bucket: str, key: str, ciphertext: bytes,
+    expected_updated_at, *,
+    encrypted: bool | None = None,
+    encryption_iv: str | None = None,
+    encryption_salt: str | None = None,
+    password_hash: str | None = None,
+    file_size: int | None = None,
+    storage_path: str | None = None,
+    clear_plain_content: bool = False,
+) -> None:
+    """Store `ciphertext` at `key` and point the row at it, or change nothing.
+
+    The update requires the row not gone, and its updated_at and storage_path
+    to still be what the handler read: the trigger stamps every update, so any
+    owner write in between, including one during this request's own upload,
+    matches nothing and answers 409. Of two writers exactly one wins, and each
+    only ever removes its own new object.
+    """
+    # Built here as a literal so the schema inventory can read the columns.
+    update_data: dict = {
+        "storage_path": storage_path,
+        "file_size": file_size,
+    }
+    if encryption_iv is not None:
+        update_data["encryption_iv"] = encryption_iv
+        update_data["encryption_salt"] = encryption_salt
+    if encrypted is not None:
+        update_data["encrypted"] = encrypted
+    if password_hash is not None:
+        update_data["password_hash"] = password_hash
+    if clear_plain_content:
+        update_data["content"] = None
+        update_data["content_html"] = None
+        update_data["content_text"] = None
+    cond = client.table("shares").update(update_data).eq("id", row["id"])
+    cond = guard_content_not_gone(cond)
+    cond = cond.eq("updated_at", expected_updated_at).eq("storage_path", row["storage_path"])
+    try:
+        switched = await write_then_switch(
+            slug=slug,
+            bucket=bucket,
+            key=key,
+            put=lambda: client.storage.from_(bucket).upload(
+                key,
+                ciphertext,
+                file_options={"content-type": "application/octet-stream", "upsert": "true"},
+            ),
+            switch=cond.execute,
+        )
+    except Exception as exc:
+        logger.error("Failed to store the encrypted content of slug=%s: %s", slug, db_error(exc))
+        raise HTTPException(status_code=500, detail="Failed to store encrypted content") from exc
+    if switched is None:
+        if await share_gone_now(client, slug):
+            await remove_object(bucket, row["storage_path"])
+            raise content_gone_410()
+        from app.public.versions import _share_state_conflict
+        raise _share_state_conflict()
+
+
+async def _remove_plain_past(client, slug: str, row: dict, bucket: str, record: str) -> bool:
+    """Remove what was readable before this write: the replaced object and its
+    thumbnail, the plain version snapshots and the revisions. False when some of
+    it is still stored; the caller then says so in its answer (NEX-65).
+
+    The page's uploaded images stay: the decrypted page still shows them.
+    """
+    from app.internal.e2ee import _purge_plain_history
+    removed = await _purge_plain_history(
+        client, slug, row["id"],
+        list(dict.fromkeys([row["storage_path"], f"shares/{slug}.html"])), bucket,
+    )
+    if removed:
+        removed = await forget(client, record)
+    if not removed:
+        logger.error(
+            "Share slug=%s is encrypted but a readable copy from before could not be removed", slug
+        )
+    return removed
+
+
 @router.post(
     "/shares/{slug}/encrypt",
     tags=["Encryption"],
     summary="Encrypt share with password",
     response_model=EncryptResponse,
 )
+@finishes_once_started
 async def encrypt_share(
     slug: str,
     body: EncryptShareRequest,
@@ -194,18 +288,19 @@ async def encrypt_share(
     1. Fetches the share's plaintext content from storage
     2. Derives AES-256 key from password via PBKDF2
     3. Encrypts content with AES-256-GCM
-    4. Overwrites the storage blob with encrypted content
-    5. Updates share metadata (encrypted, iv, salt)
-    6. Also sets the share as password-protected
+    4. Stores the ciphertext under a new key
+    5. Moves the row to it and saves the metadata (encrypted, iv, salt) in one
+       update, which also sets the share as password-protected
+    6. Removes the old plain object and the plain history copies. When that
+       fails the answer is still a success with `cleanup_pending` true
 
     Returns the share URL — caller should append the encryption key fragment.
 
     The row is read again right before the upload and the row write requires
-    the `updated_at` the handler read to be unchanged, so an owner write that
-    ran in between answers 409 `share_state_conflict`. What that 409 path
-    cannot undo: the object was already overwritten in place at the row's own
-    key, so a lost race leaves the winner's row pointing at this request's
-    ciphertext until the owner writes again.
+    the `updated_at` and `storage_path` the handler read to be unchanged, so an
+    owner write that ran in between answers 409 `share_state_conflict`. The
+    ciphertext has its own key until that update, so a request that fails or
+    loses the race changes nothing (NEX-65).
     """
     if user is None and not body.delete_token:
         raise HTTPException(status_code=401, detail="Authentication required")
@@ -264,6 +359,9 @@ async def encrypt_share(
         )
         plaintext = resp if isinstance(resp, bytes) else str(resp).encode("utf-8")
     except Exception as exc:
+        if await content_moved(client, row):
+            from app.public.versions import _share_state_conflict
+            raise _share_state_conflict() from exc
         logger.error("Failed to download content for encryption: %s", exc)
         raise HTTPException(status_code=500, detail="Failed to read share content") from exc
 
@@ -296,59 +394,25 @@ async def encrypt_share(
         len(result.ciphertext), replaced_bytes=len(plaintext),
     )
 
-    # Upload encrypted blob back to storage
-    try:
-        await asyncio.to_thread(
-            lambda: client.storage.from_(bucket).update(
-                storage_path,
-                result.ciphertext,
-                file_options={"content-type": "application/octet-stream", "upsert": "true"},
-            ),
-        )
-    except Exception as exc:
-        logger.error("Failed to upload encrypted content: %s", exc)
-        raise HTTPException(status_code=500, detail="Failed to store encrypted content") from exc
-
-    # Update share metadata
+    # The ciphertext goes to a key of its own and the row moves to it with one
+    # update, so the plain object is untouched until the row holds the iv and
+    # salt that open the new one (NEX-65).
     from core.security import hash_password
-    await remove_thumbnail(storage_path)
-    update_data = {
-        "encrypted": True,
-        "encryption_iv": result.iv,
-        "encryption_salt": result.salt,
-        "password_hash": hash_password(body.password),
-        "content_text": None,  # Clear searchable plaintext
-        "file_size": len(result.ciphertext),  # the row matches its object (PR 3)
-    }
-    # The write also requires the row not gone: the object write above races
-    # the retire like every other writer's (security review finding 2) — on a
-    # tombstone the update matches nothing and the ciphertext comes back down.
-    # And it requires the row's updated_at to still be the value the handler
-    # read: the trigger stamps every update, so any owner write that ran since
-    # — including one during this request's own upload — moves it, the update
-    # matches nothing and the answer is 409 share_state_conflict (the
-    # docstring records what that 409 path cannot undo).
-    cond = client.table("shares").update(update_data).eq("id", row["id"])
-    cond = guard_content_not_gone(cond)
-    cond = cond.eq("updated_at", expected_updated_at)
-    try:
-        updated = await asyncio.to_thread(cond.execute)
-    except Exception as exc:
-        logger.error("Failed to update share slug=%s: %s", slug, db_error(exc))
-        raise HTTPException(status_code=500, detail="Failed to update share") from exc
-    if not (updated.data or []):
-        if await share_gone_now(client, slug):
-            try:
-                await asyncio.to_thread(
-                    lambda: client.storage.from_(bucket).remove([storage_path])
-                )
-            except Exception:
-                logger.warning(
-                    "Failed to remove the raced object of slug=%s", slug, exc_info=True
-                )
-            raise content_gone_410()
-        from app.public.versions import _share_state_conflict
-        raise _share_state_conflict()
+    key = new_content_key(slug, storage_path)
+    record = await record_plain_past(
+        client, row, [row["storage_path"], f"shares/{slug}.html"]
+    )
+    await _switch_to_ciphertext(
+        client, slug, row, bucket, key, result.ciphertext, expected_updated_at,
+        encrypted=True,
+        encryption_iv=result.iv,
+        encryption_salt=result.salt,
+        password_hash=hash_password(body.password),
+        file_size=len(result.ciphertext),
+        storage_path=key,
+        clear_plain_content=True,
+    )
+    cleanup_pending = not await _remove_plain_past(client, slug, row, bucket, record)
 
     # Build share URL
     from core.config import settings
@@ -361,6 +425,7 @@ async def encrypt_share(
         encryption_iv=result.iv,
         encryption_salt=result.salt,
         share_url=share_url,
+        cleanup_pending=cleanup_pending,
     )
 
 
@@ -374,6 +439,7 @@ async def encrypt_share(
     summary="Re-encrypt share with new password",
     response_model=EncryptResponse,
 )
+@finishes_once_started
 async def reencrypt_share(
     slug: str,
     request: Request,
@@ -387,11 +453,10 @@ async def reencrypt_share(
     Auth: share owner OR delete_token.
 
     The row is read again right before the upload and the row write requires
-    the `updated_at` the handler read to be unchanged, so an owner write that
-    ran in between answers 409 `share_state_conflict`. What that 409 path
-    cannot undo: the object was already overwritten in place at the row's own
-    key, so a lost race leaves the winner's row pointing at this request's
-    ciphertext until the owner writes again.
+    the `updated_at` and `storage_path` the handler read to be unchanged, so an
+    owner write that ran in between answers 409 `share_state_conflict`. The
+    ciphertext has its own key until that update, so a request that fails or
+    loses the race changes nothing (NEX-65).
     """
     if user is None and not body.delete_token:
         raise HTTPException(status_code=401, detail="Authentication required")
@@ -456,6 +521,9 @@ async def reencrypt_share(
         )
         ciphertext = resp if isinstance(resp, bytes) else str(resp).encode("utf-8")
     except Exception as exc:
+        if await content_moved(client, row):
+            from app.public.versions import _share_state_conflict
+            raise _share_state_conflict() from exc
         logger.error("Failed to download encrypted content: %s", exc)
         raise HTTPException(status_code=500, detail="Failed to read encrypted content") from exc
 
@@ -500,57 +568,22 @@ async def reencrypt_share(
         len(result.ciphertext), replaced_bytes=len(ciphertext),
     )
 
-    # Upload re-encrypted blob
-    try:
-        await asyncio.to_thread(
-            lambda: client.storage.from_(bucket).update(
-                storage_path,
-                result.ciphertext,
-                file_options={"content-type": "application/octet-stream", "upsert": "true"},
-            ),
-        )
-    except Exception as exc:
-        logger.error("Failed to upload re-encrypted content: %s", exc)
-        raise HTTPException(status_code=500, detail="Failed to store re-encrypted content") from exc
-
-    # Update metadata
+    # As in encrypt_share: a new key, then one update. The old ciphertext and
+    # the iv and salt that open it stay together until that update.
     from core.security import hash_password
-    await remove_thumbnail(storage_path)
-    update_data = {
-        "encryption_iv": result.iv,
-        "encryption_salt": result.salt,
-        "password_hash": hash_password(body.new_password),
-        "file_size": len(result.ciphertext),  # the row matches its object (PR 3)
-    }
-    # The write also requires the row not gone: the object write above races
-    # the retire like every other writer's (security review finding 2) — on a
-    # tombstone the update matches nothing and the ciphertext comes back down.
-    # And it requires the row's updated_at to still be the value the handler
-    # read: any owner write that ran since — including one during this
-    # request's own upload — moves it, the update matches nothing and the
-    # answer is 409 share_state_conflict (the docstring records what that 409
-    # path cannot undo).
-    cond = client.table("shares").update(update_data).eq("id", row["id"])
-    cond = guard_content_not_gone(cond)
-    cond = cond.eq("updated_at", expected_updated_at)
-    try:
-        updated = await asyncio.to_thread(cond.execute)
-    except Exception as exc:
-        logger.error("Failed to update share slug=%s: %s", slug, db_error(exc))
-        raise HTTPException(status_code=500, detail="Failed to update share") from exc
-    if not (updated.data or []):
-        if await share_gone_now(client, slug):
-            try:
-                await asyncio.to_thread(
-                    lambda: client.storage.from_(bucket).remove([storage_path])
-                )
-            except Exception:
-                logger.warning(
-                    "Failed to remove the raced object of slug=%s", slug, exc_info=True
-                )
-            raise content_gone_410()
-        from app.public.versions import _share_state_conflict
-        raise _share_state_conflict()
+    key = new_content_key(slug, storage_path)
+    record = await record_plain_past(
+        client, row, [row["storage_path"], f"shares/{slug}.html"]
+    )
+    await _switch_to_ciphertext(
+        client, slug, row, bucket, key, result.ciphertext, expected_updated_at,
+        encryption_iv=result.iv,
+        encryption_salt=result.salt,
+        password_hash=hash_password(body.new_password),
+        file_size=len(result.ciphertext),
+        storage_path=key,
+    )
+    cleanup_pending = not await _remove_plain_past(client, slug, row, bucket, record)
 
     from core.config import settings
     share_url = f"{settings.frontend_url}/s/{slug}"
@@ -562,4 +595,5 @@ async def reencrypt_share(
         encryption_iv=result.iv,
         encryption_salt=result.salt,
         share_url=share_url,
+        cleanup_pending=cleanup_pending,
     )

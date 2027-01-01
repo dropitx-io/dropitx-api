@@ -1,10 +1,9 @@
 """PR 3c — the leftovers of Stage 1, each with its real scenario.
 
-A   the plain → encrypted transition keeps no page image: the first collect
-    is retired right after the plain objects go (whatever step 2's outcome),
-    a second collect runs before the row write, a failed page read fails the
-    request before anything is removed, the other-shares scan is paged and
-    bounded instead of capped at 100;
+A   the plain → encrypted transition keeps no page image: they are retired
+    after the row write, a second collect runs after the plain objects go, a
+    failed page read fails the request before anything is removed, the
+    other-shares scan is paged and bounded instead of capped at 100;
 B   a page that goes away (burn, one-time download, delete, expiry, the
     expiry loop) takes its images with it;
 C   writers that cannot serve a share refuse it before storing anything:
@@ -63,17 +62,25 @@ def create_api_document(client, seed, owner, content: str) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# A1: a failed step 3 leaves no image behind; the retry completes the work
+# A1: a failed history delete after the switch answers cleanup_pending
 # ---------------------------------------------------------------------------
 
-def test_a1_failed_step3_leaves_no_image_and_the_retry_completes(client, seed, monkeypatch):
-    """Mutations: the retire after step 2 dropped from the transition → fails
-    (the image stays after the failed attempt); the same retire on the
-    failed-step-2 path is A2's."""
+def test_a1_failed_history_delete_is_pending_and_leaves_no_image(client, seed, monkeypatch):
+    """NEX-65: the share is encrypted before anything plain goes, so this
+    failure no longer fails the request; the answer says the cleanup is not
+    complete."""
     owner = seed.user()
     img = upload_image(client, seed, owner)
     content = img_reference(img["url"])
     slug = publish_page(client, seed, owner, content)
+    # a plain history row, so there is a history delete to race; no object,
+    # so the account stays what the test states below
+    seed.db.table("share_versions").insert({
+        "share_slug": slug,
+        "content_text": None,
+        "storage_path": None,
+        "version_num": 1,
+    }).execute()
 
     original_delete = QueryBuilder.delete
 
@@ -86,33 +93,26 @@ def test_a1_failed_step3_leaves_no_image_and_the_retry_completes(client, seed, m
     container, dek = make_container(canary=f"{PAGE_CANARY}-a1")
     first = _encrypt_slug(client, slug, container, dek)
     monkeypatch.undo()
-    assert first.status_code == 500, first.text
-    assert first.json()["detail"] == "Failed to switch the share to encrypted; retry the request"
+    assert first.status_code == 200, first.text
+    assert first.json()["cleanup_pending"] is True
+    row = row_of(seed, slug)
+    assert row["enc_version"] == 1
+    assert object_bytes(html_files(seed), row["storage_path"]) == container
 
-    # the image is already gone, object and row
+    # the image is gone, object and row
     assert object_bytes(html_files(seed), img["key"]) is None
     rows = seed.db.table("image_uploads").select("id").eq("storage_path", img["key"]).execute().data
     assert rows == []
-    # the row is still plain and counted alone: the hand sum is the page only
-    row = row_of(seed, slug)
-    assert row["enc_version"] is None
-    assert used_of(seed.db, owner.id) == len(content.encode("utf-8")), used_of(seed.db, owner.id)
-
-    retry = _encrypt_slug(client, slug, container, dek)
-    assert retry.status_code == 200, retry.text
-    row = row_of(seed, slug)
-    assert row["enc_version"] == 1
-    assert object_bytes(html_files(seed), img["key"]) is None
-    assert used_of(seed.db, owner.id) == len(container)
+    assert used_of(seed.db, owner.id) == len(container), used_of(seed.db, owner.id)
 
 
 # ---------------------------------------------------------------------------
-# A2: a failed step 2 in its second bucket retires the image too
+# A2: a failed removal in the second bucket answers cleanup_pending
 # ---------------------------------------------------------------------------
 
-def test_a2_failed_step2_second_bucket_still_retires_the_image(client, seed, monkeypatch):
-    """Mutation: the retire on the failed-step-2 path dropped → fails (the
-    image stays after the 500)."""
+def test_a2_failed_removal_in_the_second_bucket_is_pending(client, seed, monkeypatch):
+    """NEX-65: the share is encrypted when the plain objects go, so a failed
+    removal is answered as cleanup_pending and the images still go."""
     owner = seed.user()
     img = upload_image(client, seed, owner)
     content = img_reference(img["url"])
@@ -123,12 +123,12 @@ def test_a2_failed_step2_second_bucket_still_retires_the_image(client, seed, mon
 
     def remove_boom_for_html_sweep(self, paths):
         # The sweep of the shares bucket succeeds; the html-files sweep (the
-        # second bucket) raises. Plain keys and thumbnails only: the container
-        # drop (.dxe) and the image retire (public/uploads) pass through, so
-        # both run for real on this path.
+        # second bucket) raises. Plain keys only: the thumbnail removal
+        # happened before the switch, the container drop (.dxe) and the image
+        # retire (public/uploads) pass through, so both run for real here.
         if (
             self._bucket == "html-files"
-            and not any(p.startswith("public/uploads/") for p in paths)
+            and not any(p.startswith("public/") for p in paths)
             and not any(p.endswith(".dxe") for p in paths)
         ):
             raise RuntimeError("sweep failed in the second bucket")
@@ -139,20 +139,15 @@ def test_a2_failed_step2_second_bucket_still_retires_the_image(client, seed, mon
     first = _encrypt_slug(client, slug, container, dek)
     monkeypatch.undo()
 
-    assert first.status_code == 500, first.text
-    assert first.json()["detail"] == "Failed to retire plain content"
-    # the image is gone although step 2 failed
+    assert first.status_code == 200, first.text
+    assert first.json()["cleanup_pending"] is True
+    # the image is gone although the removal failed
     assert object_bytes(html_files(seed), img["key"]) is None
     rows = seed.db.table("image_uploads").select("id").eq("storage_path", img["key"]).execute().data
     assert rows == []
     share = row_of(seed, slug)
-    assert share["enc_version"] is None  # the row is untouched
-    # the container this attempt uploaded was dropped
-    assert html_files(seed).list(prefix=f"shares/{slug}/") == []
-
-    retry = _encrypt_slug(client, slug, container, dek)
-    assert retry.status_code == 200, retry.text
-    assert row_of(seed, slug)["enc_version"] == 1
+    assert share["enc_version"] == 1
+    assert object_bytes(html_files(seed), share["storage_path"]) == container
 
 
 # ---------------------------------------------------------------------------
@@ -723,14 +718,16 @@ def test_c3_encrypt_row_changed_during_the_upload_answers_409(client, seed, monk
     owner = seed.user()
     share = seed.share(owner, body="<p>page</p>", content="<p>page</p>", content_text="page")
     row = row_of(seed, share["slug"])
-    original_update = StorageBucket.update
+    original_upload = StorageBucket.upload
 
     def update_and_touch(self, path, file, file_options=None):
-        result = original_update(self, path, file, file_options)
+        if not path.startswith(f"shares/{share['slug']}/"):
+            return original_upload(self, path, file, file_options)
+        result = original_upload(self, path, file, file_options)
         _touch_row(seed, share)
         return result
 
-    monkeypatch.setattr(StorageBucket, "update", update_and_touch)
+    monkeypatch.setattr(StorageBucket, "upload", update_and_touch)
     resp = client.post(
         f"/api/shares/{share['slug']}/encrypt",
         json={"password": "pw-" + CANARY, "delete_token": share["delete_token"]},
@@ -789,14 +786,16 @@ def test_c3_reencrypt_row_changed_before_the_reread_refuses(client, seed, monkey
 def test_c3_reencrypt_row_changed_during_the_upload_answers_409(client, seed, monkeypatch):
     owner = seed.user()
     share = _plain_password_share(client, seed, owner)
-    original_update = StorageBucket.update
+    original_upload = StorageBucket.upload
 
     def update_and_touch(self, path, file, file_options=None):
-        result = original_update(self, path, file, file_options)
+        if not path.startswith(f"shares/{share['slug']}/"):
+            return original_upload(self, path, file, file_options)
+        result = original_upload(self, path, file, file_options)
         _touch_row(seed, share)
         return result
 
-    monkeypatch.setattr(StorageBucket, "update", update_and_touch)
+    monkeypatch.setattr(StorageBucket, "upload", update_and_touch)
     resp = client.post(
         f"/api/shares/{share['slug']}/reencrypt",
         json={
@@ -1447,7 +1446,7 @@ def test_r5_a_missing_object_is_one_warning_without_a_traceback(
     owner = seed.user()
     slug = publish_page(client, seed, owner, "<p>plain v1</p>")
     # a second plain publish: the page's object and one snapshot exist, and
-    # step 2 of the transition removes both
+    # the transition removes both
     assert client.put(
         f"/api/publish/{slug}",
         json={"content": "<p>plain v2</p>"},

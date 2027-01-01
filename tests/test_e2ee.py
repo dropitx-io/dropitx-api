@@ -864,7 +864,9 @@ def test_turning_encryption_off_and_reencrypting_keeps_the_page_readable(client,
     assert off.status_code == 200, off.text
     row = row_of(seed, slug)
     assert row["enc_version"] is None
-    assert row["storage_path"] == f"shares/{slug}.html"
+    # the plain page sits at a fresh key of its own (NEX-65)
+    assert row["storage_path"].startswith(f"shares/{slug}/")
+    assert row["storage_path"].endswith(".html")
     assert row["mime_type"] == "text/html"
 
     read = client.get(f"/api/shares/{slug}/content", headers=unique_ip())
@@ -926,7 +928,8 @@ def test_restoring_a_plain_version_onto_an_encrypted_row_gives_the_plain_identit
 
     row = row_of(seed, slug)
     assert row["enc_version"] is None
-    assert row["storage_path"] == f"shares/{slug}.html"
+    assert row["storage_path"].startswith(f"shares/{slug}/")
+    assert row["storage_path"].endswith(".html")
     assert row["mime_type"] == "text/html"
     assert row["filename"] == f"{slug}.html"
     assert row["content_text"] == "restored plain"
@@ -1026,7 +1029,8 @@ def test_restoring_an_encrypted_version_after_a_turn_off_serves_the_container(cl
     ).status_code == 200
     row = row_of(seed, slug)
     assert row["enc_version"] is None
-    assert row["storage_path"] == f"shares/{slug}.html"
+    assert row["storage_path"].startswith(f"shares/{slug}/")
+    assert row["storage_path"].endswith(".html")
     # the turn-off saved the encrypted state as version 1
     versions = seed.db.table("share_versions").select("*").eq("share_slug", slug).execute().data
     assert [v["version_num"] for v in versions] == [1]
@@ -1110,13 +1114,14 @@ def test_restoring_a_plain_version_onto_an_encrypted_row_removes_the_container(c
 
     row = row_of(seed, slug)
     assert row["enc_version"] is None
-    assert row["storage_path"] == f"shares/{slug}.html"
+    assert row["storage_path"].startswith(f"shares/{slug}/")
+    assert row["storage_path"].endswith(".html")
     assert row["mime_type"] == "text/html"
     assert row["filename"] == f"{slug}.html"
     read = client.get(f"/api/shares/{slug}/content", headers=unique_ip())
     assert read.status_code == 200, read.text
     # the container is gone from every bucket
-    assert html.list(prefix=f"shares/{slug}") == [f"shares/{slug}.html"]
+    assert html.list(prefix=f"shares/{slug}") == [row["storage_path"]]
     assert seed.db.storage.from_("shares").list(prefix=f"shares/{slug}") == []
 
 
@@ -1136,7 +1141,7 @@ def test_an_update_losing_the_encryption_race_answers_409_and_leaves_nothing(cli
 
     def upload_with_race(self, path, file, file_options=None):
         result = original_upload(self, path, file, file_options)
-        if path == f"shares/{slug}.html" and not raced["done"]:
+        if path.startswith(f"shares/{slug}/") and path.endswith(".html") and not raced["done"]:
             raced["done"] = True
             # The encryption transition runs to completion right now; only
             # after its last sweep does this request's plain upload land.
@@ -1188,7 +1193,7 @@ def test_a_restore_losing_the_encryption_race_answers_409_and_leaves_nothing(cli
 
     def upload_with_race(self, path, file, file_options=None):
         result = original_upload(self, path, file, file_options)
-        if path == f"shares/{slug}.html" and not raced["done"]:
+        if path.startswith(f"shares/{slug}/") and path.endswith(".html") and not raced["done"]:
             raced["done"] = True
             r = _encrypt_slug(client, slug, container, dek)
             assert r.status_code == 200, r.text
@@ -1227,7 +1232,7 @@ def test_a_turn_off_losing_a_turn_off_race_answers_409_and_keeps_the_first_snaps
 
     def upload_with_race(self, path, file, file_options=None):
         result = original_upload(self, path, file, file_options)
-        if path == f"shares/{slug}.html" and not raced["done"]:
+        if path.startswith(f"shares/{slug}/") and path.endswith(".html") and not raced["done"]:
             raced["done"] = True
             # The first turn-off completes while the second request sits
             # between its own snapshot and its upload.
@@ -1289,9 +1294,9 @@ def test_a_custom_slug_needs_at_least_one_letter_or_digit(client, seed):
         seed.adopt(resp.json()["slug"])
 
 
-def test_a_failed_row_phase_answers_json_and_the_row_stays_plain(client, seed, monkeypatch):
-    """T8: a failure in the row phase answers the retryable JSON detail, keeps
-    the row plain, and a retry completes the work."""
+def test_a_failed_history_delete_after_the_switch_is_pending(client, seed, monkeypatch):
+    """T8, NEX-65: the version and revision rows go after the switch; when that
+    fails the share is encrypted and the answer says the cleanup is pending."""
     owner = seed.user()
     act_as(owner)
     published = client.post(
@@ -1311,15 +1316,10 @@ def test_a_failed_row_phase_answers_json_and_the_row_stays_plain(client, seed, m
     monkeypatch.setattr(QueryBuilder, "delete", delete_boom)
     resp = _encrypt_slug(client, slug, container, dek)
     monkeypatch.undo()
-    assert resp.status_code == 500
-    assert resp.json()["detail"] == "Failed to switch the share to encrypted; retry the request"
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["cleanup_pending"] is True
     row = row_of(seed, slug)
-    assert row["enc_version"] is None
-    assert row["content_text"] is not None
-    assert CANARY in row["content_text"]
-
-    retry = _encrypt_slug(client, slug, container, dek)
-    assert retry.status_code == 200, retry.text
+    assert row["enc_version"] == 1
     content = client.get(f"/api/shares/{slug}/content", headers=unique_ip()).json()
     assert base64.b64decode(content["content"]) == container
     assert CANARY not in row_json(seed, slug)
@@ -1341,7 +1341,7 @@ def test_an_update_upload_landing_after_the_transition_is_removed(client, seed, 
     raced = {"done": False}
 
     def upload_transition_first(self, path, file, file_options=None):
-        if path == f"shares/{slug}.html" and not raced["done"]:
+        if path.startswith(f"shares/{slug}/") and path.endswith(".html") and not raced["done"]:
             raced["done"] = True
             # The transition runs to completion BEFORE this request's plain
             # upload: every sweep has already run when the object lands.
@@ -1393,7 +1393,7 @@ def test_a_restore_upload_landing_after_the_transition_is_removed(client, seed, 
     raced = {"done": False}
 
     def upload_transition_first(self, path, file, file_options=None):
-        if path == f"shares/{slug}.html" and not raced["done"]:
+        if path.startswith(f"shares/{slug}/") and path.endswith(".html") and not raced["done"]:
             raced["done"] = True
             r = _encrypt_slug(client, slug, container, dek)
             assert r.status_code == 200, r.text
@@ -1420,7 +1420,7 @@ def test_a_restore_upload_landing_after_the_transition_is_removed(client, seed, 
 
 
 def test_a_plain_write_racing_inside_the_transition_is_swept(client, seed, monkeypatch):
-    """A plain writer can race inside step 3: its plain version row and
+    """A plain writer can race inside step 4: its plain version row and
     snapshot object, an orphan snapshot object, and a v1 revision row all
     survive the sweeps — step 5 takes them down."""
     owner = seed.user()

@@ -19,6 +19,7 @@ from pydantic import BaseModel
 from app.public.shares import _check_download_limit, _fetch_share
 from app.dependencies import User, get_client_ip, get_optional_user
 from app.internal.stored_file import CHUNK
+from app.v1.document_helpers import ContentMoved, content_moved, rereads_moved_content
 from core.db import StorageBucket, public_object_url
 from core.rate_limit import check_public_read_rate_limit, rate_limit_exceeded
 from core.share_urls import share_page_url
@@ -315,6 +316,12 @@ async def get_share_preview(
     if not rate.success:
         raise rate_limit_exceeded(rate)
 
+    return await _preview(slug, max_lines, user)
+
+
+@rereads_moved_content
+async def _preview(slug: str, max_lines: int, user: User | None):
+    """The preview from one read of the row and its object."""
     row = await _fetch_share(slug, viewer=user, enforce_private=True)
 
     # Encrypted rows are left out of preview entirely: the container holds no
@@ -376,6 +383,8 @@ async def get_share_preview(
                 lines_shown = min(max_lines, lines_total)
 
         except Exception as exc:
+            if await content_moved(client, row):
+                raise ContentMoved() from exc
             logger.warning("Failed to fetch text content for preview %s: %s", slug, exc)
             # Don't fail — just return without content
             content = None

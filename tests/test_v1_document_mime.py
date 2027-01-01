@@ -83,6 +83,6 @@ def test_restoring_a_revision_with_another_filename_restores_its_media_type(clie
     resp = client.post(f"/api/v1/documents/{row['slug']}/revisions/1/restore")
 
     assert resp.status_code == 200, resp.text
-    stored = seed.db.table("shares").select("filename, mime_type").eq("id", row["id"]).execute().data[0]
+    stored = seed.db.table("shares").select("filename, mime_type, storage_path").eq("id", row["id"]).execute().data[0]
     assert (stored["filename"], stored["mime_type"]) == ("notes.md", "text/markdown")
-    assert _object_type(seed, stored | {"storage_path": row["storage_path"]}) == "text/markdown; charset=utf-8"
+    assert _object_type(seed, stored) == "text/markdown; charset=utf-8"

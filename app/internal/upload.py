@@ -37,8 +37,9 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(route_class=UploadRoute)
 
-# Allowed MIME types and their extensions (A2: expanded for general file support)
-_ALLOWED_TYPES: dict[str, str] = {
+# Allowed MIME types and their extensions (A2: expanded for general file
+# support; public: the delete sweep enumerates the fixed-key names from it).
+ALLOWED_TYPES: dict[str, str] = {
     # Text / markup
     "text/html": "html",
     "text/htm": "html",
@@ -81,8 +82,9 @@ _ALLOWED_TYPES: dict[str, str] = {
     "application/x-tar": "tar",
 }
 
-# Extension-to-content_type mapping for fallback detection
-_EXT_MAP: dict[str, str] = {
+# Extension-to-content_type mapping for fallback detection (public: the
+# delete sweep enumerates the fixed-key names from it).
+EXT_MAP: dict[str, str] = {
     ".html": "text/html",
     ".htm": "text/html",
     ".md": "text/markdown",
@@ -121,7 +123,7 @@ _EXT_MAP: dict[str, str] = {
 }
 
 # Text-like MIME types that get text extraction for search indexing
-_TEXT_TYPES: set[str] = {"text/html", "text/htm", "text/markdown", "text/plain"}
+TEXT_TYPES: set[str] = {"text/html", "text/htm", "text/markdown", "text/plain"}
 
 _MAX_SIZE_TEXT = 50 * 1024 * 1024    # 50 MB for text files
 _MAX_SIZE_BINARY = 500 * 1024 * 1024  # 500 MB for binary files
@@ -241,7 +243,7 @@ async def upload(
 
     # Validate size. The file stays where the parser spooled it.
     size = file_size(file.file)
-    is_binary = content_type not in _TEXT_TYPES
+    is_binary = content_type not in TEXT_TYPES
     max_size = _MAX_SIZE_BINARY if is_binary else _MAX_SIZE_TEXT
     if size > max_size:
         raise HTTPException(
@@ -264,7 +266,7 @@ async def upload(
 
     # Generate identifiers
     slug = generate_slug()
-    ext = _ALLOWED_TYPES[content_type]
+    ext = ALLOWED_TYPES[content_type]
     storage_path = f"shares/{slug}.{ext}"
     delete_token = generate_delete_token()
 
@@ -306,7 +308,7 @@ async def upload(
 
     # Extract plain text for search (only for text-based files, skip if encrypted)
     plain_text = ""
-    if not encrypted and content_type in _TEXT_TYPES:
+    if not encrypted and content_type in TEXT_TYPES:
         content_str = text_head(file)
         if content_type in ("text/html", "text/htm"):
             plain_text = extract_text_from_html(content_str)
@@ -435,7 +437,7 @@ async def upload_batch(
             )
 
         size = file_size(file.file)
-        is_binary = content_type not in _TEXT_TYPES
+        is_binary = content_type not in TEXT_TYPES
         max_size = _MAX_SIZE_BINARY if is_binary else _MAX_SIZE_TEXT
         if size > max_size:
             raise HTTPException(
@@ -485,7 +487,7 @@ async def upload_batch(
     # Pass 2: upload one file at a time.
     for file, content_type, size in prepared:
         slug = generate_slug()
-        ext = _ALLOWED_TYPES[content_type]
+        ext = ALLOWED_TYPES[content_type]
         storage_path = f"shares/{slug}.{ext}"
         delete_token = generate_delete_token()
 
@@ -511,7 +513,7 @@ async def upload_batch(
 
         # Extract text (only for text-based files)
         plain_text = None
-        if content_type in _TEXT_TYPES:
+        if content_type in TEXT_TYPES:
             content_str = text_head(file)
             if content_type in ("text/html", "text/htm"):
                 plain_text = extract_text_from_html(content_str)
@@ -580,13 +582,13 @@ def _resolve_content_type(file: UploadFile) -> str | None:
     """Determine valid content type from UploadFile metadata."""
     # Check content_type first
     ct = (file.content_type or "").lower().split(";")[0].strip()
-    if ct in _ALLOWED_TYPES:
+    if ct in ALLOWED_TYPES:
         return ct
 
     # Fallback: check filename extension
     if file.filename:
         fname = file.filename.lower()
-        for ext, mapped_ct in _EXT_MAP.items():
+        for ext, mapped_ct in EXT_MAP.items():
             if fname.endswith(ext):
                 return mapped_ct
 

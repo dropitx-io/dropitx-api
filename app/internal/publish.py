@@ -14,9 +14,22 @@ from pydantic import BaseModel, Field, field_validator
 
 from app.dependencies import User, get_client_ip, get_current_user
 from app.internal.cancelled_upload import insert_with_cancel_rollback, upload_with_cancel_rollback
-from app.internal.upload import _TEXT_TYPES
+from app.internal.upload import TEXT_TYPES
+from app.internal.content_swap import (
+    finishes_once_started,
+    new_content_key,
+    remove_object,
+    retire_object,
+    write_then_switch,
+)
 from app.internal.upload_body import DOCUMENT_BODY, UploadRoute, bounded_body, call_dependency
-from app.v1.document_helpers import content_gone_410, content_is_gone, guard_content_not_gone, share_gone_now
+from app.v1.document_helpers import (
+    bucket_for,
+    content_gone_410,
+    content_is_gone,
+    guard_content_not_gone,
+    share_gone_now,
+)
 from core.extract_text import extract_text_from_html, extract_text_from_markdown
 from core.language_detect import detect_language
 from core.nanoid import generate_delete_token, generate_slug
@@ -329,6 +342,7 @@ class UpdatePublishRequest(BaseModel):
 
 @router.put("/publish/{slug}", response_model=PublishResponse, tags=["Publish"])
 @bounded_body(_PUBLISH_BODY)
+@finishes_once_started
 async def update_publish(
     slug: str,
     body: UpdatePublishRequest,
@@ -439,14 +453,14 @@ async def update_publish(
     # that text stored under its binary content type, so readers would get a
     # broken file. Refused before the history copy and before anything is
     # stored, with the same shape as the refusals above. The list is what the
-    # upload routes store as text (app/internal/upload.py _TEXT_TYPES).
+    # upload routes store as text (app/internal/upload.py TEXT_TYPES).
     # Encrypted rows are exempt: turning encryption off writes the editor page
-    # to the fixed key and moves the row to text/html, as before this change.
+    # to a key of its own and moves the row to text/html, as before this change.
     if not was_encrypted:
         row_mime = (existing.get("mime_type") or "").split(";")[0].strip().lower()
         # An empty or unknown mime_type is treated as text: uploads always set
         # one, and a legacy row without one must stay updatable here.
-        if row_mime and row_mime not in _TEXT_TYPES:
+        if row_mime and row_mime not in TEXT_TYPES:
             raise HTTPException(
                 status_code=409,
                 detail={
@@ -465,43 +479,17 @@ async def update_publish(
         enc_version=existing.get("enc_version"),
         dek_wrapped_owner=existing.get("dek_wrapped_owner"),
         file_size=existing.get("file_size"),
+        bucket=bucket_for(existing),
     )
 
-    # Upload new content; the share keeps the content type it was published with.
-    # A plain text share is rewritten at the key its row names, whatever that key is:
-    # readers follow the row, so a write to any other key would answer success
-    # and keep showing the old text. Turning encryption off writes the share's
-    # plain key and moves the row to it below.
-    fixed_path = f"shares/{slug}.html"
-    storage_path = fixed_path if was_encrypted else (expected_path or fixed_path)
-    # Writing in place over any other key replaces the only copy, so it needs
-    # the history copy saved first.
-    if storage_path != fixed_path and not (saved_version_row or {}).get("storage_path"):
-        from app.public.versions import _discard_saved_version
-        await _discard_saved_version(client, saved_version_row)
-        logger.error("No history copy for slug=%s; update refused", slug)
-        raise HTTPException(status_code=500, detail="Failed to update share")
+    # The new content goes to a key of its own; the share keeps the content type
+    # it was published with (NEX-65).
+    bucket = bucket_for(existing)
+    storage_path = new_content_key(slug, expected_path, ext=".html" if was_encrypted else None)
     mime_type = existing.get("mime_type") or "text/html"
     if was_encrypted:
         # Plain again: the content type is the editor's, not the container's.
         mime_type = "text/html"
-    try:
-        await asyncio.to_thread(
-            lambda: client.storage.from_("html-files").upload(
-                storage_path,
-                body.content.encode("utf-8"),
-                file_options={"content-type": f"{mime_type}; charset=utf-8", "upsert": "true"},
-            ),
-        )
-    except Exception as exc:
-        logger.error("Storage upload failed for update slug=%s: %s", slug, exc)
-        raise HTTPException(status_code=500, detail="Failed to upload content") from exc
-
-    # A public thumbnail may exist only for an unprotected, unlimited share.
-    if body.encrypted or body.max_downloads is not None:
-        from core.thumbnail import remove_thumbnail
-        await remove_thumbnail(storage_path)
-
     # Build update data. No text extraction for any encrypted row (design §4).
     plain_text = None if body.encrypted else _plain_text(body.content, mime_type)
     update_data: dict = {
@@ -510,6 +498,7 @@ async def update_publish(
         "encrypted": body.encrypted,
         "encryption_iv": body.encryption_iv,
         "encryption_salt": body.encryption_salt,
+        "storage_path": storage_path,
     }
     if was_encrypted:
         # Turning encryption off on purpose: the row becomes a plain row again.
@@ -517,11 +506,6 @@ async def update_publish(
         update_data["dek_wrapped_owner"] = None
         update_data["mime_type"] = mime_type
         update_data["filename"] = f"{slug}.html"
-        # Point the row at the plain object written above; the container it
-        # pointed at is removed below (security review S1: a stale .dxe
-        # storage_path left the page unreadable and made a later re-encrypt
-        # remove the wrong object).
-        update_data["storage_path"] = storage_path
     if body.title is not None:
         update_data["title"] = body.title
     if body.is_private is not None:
@@ -556,58 +540,49 @@ async def update_publish(
     else:
         cond = cond.eq("storage_path", expected_path)
     cond = guard_content_not_gone(cond)
+    from app.public.versions import _discard_saved_version, _share_state_conflict
     try:
-        updated = await asyncio.to_thread(cond.execute)
-    except Exception as exc:
-        logger.error("DB update failed for slug=%s: %s", slug, db_error(exc))
-        # A database error after the plain upload must not leave the plain
-        # object at its fixed key beside a still-encrypted row (the row
-        # names a container key, so the re-read finds a different key and
-        # the object comes down); a plain row names this very key, so its
-        # object stays. A failed re-read or removal is a warning.
-        from app.public.versions import _remove_upload_if_unreferenced
-        await _remove_upload_if_unreferenced(client, slug, storage_path)
-        raise HTTPException(status_code=500, detail="Failed to update share") from exc
-
-    if not (updated.data or []):
-        from app.public.versions import (
-            _discard_saved_version,
-            _remove_upload_if_unreferenced,
-            _share_state_conflict,
+        switched = await write_then_switch(
+            slug=slug,
+            bucket=bucket,
+            key=storage_path,
+            put=lambda: client.storage.from_(bucket).upload(
+                storage_path,
+                body.content.encode("utf-8"),
+                file_options={"content-type": f"{mime_type}; charset=utf-8", "upsert": "true"},
+            ),
+            switch=cond.execute,
         )
+    except TimeoutError as exc:
+        # The update may still commit, so the snapshot stays with it.
+        raise HTTPException(status_code=500, detail="Failed to update share") from exc
+    except Exception as exc:
+        # The row still names its old object and nothing of this request stays
+        # stored (NEX-65): the history copy of the failed write goes with it.
+        logger.error("Update of slug=%s failed: %s", slug, db_error(exc))
+        await _discard_saved_version(client, saved_version_row)
+        detail = (
+            "Failed to upload content" if getattr(exc, "content_not_stored", False)
+            else "Failed to update share"
+        )
+        raise HTTPException(status_code=500, detail=detail) from exc
+
+    if switched is None:
+        # Lost the race: the snapshot row must not outlive it (this request's
+        # object is already gone). A gone row is a tombstone and must hold
+        # nothing, so the object it still names comes down too.
         gone = await share_gone_now(client, slug)
-        # Lost the race: the snapshot row and the plain object this request
-        # put in storage must not outlive it.
         await _discard_saved_version(client, saved_version_row)
         if gone:
-            # The row is a tombstone now and must hold nothing. The retire may
-            # have removed the live key before this request overwrote it, so
-            # the object comes down whatever the row points at.
-            try:
-                await asyncio.to_thread(
-                    lambda: client.storage.from_("html-files").remove([storage_path])
-                )
-            except Exception:
-                logger.warning(
-                    "Failed to remove the raced upload of slug=%s", slug, exc_info=True
-                )
+            if expected_path:
+                await remove_object(bucket, expected_path)
             raise content_gone_410()
-        await _remove_upload_if_unreferenced(client, slug, storage_path)
         raise _share_state_conflict()
 
-    if was_encrypted:
-        # The old container survives only in the version snapshot saved above;
-        # the live object the row pointed at is gone.
-        try:
-            await asyncio.to_thread(
-                lambda: client.storage.from_("html-files").remove(
-                    [existing.get("storage_path")]
-                )
-            )
-        except Exception:
-            logger.warning(
-                "Failed to remove the retired container of slug=%s", slug, exc_info=True
-            )
+    # The replaced object, with its public thumbnail, goes; its content survives
+    # in the version snapshot saved above. A share that now has a password or a
+    # download limit must have no public thumbnail either way.
+    await retire_object(bucket, expected_path)
 
     share_url = share_page_url(slug)
 

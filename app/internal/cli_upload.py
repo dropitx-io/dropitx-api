@@ -47,9 +47,9 @@ router = APIRouter(prefix="/cli", tags=["CLI"], route_class=UploadRoute)
 
 # Reuse the same allowed types from internal upload
 from app.internal.upload import (
-    _ALLOWED_TYPES,
-    _EXT_MAP,
-    _TEXT_TYPES,
+    ALLOWED_TYPES,
+    EXT_MAP,
+    TEXT_TYPES,
     _MAX_SIZE_TEXT,
     _MAX_SIZE_BINARY,
     _EXPIRATION_OPTIONS,
@@ -166,7 +166,7 @@ def _resolve_content_type_from_bytes(data: bytes, filename: str | None) -> str |
         return "application/octet-stream"
     
     fname = filename.lower()
-    for ext, mapped_ct in _EXT_MAP.items():
+    for ext, mapped_ct in EXT_MAP.items():
         if fname.endswith(ext):
             return mapped_ct
     
@@ -244,7 +244,7 @@ async def cli_upload(
     
     # Validate size
     size = file_size(file.file)
-    is_binary = content_type not in _TEXT_TYPES
+    is_binary = content_type not in TEXT_TYPES
     max_size = _MAX_SIZE_BINARY if is_binary else _MAX_SIZE_TEXT
     if size > max_size:
         raise HTTPException(
@@ -269,7 +269,7 @@ async def cli_upload(
     # Generate identifiers
     if not slug:
         slug = generate_slug()
-    ext = _ALLOWED_TYPES.get(content_type, "bin")
+    ext = ALLOWED_TYPES.get(content_type, "bin")
     storage_path = f"shares/{slug}.{ext}"
     delete_token = generate_delete_token()
     
@@ -289,7 +289,7 @@ async def cli_upload(
     
     # Extract text for search
     plain_text = ""
-    if content_type in _TEXT_TYPES:
+    if content_type in TEXT_TYPES:
         content_str = text_head(file)
         if content_type in ("text/html", "text/htm"):
             plain_text = extract_text_from_html(content_str)

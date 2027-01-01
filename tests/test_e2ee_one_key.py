@@ -163,42 +163,27 @@ def _hook_pause_point(monkeypatch, slug, first_kind, second_call):
     upload from re-triggering on the second writer's own uploads."""
     raced = {"done": False}
 
-    if first_kind in ("update", "transition"):
-        from app.internal import e2ee as e2ee_module
-
-        original = e2ee_module._upload_container
-
-        async def paused_upload(path_, container_):
-            await original(path_, container_)
-            if not raced["done"]:
-                raced["done"] = True
-                second_call()
-
-        monkeypatch.setattr(e2ee_module, "_upload_container", paused_upload)
-        return
-
     from core.db import StorageBucket
 
     original = StorageBucket.upload
 
-    if first_kind == "turnoff":
-        def paused_upload(self, path, file, file_options=None):
-            result = original(self, path, file, file_options)
-            if path == f"shares/{slug}.html" and not raced["done"]:
-                raced["done"] = True
-                second_call()
-            return result
-    else:  # restore: its fresh target key upload
-        def paused_upload(self, path, file, file_options=None):
-            result = original(self, path, file, file_options)
-            if (
-                path.startswith(f"shares/{slug}/")
-                and path.endswith(".dxe")
-                and not raced["done"]
-            ):
-                raced["done"] = True
-                second_call()
-            return result
+    # Every rewrite uploads its fresh content key through StorageBucket.upload:
+    # pause inside that write, so `second` runs before `first`'s row write.
+    if first_kind in ("update", "transition", "restore"):
+        suffix = ".dxe"
+    else:  # turnoff: the fresh plain key
+        suffix = ".html"
+
+    def paused_upload(self, path, file, file_options=None):
+        result = original(self, path, file, file_options)
+        if (
+            path.startswith(f"shares/{slug}/")
+            and path.endswith(suffix)
+            and not raced["done"]
+        ):
+            raced["done"] = True
+            second_call()
+        return result
 
     monkeypatch.setattr(StorageBucket, "upload", paused_upload)
 
@@ -372,7 +357,9 @@ def test_k3_a_database_error_on_the_guarded_execute_answers_json_500(
         .execute()
         .data
     )
-    assert len(versions) == 1 and versions[0]["enc_version"] == 1, versions
+    # the failed write's snapshot row and object went with it: the share
+    # keeps the history it had before the request
+    assert versions == [], versions
     _restore_each_version_round_trips(client, seed, slug)
 
 
@@ -485,7 +472,7 @@ def test_k6_restore_and_transition_leave_one_live_key(client, seed):
     transition each leave exactly the row's key under shares/<slug>/; the key
     the row pointed at before is gone.
     Mutations: the restore's superseded-object removal removed → fails; the
-    transition's step-2 plain-object removal removed → fails."""
+    transition's step-4 plain-object removal removed → fails."""
     owner = seed.user()
     act_as(owner)
 
