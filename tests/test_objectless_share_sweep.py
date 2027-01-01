@@ -303,27 +303,49 @@ async def test_sweep_never_takes_a_row_older_than_the_window(seed):
     assert _row_exists(row["slug"])
 
 
-async def test_sweep_deletes_nothing_when_a_bucket_answers_empty(seed, caplog):
+def _bucket_answers_empty(monkeypatch, bucket: str, dead_key: str | None = None):
+    """Make `bucket` answer empty to exactly the calls the sweep's liveness
+    check makes — `list(prefix="", limit=1)` — and, when `dead_key` is
+    given, to that one key's listing, so a candidate exists regardless of
+    what other suites left in the shared container. Every other listing
+    behaves as the real storage has it. (CI runs the whole suite in one
+    MinIO, so by the time this file runs the real buckets always hold
+    other tests' files — an empty REAL bucket is only provable on a fresh
+    local container, which the first green run did.)"""
+    original_list = StorageBucket.list
+
+    def list_with_dead_bucket(self, prefix="", limit=1000):
+        if self._bucket == bucket and (prefix == "" or (dead_key and prefix == dead_key)):
+            return []
+        return original_list(self, prefix, limit)
+
+    monkeypatch.setattr(StorageBucket, "list", list_with_dead_bucket)
+
+
+async def test_sweep_deletes_nothing_when_a_bucket_answers_empty(seed, monkeypatch, caplog):
     """The brake needs more than 3 candidates, so with 3 file-less rows and a
     bucket that holds nothing at all, all 3 used to die. Before any delete
     the sweep asks the candidate's own bucket for one object of any name; an
     empty answer spares that bucket's rows and is logged."""
     caplog.set_level(logging.ERROR, logger="app.services.cleanup")
+    _bucket_answers_empty(monkeypatch, BUCKET)
     stranded = [_objectless_row(seed, age_minutes=60.0) for _ in range(3)]
     await _sweep()
     for row in stranded:
         assert _row_exists(row["slug"]), "the sweep deleted rows while the bucket itself answered empty"
     stopped = [rec for rec in caplog.records if "answers empty" in rec.getMessage()]
     assert stopped, "the empty-bucket check deleted nothing but never logged why"
+    assert str(len(stranded)) in stopped[0].getMessage()
     assert "html-files" in stopped[0].getMessage()
 
 
-async def test_sweep_spares_only_the_empty_bucket(seed, caplog):
+async def test_sweep_spares_only_the_empty_bucket(seed, monkeypatch, caplog):
     """The liveness check is per bucket: the shares bucket answers empty
     while html-files holds files, so the API-document candidate is spared
     and the html-files orphan still goes."""
     caplog.set_level(logging.ERROR, logger="app.services.cleanup")
     api_row = _api_document_row(seed)
+    _bucket_answers_empty(monkeypatch, "shares", dead_key=api_row["storage_path"])
     _bucket_witness(seed)
     orphan = _objectless_row(seed)
     await _sweep()
