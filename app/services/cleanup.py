@@ -148,11 +148,15 @@ async def cleanup_objectless_shares() -> int:
     storage is answering empty across the board: nothing is deleted and
     one error is logged.
 
-    A candidate is deleted by id AND the checked ``storage_path``, so a
-    row whose content moved to a fresh key while the sweep was listing is
-    left alone — the stale evidence no longer binds it.
-    ``share_files`` go with the row (ON DELETE CASCADE). Returns the
-    number of shares deleted.
+    Before any delete, each candidate's own bucket is asked for one object
+    of any name: a bucket that answers empty — or fails the check — proves
+    nothing, so nothing is deleted from it and one error is logged. A
+    candidate is deleted by id AND the checked ``storage_path``,
+    ``burned = false`` and the read ``download_count``, so a row whose
+    content moved to a fresh key — or whose one-time link was used — while
+    the sweep was listing is left alone: the stale evidence no longer
+    binds it. ``share_files`` go with the row (ON DELETE CASCADE).
+    Returns the number of shares deleted.
     """
     # Local import: document_helpers sits on the v1 side of the app graph,
     # and app/services is imported at startup (plain_leftovers does the same).
@@ -209,24 +213,62 @@ async def cleanup_objectless_shares() -> int:
         cursor = rows[-1]["created_at"]
 
     if len(candidates) > OBJECTLESS_BRAKE:
+        buckets = ", ".join(sorted({bucket_for(row) for row in candidates}))
         logger.error(
             "Objectless sweep stopped: %d rows in this pass name a file storage"
-            " does not have (%s). Storage may be answering empty after a restore;"
-            " nothing is deleted. request_id=%s",
+            " does not have, buckets %s (%s). Storage may be answering empty"
+            " after a restore; nothing is deleted. request_id=%s",
             len(candidates),
+            buckets,
             ", ".join(row["slug"] for row in candidates[:5]),
             uuid.uuid4().hex[:12],
         )
         return 0
 
+    # Before any delete, ask each candidate's own bucket for one object of
+    # any name. A bucket that answers empty — or fails — has nothing to
+    # compare against: its empty listings prove nothing, so nothing is
+    # deleted from it and one error is logged.
+    alive_buckets: set[str] = set()
+    for bucket in sorted({bucket_for(row) for row in candidates}):
+        try:
+            probe = await asyncio.to_thread(
+                lambda b=bucket: client.storage.from_(b).list(prefix="", limit=1),
+            )
+        except Exception as exc:
+            logger.error(
+                "Objectless sweep stopped for bucket %s: the liveness check"
+                " failed (%s); nothing is deleted from it. request_id=%s",
+                bucket,
+                type(exc).__name__,
+                uuid.uuid4().hex[:12],
+            )
+            continue
+        if not probe:
+            logger.error(
+                "Objectless sweep stopped for bucket %s: it answers empty, %d"
+                " candidate(s) would be deleted; nothing is deleted from it."
+                " request_id=%s",
+                bucket,
+                sum(1 for row in candidates if bucket_for(row) == bucket),
+                uuid.uuid4().hex[:12],
+            )
+            continue
+        alive_buckets.add(bucket)
+
     deleted = 0
     for row in candidates:
+        if bucket_for(row) not in alive_buckets:
+            continue
+        rid, key, count = row["id"], row["storage_path"], row["download_count"] or 0
         try:
             resp = await asyncio.to_thread(
-                lambda rid=row["id"], key=row["storage_path"]: client.table("shares")
+                lambda: client.table("shares")
                 .delete()
                 .eq("id", rid)
                 .eq("storage_path", key)
+                .eq("burned", False)
+                .eq("download_count", count)
                 .execute(),
             )
         except Exception as exc:

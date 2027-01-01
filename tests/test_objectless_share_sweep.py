@@ -17,6 +17,7 @@ import; the kept-row situation itself is the documented known limit.
 
 from __future__ import annotations
 
+import logging
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -65,6 +66,17 @@ def _row_exists(slug: str) -> bool:
     return bool(found.data)
 
 
+def _bucket_witness(seed) -> str:
+    """One real object in html-files, so the bucket answers the sweep's
+    liveness check: a real bucket always holds other files."""
+    path = f"shares/witness-{uuid.uuid4().hex[:12]}.txt"
+    seed.db.storage.from_(BUCKET).upload(
+        path, b"witness", file_options={"content-type": "text/plain"},
+    )
+    seed.objects.append(path)
+    return path
+
+
 async def _sweep() -> int:
     from app.services.cleanup import cleanup_objectless_shares
     return await cleanup_objectless_shares()
@@ -75,6 +87,8 @@ async def _sweep() -> int:
 # ---------------------------------------------------------------------------
 
 async def test_sweep_removes_an_old_objectless_row_and_frees_the_slug(seed):
+    # The positive case: a real orphan goes while the bucket holds other files.
+    _bucket_witness(seed)
     row = _objectless_row(seed)
     deleted = await _sweep()
     assert deleted >= 1
@@ -141,6 +155,7 @@ async def test_sweep_keeps_a_burned_tombstone(seed):
 # ---------------------------------------------------------------------------
 
 async def test_sweep_takes_the_share_files_with_the_row(seed):
+    _bucket_witness(seed)
     row = _objectless_row(seed, multi=True)
     seed.db.table("share_files").insert({
         "share_id": row["id"],
@@ -185,8 +200,14 @@ async def test_sweep_keeps_an_api_document_whose_object_is_in_the_shares_bucket(
     seed.db.storage.from_("shares").upload(
         row["storage_path"], b"# doc", file_options={"content-type": "text/markdown"},
     )
-    await _sweep()
-    assert _row_exists(row["slug"])
+    try:
+        await _sweep()
+        assert _row_exists(row["slug"])
+    finally:
+        # The Seed teardown removes objects from html-files only; this test's
+        # object lives in the shares bucket. A leftover here would make a
+        # later test's bucket-liveness check see the bucket as non-empty.
+        seed.db.storage.from_("shares").remove([row["storage_path"]])
 
 
 async def test_sweep_keeps_a_used_one_time_share(seed):
@@ -260,12 +281,94 @@ async def test_sweep_reaches_a_stranded_row_beyond_a_page_of_healthy_ones(seed):
 async def test_sweep_deletes_nothing_when_many_rows_have_no_file(seed, caplog):
     """Storage that answers but holds nothing (fresh disk, a restore still in
     flight) makes every listing come back empty without an error. More than
-    a few such rows in one pass is the tell: nothing is deleted and one
-    error is logged."""
+    a few such rows in one pass is the tell: nothing is deleted and the one
+    error names the count and the buckets."""
+    caplog.set_level(logging.ERROR, logger="app.services.cleanup")
     stranded = [_objectless_row(seed, age_minutes=60.0) for _ in range(5)]
     await _sweep()
     for row in stranded:
         assert _row_exists(row["slug"]), "the sweep deleted rows while storage answered empty across the board"
+    stopped = [rec for rec in caplog.records if "Objectless sweep stopped" in rec.getMessage()]
+    assert stopped, "the brake deleted nothing but never logged why"
+    assert str(len(stranded)) in stopped[0].getMessage()
+    assert "html-files" in stopped[0].getMessage()
+
+
+async def test_sweep_never_takes_a_row_older_than_the_window(seed):
+    """The pass looks only inside a bounded age window (24 hours, a named
+    constant): a 25-hour-old row is never a candidate, whatever its storage
+    looks like."""
+    row = _objectless_row(seed, age_minutes=25 * 60)
+    await _sweep()
+    assert _row_exists(row["slug"])
+
+
+async def test_sweep_deletes_nothing_when_a_bucket_answers_empty(seed, caplog):
+    """The brake needs more than 3 candidates, so with 3 file-less rows and a
+    bucket that holds nothing at all, all 3 used to die. Before any delete
+    the sweep asks the candidate's own bucket for one object of any name; an
+    empty answer spares that bucket's rows and is logged."""
+    caplog.set_level(logging.ERROR, logger="app.services.cleanup")
+    stranded = [_objectless_row(seed, age_minutes=60.0) for _ in range(3)]
+    await _sweep()
+    for row in stranded:
+        assert _row_exists(row["slug"]), "the sweep deleted rows while the bucket itself answered empty"
+    stopped = [rec for rec in caplog.records if "answers empty" in rec.getMessage()]
+    assert stopped, "the empty-bucket check deleted nothing but never logged why"
+    assert "html-files" in stopped[0].getMessage()
+
+
+async def test_sweep_spares_only_the_empty_bucket(seed, caplog):
+    """The liveness check is per bucket: the shares bucket answers empty
+    while html-files holds files, so the API-document candidate is spared
+    and the html-files orphan still goes."""
+    caplog.set_level(logging.ERROR, logger="app.services.cleanup")
+    api_row = _api_document_row(seed)
+    _bucket_witness(seed)
+    orphan = _objectless_row(seed)
+    await _sweep()
+    assert _row_exists(api_row["slug"]), "the api document was deleted while its bucket answered empty"
+    assert not _row_exists(orphan["slug"]), "the html-files orphan was spared along with the empty bucket"
+    stopped = [rec for rec in caplog.records if "answers empty" in rec.getMessage()]
+    assert stopped and "shares" in stopped[0].getMessage()
+
+
+async def test_sweep_keeps_a_one_time_share_used_mid_pass(seed, monkeypatch):
+    """The row is read with download_count 0, then the link is used while the
+    sweep is listing: the file goes, the row keeps its storage_path. The
+    delete must still not match — it binds the read download_count (and
+    burned=false) too, so the 410 record survives and the slug stays taken."""
+    slug = f"objless-otd-{uuid.uuid4().hex[:8]}"
+    row = seed.db.table("shares").insert({
+        "slug": slug,
+        "filename": "a.html",
+        "mime_type": "text/html",
+        "source": "upload",
+        "user_id": None,
+        "storage_path": f"shares/{slug}.html",
+        "one_time_download": True,
+        "download_count": 0,
+        "delete_token": f"tok-{uuid.uuid4().hex}",
+        "created_at": _old_enough(60.0),
+        "expires_at": (datetime.now(timezone.utc) + timedelta(days=30)).isoformat(),
+    }).execute().data[0]
+    seed.shares.append(row["id"])
+    original_list = StorageBucket.list
+
+    def list_that_consumes_the_link(self, prefix="", limit=1000):
+        if prefix == row["storage_path"]:
+            # The first reader opens the link while the sweep is looking: the
+            # content retires (file removed, count moved, not burned).
+            seed.db.storage.from_(BUCKET).remove([row["storage_path"]])
+            seed.db.table("shares").update({"download_count": 1}).eq("id", row["id"]).execute()
+        return original_list(self, prefix, limit)
+
+    monkeypatch.setattr(StorageBucket, "list", list_that_consumes_the_link)
+    await _sweep()
+    reread = get_admin_client().table("shares").select("id, download_count").eq("id", row["id"]).execute()
+    assert reread.data and reread.data[0]["download_count"] == 1, (
+        "the consumed one-time link lost its 410 record"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -274,6 +377,7 @@ async def test_sweep_deletes_nothing_when_many_rows_have_no_file(seed, caplog):
 # ---------------------------------------------------------------------------
 
 async def test_a_failed_listing_keeps_its_row_and_the_sweep_continues(seed, monkeypatch):
+    _bucket_witness(seed)
     kept = _objectless_row(seed)
     gone = _objectless_row(seed)
 
