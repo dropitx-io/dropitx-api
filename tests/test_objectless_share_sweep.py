@@ -322,6 +322,34 @@ def _bucket_answers_empty(monkeypatch, bucket: str, dead_key: str | None = None)
     monkeypatch.setattr(StorageBucket, "list", list_with_dead_bucket)
 
 
+def _bucket_probe_raises(monkeypatch, bucket: str):
+    """Make the sweep's liveness check on `bucket` raise, the way a storage
+    error would; every other listing behaves as the real storage has it."""
+    original_list = StorageBucket.list
+
+    def list_that_fails_the_probe(self, prefix="", limit=1000):
+        if prefix == "" and self._bucket == bucket:
+            raise OSError("simulated storage failure on the liveness check")
+        return original_list(self, prefix, limit)
+
+    monkeypatch.setattr(StorageBucket, "list", list_that_fails_the_probe)
+
+
+async def test_a_failing_liveness_check_deletes_nothing_and_logs(seed, monkeypatch, caplog):
+    """Point A's failure road: when the check itself raises, that is not an
+    empty answer — nothing is deleted from that bucket and one error is
+    logged. Red on db33a6b: there was no check, and the rows went."""
+    caplog.set_level(logging.ERROR, logger="app.services.cleanup")
+    _bucket_probe_raises(monkeypatch, BUCKET)
+    stranded = [_objectless_row(seed, age_minutes=60.0) for _ in range(2)]
+    await _sweep()
+    for row in stranded:
+        assert _row_exists(row["slug"]), "the sweep deleted rows while its own check was failing"
+    failed = [rec for rec in caplog.records if "liveness check" in rec.getMessage()]
+    assert failed, "the failing check deleted nothing but never logged why"
+    assert "html-files" in failed[0].getMessage()
+
+
 async def test_sweep_deletes_nothing_when_a_bucket_answers_empty(seed, monkeypatch, caplog):
     """The brake needs more than 3 candidates, so with 3 file-less rows and a
     bucket that holds nothing at all, all 3 used to die. Before any delete
