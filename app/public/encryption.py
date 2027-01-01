@@ -293,11 +293,11 @@ async def encrypt_share(
        update, which also sets the share as password-protected
     6. Removes what was readable before: the older unencrypted versions,
        revisions and the thumbnail — permanently, this cannot be undone. The
-       page's uploaded images are not removed by this request: the server's
-       cleanup job removes them later, and their public URLs work until then.
-       When an older copy cannot be removed the answer is still a success with
-       `cleanup_pending` true: a readable copy may remain stored for a short
-       time and the server removes it by itself
+       page's uploaded images are not removed, because the decrypted page
+       still shows them. Their public URLs keep working for anyone who has
+       them. When an older copy cannot be removed the answer is still a
+       success with `cleanup_pending` true: a readable copy may remain stored
+       for a short time and the server removes it by itself
 
     Returns the share URL — caller should append the encryption key fragment.
 
@@ -460,8 +460,9 @@ async def reencrypt_share(
     Like encrypt, this removes what was readable before — the older
     unencrypted versions, revisions, the thumbnail and the replaced
     ciphertext — permanently, and this cannot be undone. The old password
-    stops working. Uploaded page images are removed by the server's cleanup
-    job later; their public URLs work until then.
+    stops working. The page's uploaded images are not removed, because the
+    decrypted page still shows them. Their public URLs keep working for
+    anyone who has them.
 
     The row is read again right before the upload and the row write requires
     the `updated_at` and `storage_path` the handler read to be unchanged, so an
