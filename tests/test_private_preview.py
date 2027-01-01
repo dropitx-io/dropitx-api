@@ -13,6 +13,7 @@ import httpx
 from core.db import public_object_url
 from core.thumbnail import thumbnail_key
 from tests.conftest import unique_ip
+from tests.test_create_route_undo import _thumb_with_row_change
 from tests.test_e2ee import object_bytes
 from tests.test_page_images import IMG_BYTES
 
@@ -68,3 +69,16 @@ def test_making_a_share_private_removes_its_public_preview(client, seed):
     ) is None, "the preview stayed stored on a private share"
     after = httpx.get(url)
     assert after.status_code != 200, "the preview stayed publicly readable on a private share"
+
+
+async def test_a_thumbnail_uploaded_while_the_share_goes_private_is_removed(client, seed, monkeypatch):
+    """The row flips private while the preview is being made: the late check
+    answers no URL and the stored preview is removed."""
+    def make_private(db, slug):
+        db.table("shares").update({"is_private": True}).eq("slug", slug).execute()
+
+    slug, path, url = await _thumb_with_row_change(seed, monkeypatch, make_private)
+    assert url is None, "the late thumbnail was answered for a private share"
+    assert object_bytes(
+        seed.db.storage.from_("html-files"), thumbnail_key(path)
+    ) is None, "the late thumbnail stayed public"

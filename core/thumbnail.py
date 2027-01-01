@@ -168,6 +168,7 @@ async def _share_still_plain(storage_path: str) -> bool:
             .table("shares")
             .select(
                 "storage_path, encrypted, enc_version, password_hash,"
+                " is_private,"
                 " max_downloads, burn_after_reading, one_time_download,"
                 " expires_at"
             )
@@ -187,6 +188,8 @@ async def _share_still_plain(storage_path: str) -> bool:
         return False
     row = rows[0]
     if row.get("encrypted") or row.get("enc_version") is not None:
+        return False
+    if row.get("is_private"):
         return False
     if row.get("password_hash"):
         return False
