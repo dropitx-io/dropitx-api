@@ -17,6 +17,7 @@ import base64
 import logging
 import re
 import secrets
+import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, BinaryIO
 
@@ -32,7 +33,11 @@ from app.dependencies import (
     get_client_ip,
     get_optional_user,
 )
-from app.internal.cancelled_upload import insert_with_cancel_rollback, upload_with_cancel_rollback
+from app.internal.cancelled_upload import (
+    insert_with_cancel_rollback,
+    own_insert_state,
+    upload_with_cancel_rollback,
+)
 from app.internal.content_swap import (
     finishes_once_started,
     remove_object,
@@ -609,18 +614,39 @@ async def create_encrypted_share(
     # The row goes first: its unique slug is the atomic claim on the name, so a
     # lost race can never overwrite another share's object (the upload would
     # have — upsert before insert was the review's N5). If the insert fails,
-    # nothing was uploaded and there is nothing to clean up.
-    try:
-        created = await insert_with_cancel_rollback(
-            lambda: client.table("shares").insert(row).execute(),
-            row=row,
-        )
-    except Exception as exc:
-        if getattr(exc, "sqlstate", None) == "23505":  # unique_violation: slug taken
-            logger.info("Encrypted publish refused, slug already taken: slug=%s", slug)
-            raise HTTPException(status_code=409, detail="Slug already taken") from exc
-        logger.error("DB insert failed for slug=%s: %s", slug, db_error(exc))
-        raise HTTPException(status_code=500, detail="Failed to save share") from exc
+    # nothing was uploaded and there is nothing to clean up. A lost insert
+    # reply does not strand the slug: the re-read finds the row this request
+    # committed and the share continues below.
+    async def claim_row() -> dict:
+        try:
+            created = await insert_with_cancel_rollback(
+                lambda: client.table("shares").insert(row).execute(),
+                row=row,
+            )
+            return (created.data or [{}])[0]
+        except Exception as exc:
+            if getattr(exc, "sqlstate", None) == "23505":  # unique_violation: slug taken
+                logger.info("Encrypted publish refused, slug already taken: slug=%s", slug)
+                raise HTTPException(status_code=409, detail="Slug already taken") from exc
+            state, committed = await own_insert_state(client, row)
+            if state == "committed":
+                logger.warning(
+                    "Encrypted insert reply for slug=%s was lost after commit; the share continues.",
+                    slug,
+                )
+                return committed
+            if state == "in_doubt":
+                logger.error(
+                    "Encrypted insert for slug=%s is in doubt (request_id=%s);"
+                    " the row is kept and the request answers 500.",
+                    slug,
+                    uuid.uuid4().hex[:12],
+                )
+            else:
+                logger.error("DB insert failed for slug=%s: %s", slug, db_error(exc))
+            raise HTTPException(status_code=500, detail="Failed to save share") from exc
+
+    claim = await claim_row()
 
     try:
         body = stored_body(file.file, size)  # its own reader: the thread may outlive `file`
@@ -628,7 +654,7 @@ async def create_encrypted_share(
             lambda: _upload_container_sync(container_path, body),
             bucket="html-files",
             key=container_path,
-            row_id=(created.data or [{}])[0].get("id", ""),
+            row_id=claim.get("id", ""),
             slug=slug,
         )
     except Exception as exc:
@@ -636,7 +662,7 @@ async def create_encrypted_share(
         # The claim row exists but has no container: remove the row, and best
         # effort whatever a partial upload left at this request's fresh key —
         # a key no other writer ever uses.
-        claim_id = (created.data or [{}])[0].get("id")
+        claim_id = claim.get("id")
         if claim_id:
             try:
                 await asyncio.to_thread(

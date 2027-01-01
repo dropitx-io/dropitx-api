@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import unicodedata
+import uuid
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
@@ -13,7 +14,11 @@ from fastapi.exceptions import HTTPException
 from pydantic import BaseModel, Field, field_validator
 
 from app.dependencies import User, get_client_ip, get_current_user
-from app.internal.cancelled_upload import insert_with_cancel_rollback, upload_with_cancel_rollback
+from app.internal.cancelled_upload import (
+    insert_with_cancel_rollback,
+    own_insert_state,
+    upload_with_cancel_rollback,
+)
 from app.internal.upload import TEXT_TYPES
 from app.internal.content_swap import (
     finishes_once_started,
@@ -238,24 +243,45 @@ async def publish(
     # publish proceeded optimistically, and for two requests racing for the
     # same slug: the storage upsert that used to run first overwrote the
     # existing share's page, and the failed insert then deleted that object.
-    try:
-        resp = await insert_with_cancel_rollback(
-            lambda: client.table("shares").insert(share_data).execute(),
-            row=share_data,
-        )
-        share_row = resp.data[0]
-    except Exception as exc:
-        if getattr(exc, "sqlstate", None) == "23505":  # unique_violation: slug taken
-            logger.info("Publish refused, slug already taken: slug=%s", slug)
-            raise HTTPException(status_code=409, detail="Slug already taken") from exc
-        logger.error("DB insert failed for slug=%s: %s", slug, db_error(exc))
-        raise HTTPException(status_code=500, detail="Failed to save share") from exc
+    # A lost insert reply does not strand the slug: the re-read finds the row
+    # this request committed and the share continues below.
+    async def claim_row() -> dict:
+        try:
+            resp = await insert_with_cancel_rollback(
+                lambda: client.table("shares").insert(share_data).execute(),
+                row=share_data,
+            )
+            return resp.data[0]
+        except Exception as exc:
+            if getattr(exc, "sqlstate", None) == "23505":  # unique_violation: slug taken
+                logger.info("Publish refused, slug already taken: slug=%s", slug)
+                raise HTTPException(status_code=409, detail="Slug already taken") from exc
+            state, committed = await own_insert_state(client, share_data)
+            if state == "committed":
+                logger.warning(
+                    "Publish insert reply for slug=%s was lost after commit; the share continues.",
+                    slug,
+                )
+                return committed
+            if state == "in_doubt":
+                logger.error(
+                    "Publish insert for slug=%s is in doubt (request_id=%s);"
+                    " the row is kept and the request answers 500.",
+                    slug,
+                    uuid.uuid4().hex[:12],
+                )
+            else:
+                logger.error("DB insert failed for slug=%s: %s", slug, db_error(exc))
+            raise HTTPException(status_code=500, detail="Failed to save share") from exc
+
+    share_row = await claim_row()
 
     # Upload to Supabase Storage only after the row has claimed the slug.
     # "upsert" stays: after the claim, for a chosen slug that passes the
     # shape check, that path can hold only an object that no row owns. If
-    # the upload fails, remove the row this request inserted so the slug is
-    # free again.
+    # the upload fails, take the page down first — the put can have stored
+    # before raising — and then remove the row this request inserted so the
+    # slug is free again.
     try:
         await upload_with_cancel_rollback(
             lambda: client.storage.from_("html-files").upload(
@@ -270,6 +296,16 @@ async def publish(
         )
     except Exception as exc:
         logger.error("Storage upload failed for slug=%s: %s", slug, exc)
+        try:
+            await asyncio.to_thread(
+                lambda: client.storage.from_("html-files").remove([storage_path]),
+            )
+        except Exception as obj_exc:
+            logger.warning(
+                "Failed to remove the stored page for slug=%s: %s",
+                slug,
+                type(obj_exc).__name__,
+            )
         try:
             await asyncio.to_thread(
                 lambda: client.table("shares").delete().eq("id", share_row["id"]).execute(),
