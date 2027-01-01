@@ -704,3 +704,29 @@ def test_deleting_a_share_leaves_a_dotted_neighbour_untouched(client, seed):
     assert stored(seed, "html-files", own_path) is None
     sweep(seed, "x")
     sweep(seed, "x.v2")
+
+
+def test_delete_removes_the_audio_and_cli_fixed_keys(client, seed):
+    """F-3: audio/webm uploads were stored at shares/<slug>.weba and CLI
+    uploads of an unknown type at shares/<slug>.bin; the exact-key sweep
+    must name those extensions too, or an orphan stays after a delete."""
+    owner = seed.user()
+    act_as(owner)
+    share = seed.share(owner, slug="y", body="bye")
+    seed.db.storage.from_("html-files").upload(
+        "shares/y.html", b"bye", file_options={"content-type": "text/html"}
+    )
+    seed.db.table("shares").update({"storage_path": "shares/y.html"}).eq(
+        "id", share["id"]
+    ).execute()
+    for key in ("shares/y.weba", "shares/y.bin"):
+        seed.db.storage.from_("html-files").upload(
+            key, b"weba-or-bin", file_options={"content-type": "application/octet-stream"}
+        )
+
+    deleted = client.request("DELETE", "/api/shares/y", headers=unique_ip())
+    assert deleted.status_code == 200, deleted.text
+
+    for key in ("shares/y.html", "shares/y.weba", "shares/y.bin"):
+        assert stored(seed, "html-files", key) is None, key
+    sweep(seed, "y")

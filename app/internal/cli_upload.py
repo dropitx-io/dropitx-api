@@ -47,7 +47,7 @@ router = APIRouter(prefix="/cli", tags=["CLI"], route_class=UploadRoute)
 
 # Reuse the same allowed types from internal upload
 from app.internal.upload import (
-    _ALLOWED_TYPES,
+    ALLOWED_TYPES,
     EXT_MAP,
     TEXT_TYPES,
     _MAX_SIZE_TEXT,
@@ -269,7 +269,7 @@ async def cli_upload(
     # Generate identifiers
     if not slug:
         slug = generate_slug()
-    ext = _ALLOWED_TYPES.get(content_type, "bin")
+    ext = ALLOWED_TYPES.get(content_type, "bin")
     storage_path = f"shares/{slug}.{ext}"
     delete_token = generate_delete_token()
     

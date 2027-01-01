@@ -18,7 +18,7 @@ import secrets
 
 from fastapi import HTTPException
 
-from app.internal.upload import EXT_MAP
+from app.internal.upload import ALLOWED_TYPES, EXT_MAP
 from core.db import db_error
 from core.supabase import get_admin_client
 from core.thumbnail import remove_thumbnail
@@ -193,7 +193,14 @@ async def sweep_share_objects(slug: str) -> None:
     share ``x.v2`` (security High-1 of PR #77). A slug cannot carry ``/``, so
     the directory prefixes match this slug only."""
     store = get_admin_client().storage
-    exact = [f"shares/{slug}.html", *(f"shares/{slug}{ext}" for ext in EXT_MAP)]
+    exact = sorted(
+        {
+            f"shares/{slug}.html",
+            f"shares/{slug}.bin",
+            *(f"shares/{slug}{ext}" for ext in EXT_MAP),
+            *(f"shares/{slug}.{ext}" for ext in ALLOWED_TYPES.values()),
+        }
+    )
     for bucket in ("html-files", "shares"):
         try:
             keys = list(exact)

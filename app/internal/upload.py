@@ -37,8 +37,9 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(route_class=UploadRoute)
 
-# Allowed MIME types and their extensions (A2: expanded for general file support)
-_ALLOWED_TYPES: dict[str, str] = {
+# Allowed MIME types and their extensions (A2: expanded for general file
+# support; public: the delete sweep enumerates the fixed-key names from it).
+ALLOWED_TYPES: dict[str, str] = {
     # Text / markup
     "text/html": "html",
     "text/htm": "html",
@@ -265,7 +266,7 @@ async def upload(
 
     # Generate identifiers
     slug = generate_slug()
-    ext = _ALLOWED_TYPES[content_type]
+    ext = ALLOWED_TYPES[content_type]
     storage_path = f"shares/{slug}.{ext}"
     delete_token = generate_delete_token()
 
@@ -486,7 +487,7 @@ async def upload_batch(
     # Pass 2: upload one file at a time.
     for file, content_type, size in prepared:
         slug = generate_slug()
-        ext = _ALLOWED_TYPES[content_type]
+        ext = ALLOWED_TYPES[content_type]
         storage_path = f"shares/{slug}.{ext}"
         delete_token = generate_delete_token()
 
@@ -581,7 +582,7 @@ def _resolve_content_type(file: UploadFile) -> str | None:
     """Determine valid content type from UploadFile metadata."""
     # Check content_type first
     ct = (file.content_type or "").lower().split(";")[0].strip()
-    if ct in _ALLOWED_TYPES:
+    if ct in ALLOWED_TYPES:
         return ct
 
     # Fallback: check filename extension
