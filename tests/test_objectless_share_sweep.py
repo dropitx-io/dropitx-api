@@ -20,6 +20,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime, timedelta, timezone
 
+from core.db import StorageBucket
 from core.supabase import get_admin_client
 
 BUCKET = "html-files"
@@ -152,6 +153,119 @@ async def test_sweep_takes_the_share_files_with_the_row(seed):
     await _sweep()
     children = get_admin_client().table("share_files").select("id").eq("share_id", row["id"]).execute()
     assert children.data == []
+
+
+# ---------------------------------------------------------------------------
+# Review points on the first sweep version — each pins one of them
+# ---------------------------------------------------------------------------
+
+def _api_document_row(seed, *, age_minutes: float = 60.0) -> dict:
+    """A v1 API document: source 'api', its object lives in the 'shares'
+    bucket under '<user id>/<slug>' — only upload/editor sources live in
+    html-files (app/v1/documents.py, bucket_for in document_helpers)."""
+    slug = f"objless-doc-{uuid.uuid4().hex[:8]}"
+    path = f"api-doc-{uuid.uuid4().hex[:8]}/{slug}"
+    row = seed.db.table("shares").insert({
+        "slug": slug,
+        "filename": "doc.md",
+        "mime_type": "text/markdown",
+        "source": "api",
+        "user_id": None,
+        "storage_path": path,
+        "delete_token": f"tok-{uuid.uuid4().hex}",
+        "created_at": _old_enough(age_minutes),
+        "expires_at": (datetime.now(timezone.utc) + timedelta(days=30)).isoformat(),
+    }).execute().data[0]
+    seed.shares.append(row["id"])
+    return row
+
+
+async def test_sweep_keeps_an_api_document_whose_object_is_in_the_shares_bucket(seed):
+    row = _api_document_row(seed)
+    seed.db.storage.from_("shares").upload(
+        row["storage_path"], b"# doc", file_options={"content-type": "text/markdown"},
+    )
+    await _sweep()
+    assert _row_exists(row["slug"])
+
+
+async def test_sweep_keeps_a_used_one_time_share(seed):
+    """A consumed one-time download had its file removed and keeps its row on
+    purpose: the link answers 410, not 404, and the slug stays taken."""
+    slug = f"objless-otd-{uuid.uuid4().hex[:8]}"
+    row = seed.db.table("shares").insert({
+        "slug": slug,
+        "filename": "a.html",
+        "mime_type": "text/html",
+        "source": "upload",
+        "user_id": None,
+        "storage_path": f"shares/{slug}.html",
+        "one_time_download": True,
+        "download_count": 1,
+        "delete_token": f"tok-{uuid.uuid4().hex}",
+        "created_at": _old_enough(60.0),
+        "expires_at": (datetime.now(timezone.utc) + timedelta(days=30)).isoformat(),
+    }).execute().data[0]
+    seed.shares.append(row["id"])
+    await _sweep()
+    assert _row_exists(row["slug"])
+
+
+async def test_sweep_keeps_a_row_whose_storage_path_moved_mid_check(seed, monkeypatch):
+    """An edit moves storage_path to a fresh key and removes the old object.
+    If that lands between the sweep's listing and its delete, the stale
+    delete must remove nothing: the delete binds to the checked id AND the
+    checked path."""
+    row = _objectless_row(seed)
+    moved_path = row["storage_path"] + ".moved"
+    original_list = StorageBucket.list
+
+    def list_that_moves_the_row(self, prefix="", limit=1000):
+        # The edit lands while the sweep is looking: the row now points at a
+        # new key, and the old object is gone — an empty listing is the true
+        # answer for the key the sweep checked.
+        seed.db.table("shares").update({"storage_path": moved_path}).eq("id", row["id"]).execute()
+        return original_list(self, prefix, limit)
+
+    monkeypatch.setattr(StorageBucket, "list", list_that_moves_the_row)
+    await _sweep()
+    reread = get_admin_client().table("shares").select("id, storage_path").eq("id", row["id"]).execute()
+    assert reread.data and reread.data[0]["storage_path"] == moved_path, (
+        "the sweep deleted a share that had moved to a new file"
+    )
+
+
+async def test_sweep_reaches_a_stranded_row_beyond_a_page_of_healthy_ones(seed):
+    """51 healthy shares, then the stranded one, then 9 more healthy: paging
+    by created_at must reach the stranded row in one pass instead of
+    stalling on the first page of healthy rows."""
+    def _healthy(age_minutes: float) -> dict:
+        row = _objectless_row(seed, age_minutes=age_minutes)
+        seed.db.storage.from_(BUCKET).upload(
+            row["storage_path"], b"<p>real</p>", file_options={"content-type": "text/html"},
+        )
+        seed.objects.append(row["storage_path"])
+        return row
+
+    healthy = [_healthy(120.0) for _ in range(51)]
+    stranded = _objectless_row(seed, age_minutes=90.0)
+    healthy += [_healthy(60.0) for _ in range(9)]
+
+    await _sweep()
+    assert not _row_exists(stranded["slug"]), "the stranded row beyond the first page was never reached"
+    for row in healthy:
+        assert _row_exists(row["slug"]), f"a healthy share was deleted: {row['slug']}"
+
+
+async def test_sweep_deletes_nothing_when_many_rows_have_no_file(seed, caplog):
+    """Storage that answers but holds nothing (fresh disk, a restore still in
+    flight) makes every listing come back empty without an error. More than
+    a few such rows in one pass is the tell: nothing is deleted and one
+    error is logged."""
+    stranded = [_objectless_row(seed, age_minutes=60.0) for _ in range(5)]
+    await _sweep()
+    for row in stranded:
+        assert _row_exists(row["slug"]), "the sweep deleted rows while storage answered empty across the board"
 
 
 # ---------------------------------------------------------------------------

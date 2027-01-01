@@ -120,64 +120,115 @@ async def cleanup_expired_shares() -> int:
 # NEX-65 3B-3: a create route that kept its row in doubt (insert committed,
 # then the re-read or the undo failed) leaves a row whose object never
 # appeared; it holds the slug until expires_at. This sweep frees it after a
-# grace window.
+# grace window. The pass only looks inside a bounded age window, oldest
+# first, and carries a brake: storage that answers but holds nothing (a
+# fresh disk, a restore still in flight) must delete nothing.
 OBJECTLESS_GRACE_MINUTES = 30
+OBJECTLESS_WINDOW_HOURS = 24
 OBJECTLESS_BATCH = 50
+OBJECTLESS_MAX_PAGES = 4
+OBJECTLESS_BRAKE = 3
 
 
 async def cleanup_objectless_shares() -> int:
     """Delete old share rows whose object never appeared.
 
     A row counts when it names a file (``storage_path`` set), is not a
-    burned tombstone (a burn removes the content and keeps the row by
-    design), and is older than the grace window — long past any request
-    that could still store the file. The row is deleted only when the
-    object listing under its exact key comes back empty, and that listing
-    is the only evidence: a failed listing keeps the row and is logged,
-    never treated as an empty one. ``share_files`` go with the row
-    (ON DELETE CASCADE). Returns the number of shares deleted.
-    """
-    client = get_admin_client()
-    cutoff = (datetime.now(timezone.utc) - timedelta(minutes=OBJECTLESS_GRACE_MINUTES)).isoformat()
+    burned tombstone, and was created inside the sweep's age window and
+    outside the grace window — long past any request that could still
+    store the file. ``content_is_gone`` skips the rows that keep no file
+    on purpose: a burned share, and a consumed one-time download whose
+    link must go on answering 410 with its slug taken.
 
-    try:
-        resp = await asyncio.to_thread(
-            lambda: client.table("shares")
-            .select("id, slug, storage_path")
-            .not_.is_("storage_path", "null")
-            .eq("burned", False)
-            .lt("created_at", cutoff)
-            .limit(OBJECTLESS_BATCH)
-            .execute(),
+    The object is looked up under the row's own bucket (``bucket_for``:
+    v1 API documents live in ``shares``, everything else in
+    ``html-files``) by listing its exact key. An empty listing makes the
+    row a candidate; a failed listing is never an empty one — the row is
+    kept and logged. When more than a few candidates turn up in one pass,
+    storage is answering empty across the board: nothing is deleted and
+    one error is logged.
+
+    A candidate is deleted by id AND the checked ``storage_path``, so a
+    row whose content moved to a fresh key while the sweep was listing is
+    left alone — the stale evidence no longer binds it.
+    ``share_files`` go with the row (ON DELETE CASCADE). Returns the
+    number of shares deleted.
+    """
+    # Local import: document_helpers sits on the v1 side of the app graph,
+    # and app/services is imported at startup (plain_leftovers does the same).
+    from app.v1.document_helpers import bucket_for, content_is_gone
+
+    client = get_admin_client()
+    now = datetime.now(timezone.utc)
+    cutoff = (now - timedelta(minutes=OBJECTLESS_GRACE_MINUTES)).isoformat()
+    horizon = (now - timedelta(hours=OBJECTLESS_WINDOW_HOURS)).isoformat()
+
+    candidates: list[dict] = []
+    cursor = horizon
+    for _page in range(OBJECTLESS_MAX_PAGES):
+        try:
+            resp = await asyncio.to_thread(
+                lambda c=cursor: client.table("shares")
+                .select("id, slug, storage_path, source, one_time_download, download_count, created_at")
+                .not_.is_("storage_path", "null")
+                .eq("burned", False)
+                .lt("created_at", cutoff)
+                .gt("created_at", c)
+                .order("created_at")
+                .limit(OBJECTLESS_BATCH)
+                .execute(),
+            )
+            rows = resp.data or []
+        except Exception as exc:
+            logger.error("Failed to query objectless shares: %s", exc)
+            return 0
+
+        if not rows:
+            break
+        for row in rows:
+            if content_is_gone(row):
+                continue
+            try:
+                found = await asyncio.to_thread(
+                    lambda b=bucket_for(row), key=row["storage_path"]: client.storage.from_(b).list(prefix=key),
+                )
+            except Exception as exc:
+                logger.error(
+                    "Objectless sweep: the object check for slug=%s failed (%s);"
+                    " the row is kept. request_id=%s",
+                    row["slug"],
+                    type(exc).__name__,
+                    uuid.uuid4().hex[:12],
+                )
+                continue
+            if found:
+                continue
+            candidates.append(row)
+        if len(rows) < OBJECTLESS_BATCH:
+            break
+        cursor = rows[-1]["created_at"]
+
+    if len(candidates) > OBJECTLESS_BRAKE:
+        logger.error(
+            "Objectless sweep stopped: %d rows in this pass name a file storage"
+            " does not have (%s). Storage may be answering empty after a restore;"
+            " nothing is deleted. request_id=%s",
+            len(candidates),
+            ", ".join(row["slug"] for row in candidates[:5]),
+            uuid.uuid4().hex[:12],
         )
-        rows = resp.data or []
-    except Exception as exc:
-        logger.error("Failed to query objectless shares: %s", exc)
         return 0
 
     deleted = 0
-    for row in rows:
+    for row in candidates:
         try:
-            found = await asyncio.to_thread(
-                lambda key=row["storage_path"]: client.storage.from_("html-files").list(prefix=key),
+            resp = await asyncio.to_thread(
+                lambda rid=row["id"], key=row["storage_path"]: client.table("shares")
+                .delete()
+                .eq("id", rid)
+                .eq("storage_path", key)
+                .execute(),
             )
-        except Exception as exc:
-            logger.error(
-                "Objectless sweep: the object check for slug=%s failed (%s);"
-                " the row is kept. request_id=%s",
-                row["slug"],
-                type(exc).__name__,
-                uuid.uuid4().hex[:12],
-            )
-            continue
-        if found:
-            continue
-        try:
-            await asyncio.to_thread(
-                lambda rid=row["id"]: client.table("shares").delete().eq("id", rid).execute(),
-            )
-            deleted += 1
-            logger.info("Deleted objectless share %s (slug=%s)", row["id"], row["slug"])
         except Exception as exc:
             logger.error(
                 "Failed to delete objectless share %s (slug=%s): %s",
@@ -185,6 +236,13 @@ async def cleanup_objectless_shares() -> int:
                 row["slug"],
                 db_error(exc),
             )
+            continue
+        if not resp.data:
+            # The row moved or went since the listing: the checked evidence no
+            # longer binds it, and it may hold a file under its new key.
+            continue
+        deleted += 1
+        logger.info("Deleted objectless share %s (slug=%s)", row["id"], row["slug"])
 
     return deleted
 
