@@ -279,11 +279,15 @@ def _seed_image_share(owner: User, objects: list[str], **overrides) -> dict:
     created = db.table("shares").insert(row).execute().data[0]
     url = asyncio.run(maybe_generate_thumbnail(png, "image/png", path))
     objects.extend([path, thumbnail_key(path)])
-    assert _anonymous_get(url).status_code == 200, "fixture thumbnail must start public"
+    # a share seeded already-expired (or otherwise gated) gets no public
+    # thumbnail at all — the recheck refuses to keep one (3B-1, Later-1)
+    assert url is None or _anonymous_get(url).status_code == 200, "fixture thumbnail must start public"
     return {**created, "thumb_url": url}
 
 
 def _thumbnail_gone(share: dict) -> bool:
+    if share.get("thumb_url") is None:
+        return True
     return _anonymous_get(share["thumb_url"]).status_code in (403, 404)
 
 

@@ -10,7 +10,9 @@ from fastapi import APIRouter, Depends, UploadFile
 from fastapi.exceptions import HTTPException
 
 from app.dependencies import User, get_current_user
+from app.internal.content_swap import finishes_once_started
 from app.internal.upload_body import BodyRule, UploadRoute, bounded_body
+
 from core.db import PUBLIC_PREFIX, public_object_url
 from core.supabase import get_admin_client
 
@@ -39,6 +41,7 @@ _MAX_SIZE = 5 * 1024 * 1024  # 5 MB
 
 @router.post("/images/upload", tags=["Images"])
 @bounded_body(BodyRule(max_bytes=lambda: _MAX_SIZE))
+@finishes_once_started
 async def upload_image(
     file: UploadFile,
     user: User = Depends(get_current_user),
@@ -83,7 +86,15 @@ async def upload_image(
             ),
         )
     except Exception as exc:
+        # A put that raised can still have stored the object (lost reply):
+        # take the public object down best effort (3B-1).
         logger.error("Image upload failed for user=%s: %s", user.id, exc)
+        try:
+            await asyncio.to_thread(
+                lambda: client.storage.from_("html-files").remove([storage_path]),
+            )
+        except Exception:
+            logger.warning("Could not remove %s after a failed put", storage_path, exc_info=True)
         raise HTTPException(status_code=500, detail="Failed to upload image") from exc
 
     # Record the stored bytes (PR 3): the row is what makes the image count.
@@ -98,14 +109,42 @@ async def upload_image(
         )
     except Exception as exc:
         logger.error("Failed to record image upload for user=%s: %s", user.id, exc)
+        # The insert can have committed and lost its reply: re-read before
+        # undoing, or the answer deletes a stored image behind its row.
+        committed: bool | None
         try:
-            await asyncio.to_thread(
-                lambda: client.storage.from_("html-files").remove([storage_path]),
+            re_resp = await asyncio.to_thread(
+                lambda: client.table("image_uploads")
+                .select("id")
+                .eq("storage_path", storage_path)
+                .execute(),
             )
-        except Exception:
+            committed = bool(re_resp.data)
+        except Exception as re_exc:
+            logger.error("Re-read of image %s failed: %s", storage_path, re_exc)
+            committed = None
+        if committed is True:
             logger.warning(
-                "Failed to remove the unrecorded image %s", storage_path, exc_info=True,
+                "Image row reply lost for %s; the image stays and the answer is success",
+                storage_path,
             )
-        raise HTTPException(status_code=500, detail="Failed to upload image") from exc
+        elif committed is False:
+            try:
+                await asyncio.to_thread(
+                    lambda: client.storage.from_("html-files").remove([storage_path]),
+                )
+            except Exception:
+                logger.warning(
+                    "Failed to remove the unrecorded image %s", storage_path, exc_info=True,
+                )
+            raise HTTPException(status_code=500, detail="Failed to upload image") from exc
+        else:
+            # Cannot tell: the public object stays (a stray file is safer
+            # than a row without its file), the answer is an error.
+            logger.error(
+                "Could not re-read image %s after a failed insert; the object stays (3B-1)",
+                storage_path,
+            )
+            raise HTTPException(status_code=500, detail="Failed to upload image") from exc
 
     return {"url": public_object_url("html-files", storage_path), "filename": filename}

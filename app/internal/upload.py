@@ -11,6 +11,7 @@ from pydantic import BaseModel
 
 from app.dependencies import User, get_client_ip, get_optional_user
 from app.internal.cancelled_upload import remove_own_share_rows
+from app.internal.content_swap import finishes_once_started
 from app.internal.stored_file import file_size
 from app.internal.upload_body import (
     BodyRule,
@@ -30,6 +31,7 @@ from core.object_keys import object_name_problem
 from core.rate_limit import check_upload_rate_limit, rate_limit_exceeded
 from core.security import hash_password
 from core.share_urls import share_page_url
+from core.thumbnail import thumbnail_key
 from core.db import db_error
 from core.supabase import get_admin_client
 
@@ -197,6 +199,7 @@ class BatchUploadResponse(BaseModel):
 
 @router.post("/upload", tags=["Upload"])
 @bounded_body(BodyRule(max_bytes=lambda: _MAX_SIZE_BINARY, room=web_upload_room))
+@finishes_once_started
 async def upload(
     request: Request,
     file: UploadFile,
@@ -290,7 +293,11 @@ async def upload(
             raise anon_quota_exceeded(ip)
         quota_claimed = size
 
-    # Upload to Supabase Storage
+    # Upload to Supabase Storage. The route runs to its end on a cancel
+    # (finishes_once_started), so the outcome is complete or undone by the
+    # normal error paths below (3B-1); the body read is inside the try, so a
+    # failure there (a spooled-file rollover, a failed handle dup) gets the
+    # same undo (3B-1).
     try:
         body = stored_body(file.file, size)
         await asyncio.to_thread(
@@ -302,8 +309,19 @@ async def upload(
             ),
         )
     except Exception as exc:
+        # A put or a body read that raised can still have stored the object
+        # (lost reply):
+        # take it down best effort; the charge is refunded only when it is
+        # really gone (3B-1).
         logger.error("Storage upload failed for slug=%s: %s", slug, exc)
-        await asyncio.to_thread(refund_anon_quota, ip, quota_claimed)
+        if await _cleanup_storage(storage_path):
+            await asyncio.to_thread(refund_anon_quota, ip, quota_claimed)
+        else:
+            logger.error(
+                "Object of slug=%s could not be taken down after a failed put;"
+                " the quota charge stays with it (3B-1)",
+                slug,
+            )
         raise HTTPException(status_code=500, detail="Failed to upload file") from exc
 
     # Extract plain text for search (only for text-based files, skip if encrypted)
@@ -355,9 +373,33 @@ async def upload(
         )
     except Exception as exc:
         logger.error("DB insert failed for slug=%s: %s", slug, db_error(exc))
-        await _cleanup_storage(storage_path)
-        await asyncio.to_thread(refund_anon_quota, ip, quota_claimed)
-        raise HTTPException(status_code=500, detail="Failed to save share") from exc
+        # The insert can have committed and lost its reply: re-read before
+        # undoing, or the answer deletes a stored share behind its row.
+        committed = await _row_committed(client, row_data)
+        if committed is True:
+            logger.warning(
+                "Insert reply lost for slug=%s; the share stays and the answer is success",
+                slug,
+            )
+        elif committed is False:
+            if await _cleanup_storage(storage_path):
+                await asyncio.to_thread(refund_anon_quota, ip, quota_claimed)
+            else:
+                logger.error(
+                    "Object of slug=%s could not be removed after a failed insert;"
+                    " the quota charge stays with it (3B-1)",
+                    slug,
+                )
+            raise HTTPException(status_code=500, detail="Failed to save share") from exc
+        else:
+            # The re-read failed: cannot tell. The object and the charge stay
+            # (a stray file is safer than a share without its file).
+            logger.error(
+                "Could not re-read slug=%s after a failed insert; the object and"
+                " the quota charge stay (3B-1)",
+                slug,
+            )
+            raise HTTPException(status_code=500, detail="Failed to save share") from exc
 
     # Generate thumbnail for images (fire-and-forget). A thumbnail is a public
     # asset, so none is made for content that is gated or ephemeral.
@@ -389,6 +431,7 @@ async def upload(
     # 40 files: a little over the 20 the handler allows, so its message answers.
     BodyRule(max_bytes=lambda: 20 * _MAX_SIZE_BINARY, max_files=40, room=web_upload_room)
 )
+@finishes_once_started
 async def upload_batch(
     request: Request,
     files: list[UploadFile],
@@ -477,21 +520,40 @@ async def upload_batch(
         )
     except Exception as exc:
         logger.error("Failed to create share_group slug=%s: %s", group_slug, exc)
-        raise HTTPException(status_code=500, detail="Failed to create share group") from exc
+        # The insert can have committed and lost its reply: re-read before
+        # undoing. Committed: the batch goes on — the files name this group.
+        try:
+            still = await asyncio.to_thread(
+                lambda: client.table("share_groups").select("slug").eq("slug", group_slug).execute(),
+            )
+        except Exception as re_exc:
+            logger.error("Re-read of share_group slug=%s failed: %s", group_slug, db_error(re_exc))
+            if quota_claimed is not None:
+                await asyncio.to_thread(refund_anon_quota, ip, quota_claimed)
+            raise HTTPException(status_code=500, detail="Failed to create share group") from re_exc
+        if not still.data:
+            if quota_claimed is not None:
+                await asyncio.to_thread(refund_anon_quota, ip, quota_claimed)
+            raise HTTPException(status_code=500, detail="Failed to create share group") from exc
+        logger.warning("share_groups reply lost for slug=%s; the batch goes on", group_slug)
 
     # Upload each file
     uploaded_files: list[dict] = []
     uploaded_paths: list[str] = []
     share_rows: list[dict] = []  # every row whose insert is tried
 
-    # Pass 2: upload one file at a time.
+    # Pass 2: upload one file at a time (3B-1).
     for file, content_type, size in prepared:
         slug = generate_slug()
         ext = ALLOWED_TYPES[content_type]
         storage_path = f"shares/{slug}.{ext}"
         delete_token = generate_delete_token()
 
-        # Upload to storage
+        # Upload to storage. The path is recorded before the put: a put that
+        # stores and then raises is taken down by the normal undo (3B-1); the
+        # body read is inside the try so its failure gets the same undo
+        # (3B-1).
+        uploaded_paths.append(storage_path)
         try:
             body = stored_body(file.file, size)
             await asyncio.to_thread(
@@ -508,8 +570,6 @@ async def upload_batch(
             if quota_claimed is not None:
                 await asyncio.to_thread(refund_anon_quota, ip, quota_claimed - kept_bytes)
             raise HTTPException(status_code=500, detail=f"Failed to upload {file.filename}") from exc
-
-        uploaded_paths.append(storage_path)
 
         # Extract text (only for text-based files)
         plain_text = None
@@ -616,41 +676,83 @@ def _resolve_expiration(expires_in: str | None) -> int:
         )
 
 
-async def _cleanup_storage(storage_path: str) -> None:
-    """Remove uploaded file from storage (compensating transaction)."""
+async def _row_committed(client, row: dict) -> bool | None:
+    """Whether an insert that raised still committed its row: the re-read is
+    by slug and the row's own delete_token, so it never answers for another
+    request's share. None when the re-read itself fails (cannot tell)."""
+    try:
+        resp = await asyncio.to_thread(
+            lambda: client.table("shares")
+            .select("id")
+            .eq("slug", row["slug"])
+            .eq("delete_token", row["delete_token"])
+            .execute(),
+        )
+    except Exception as exc:
+        logger.warning("Re-read of slug=%s failed: %s", row["slug"], db_error(exc))
+        return None
+    return bool(resp.data)
+
+
+async def _cleanup_storage(storage_path: str) -> bool:
+    """Remove an uploaded file from storage (compensating transaction). The
+    answer says whether the object is really gone: the quota refund happens
+    only for bytes that are (3B-1)."""
     try:
         client = get_admin_client()
         await asyncio.to_thread(
             lambda: client.storage.from_("html-files").remove([storage_path]),
         )
+        return True
     except Exception:
         logger.warning(
             "Failed to cleanup storage path=%s", storage_path, exc_info=True
         )
+        return False
 
 
 async def _cleanup_batch(
     share_rows: list[dict], uploaded_paths: list[str], group_slug: str, client
 ) -> int:
     """Compensating transaction for batch upload failures (A1): the share rows,
-    then the files, then the group. A row that cannot be removed keeps its file
-    and the group; the answer is the bytes that stay stored for such rows."""
+    then the files, then the group. The answer is the bytes that stay stored:
+    a row that cannot be removed keeps its file, and a file whose removal
+    fails keeps its charge (3B-1: refund only what is really gone)."""
     kept = await remove_own_share_rows(share_rows)
     kept_paths = {row["storage_path"] for row in kept}
+    kept_bytes = sum(row["file_size"] for row in kept)
+    sizes = {row["storage_path"]: row["file_size"] for row in share_rows}
     paths = [path for path in uploaded_paths if path not in kept_paths]
+    stuck: list[str] = []
     if paths:
         try:
             await asyncio.to_thread(
                 lambda: client.storage.from_("html-files").remove(paths),
             )
         except Exception:
-            logger.warning("Failed to cleanup batch storage paths=%s", paths, exc_info=True)
-    if kept:
-        return sum(row["file_size"] for row in kept)
-    try:
-        await asyncio.to_thread(
-            lambda: client.table("share_groups").delete().eq("slug", group_slug).execute(),
-        )
-    except Exception:
-        logger.warning("Failed to cleanup share_group slug=%s", group_slug, exc_info=True)
-    return 0
+            # The bulk call failed as a whole; that says nothing about the
+            # single objects. Retry one by one: only the objects that really
+            # could not go keep their bytes (3B-1).
+            logger.warning("Bulk removal of %d batch objects failed; removing one by one", len(paths), exc_info=True)
+            for path in paths:
+                if not await _cleanup_storage(path):
+                    stuck.append(path)
+        # The public thumbnails of the removed files go too; one that is still
+        # being made is caught by the thumbnail recheck (3B-1, Later-1).
+        thumbs = [thumbnail_key(p) for p in paths if p not in stuck]
+        if thumbs:
+            try:
+                await asyncio.to_thread(
+                    lambda: client.storage.from_("html-files").remove(thumbs),
+                )
+            except Exception:
+                logger.warning("Failed to cleanup batch thumbnails=%s", thumbs, exc_info=True)
+    kept_bytes += sum(sizes.get(p, 0) for p in stuck)
+    if not kept:
+        try:
+            await asyncio.to_thread(
+                lambda: client.table("share_groups").delete().eq("slug", group_slug).execute(),
+            )
+        except Exception:
+            logger.warning("Failed to cleanup share_group slug=%s", group_slug, exc_info=True)
+    return kept_bytes
