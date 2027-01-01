@@ -647,8 +647,6 @@ async def set_password(
         password_hash = None
 
     client = get_admin_client()
-    if password_hash and row.get("storage_path"):
-        await remove_thumbnail(row["storage_path"])
     # A failed write's database error carries the password hash in its row: it
     # is logged as class name and SQLSTATE only, and answers the JSON 500 the
     # sibling writers answer.
@@ -665,6 +663,12 @@ async def set_password(
         )
         raise HTTPException(status_code=500, detail="Failed to update share") from exc
 
+    # NEX-157: the preview's removal follows the write, for the same reason as
+    # the PATCH road (app/v1/documents.py): the fire-and-forget preview maker
+    # (app/internal/upload.py) would re-read the still-public row after an
+    # earlier removal and keep a preview stored in between.
+    if password_hash and row.get("storage_path"):
+        await remove_thumbnail(row["storage_path"])
     return {"detail": "Password updated"}
 
 
