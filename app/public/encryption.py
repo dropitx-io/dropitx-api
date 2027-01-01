@@ -98,7 +98,7 @@ class EncryptResponse(BaseModel):
     detail: str = "Share encrypted successfully"
     cleanup_pending: bool = Field(
         default=False,
-        description="The share is encrypted, but an older readable copy could not be removed from storage",
+        description="True when a readable older copy may still be stored for a short time; the server removes it by itself",
     )
 
 
@@ -291,8 +291,13 @@ async def encrypt_share(
     4. Stores the ciphertext under a new key
     5. Moves the row to it and saves the metadata (encrypted, iv, salt) in one
        update, which also sets the share as password-protected
-    6. Removes the old plain object and the plain history copies. When that
-       fails the answer is still a success with `cleanup_pending` true
+    6. Removes what was readable before: the older unencrypted versions,
+       revisions and the thumbnail — permanently, this cannot be undone. The
+       page's uploaded images are not removed, because the decrypted page
+       still shows them. Their public URLs keep working for anyone who has
+       them. When an older copy cannot be removed the answer is still a
+       success with `cleanup_pending` true: a readable copy may remain stored
+       for a short time and the server removes it by itself
 
     Returns the share URL — caller should append the encryption key fragment.
 
@@ -451,6 +456,13 @@ async def reencrypt_share(
     Decrypts with old password, re-encrypts with new password.
     Useful for password rotation or adding double protection.
     Auth: share owner OR delete_token.
+
+    Like encrypt, this removes what was readable before — the older
+    unencrypted versions, revisions, the thumbnail and the replaced
+    ciphertext — permanently, and this cannot be undone. The old password
+    stops working. The page's uploaded images are not removed, because the
+    decrypted page still shows them. Their public URLs keep working for
+    anyone who has them.
 
     The row is read again right before the upload and the row write requires
     the `updated_at` and `storage_path` the handler read to be unchanged, so an

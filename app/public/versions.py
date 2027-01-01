@@ -7,7 +7,7 @@ import logging
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from app.dependencies import User, get_current_user
 from app.internal.content_swap import (
@@ -201,7 +201,10 @@ class RestoreResponse(BaseModel):
     slug: str
     version_num: int
     detail: str
-    cleanup_pending: bool = False  # encrypted again, but a readable copy is still stored
+    cleanup_pending: bool = Field(
+        default=False,
+        description="True when a readable older copy may still be stored for a short time; the server removes it by itself",
+    )
 
 
 def _share_state_conflict() -> HTTPException:
