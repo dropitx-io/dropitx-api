@@ -12,6 +12,7 @@ from pydantic import BaseModel
 
 from app.dependencies import User, get_client_ip, get_optional_user
 from app.internal.cancelled_upload import remove_own_share_rows
+from app.internal.content_swap import finishes_once_started
 from app.internal.stored_file import file_size
 from app.internal.upload_body import (
     BodyRule,
@@ -78,6 +79,7 @@ class MultiFileResponse(BaseModel):
         room=web_upload_room,
     )
 )
+@finishes_once_started
 async def multi_upload(
     request: Request,
     files: List[UploadFile] = File(..., description="Files to upload (up to 20)"),
@@ -170,8 +172,24 @@ async def multi_upload(
             storage_path = f"shares/{slug}/{idx:03d}-{safe_object_name(file.filename or f'file.{ext}')}"
             filename = safe_display_name(file.filename or f"upload.{ext}")
 
-            # Upload to Supabase Storage
+            # Read everything the member needs BEFORE the put. The route runs
+            # to its end on a cancel (finishes_once_started), and the request's
+            # form files are closed while it finishes: a read after the gated
+            # put raised "I/O operation on closed file" and undid a share whose
+            # object was already stored (measured, 3B-1).
             body = stored_body(file.file, size)
+            content_str = text_head(file)
+            plain_text = (
+                extract_text_from_html(content_str)
+                if ext == "html"
+                else extract_text_from_markdown(content_str)
+            )
+            combined_text += plain_text[:2000] + "\n"
+
+            # Upload to Supabase Storage. The path is recorded before the
+            # put: a put that stores and then raises is taken down by the
+            # normal undo (3B-1).
+            uploaded_paths.append(storage_path)
             await asyncio.to_thread(
                 lambda sp=storage_path, cb=body, ct=content_type: put_stored(
                     client.storage.from_("html-files"),
@@ -180,16 +198,6 @@ async def multi_upload(
                     {"content-type": ct, "upsert": "true"},
                 ),
             )
-            uploaded_paths.append(storage_path)
-
-            # Extract text for search
-            content_str = text_head(file)
-            plain_text = (
-                extract_text_from_html(content_str)
-                if ext == "html"
-                else extract_text_from_markdown(content_str)
-            )
-            combined_text += plain_text[:2000] + "\n"
 
             file_records.append({
                 "share_slug": slug,
@@ -242,6 +250,12 @@ async def multi_upload(
             )
             share_id = share_resp.data[0]["id"] if share_resp.data else None
 
+            # A share without its member rows is broken, so a lost or empty
+            # id read-back undoes the upload instead of answering success
+            # (3B-1): the outer handler takes row, members and objects down.
+            if not share_id:
+                raise RuntimeError(f"share id for slug={slug} could not be read back")
+
             if share_id:
                 files_to_insert = []
                 for rec in file_records:
@@ -261,11 +275,11 @@ async def multi_upload(
                 )
 
     except HTTPException:
-        await _undo_upload(share_rows, uploaded_paths, ip, quota_claimed)
+        await _undo_multi_upload(share_rows, uploaded_paths, ip, quota_claimed, slug)
         raise
     except Exception as exc:
         logger.error("Multi-upload failed for slug=%s: %s", slug, db_error(exc))
-        await _undo_upload(share_rows, uploaded_paths, ip, quota_claimed)
+        await _undo_multi_upload(share_rows, uploaded_paths, ip, quota_claimed, slug)
         raise HTTPException(status_code=500, detail="Failed to upload files") from exc
 
     return MultiFileResponse(
@@ -357,26 +371,42 @@ def _resolve_content_type(file: UploadFile) -> str | None:
     return None
 
 
-async def _undo_upload(
-    share_rows: list[dict], uploaded_paths: list[str], ip: str, quota_claimed: int | None
+async def _undo_multi_upload(
+    share_rows: list[dict],
+    uploaded_paths: list[str],
+    ip: str,
+    quota_claimed: int | None,
+    slug: str,
 ) -> None:
-    """Undo a failed upload: the share row (its share_files go with it), then
-    the files. A row that cannot be removed keeps its files and their quota."""
-    if await remove_own_share_rows(share_rows):
-        return
-    for path in uploaded_paths:
-        await _cleanup_storage(path)
-    await asyncio.to_thread(refund_anon_quota, ip, quota_claimed)
+    """Undo a failed multi upload: the share row (its share_files go with
+    it), then the files. The charge is refunded only when everything is
+    really gone; what stayed keeps it, and the answer says so (3B-1)."""
+    something_stayed = bool(share_rows) and bool(await remove_own_share_rows(share_rows))
+    if not something_stayed:
+        for path in uploaded_paths:
+            if not await _cleanup_storage(path):
+                something_stayed = True
+    if quota_claimed is not None and not something_stayed:
+        await asyncio.to_thread(refund_anon_quota, ip, quota_claimed)
+    elif something_stayed:
+        logger.error(
+            "Multi upload slug=%s failed and its undo could not finish;"
+            " the quota charge stays with what is stored (3B-1)",
+            slug,
+        )
 
 
-async def _cleanup_storage(storage_path: str) -> None:
-    """Remove uploaded file from storage (compensating transaction)."""
+async def _cleanup_storage(storage_path: str) -> bool:
+    """Remove an uploaded file from storage (compensating transaction). The
+    answer says whether the object is really gone (3B-1)."""
     try:
         client = get_admin_client()
         await asyncio.to_thread(
             lambda: client.storage.from_("html-files").remove([storage_path]),
         )
+        return True
     except Exception:
         logger.warning(
             "Failed to cleanup storage path=%s", storage_path, exc_info=True
         )
+        return False

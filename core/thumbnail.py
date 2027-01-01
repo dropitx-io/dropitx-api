@@ -101,22 +101,107 @@ async def _thumbnail(content: bytes | BinaryIO, mime_type: str, storage_path: st
 
         thumb_path = thumbnail_key(storage_path)
 
-        # Upload thumbnail to storage
+        # Upload thumbnail to storage. A put that raises can still have
+        # stored the thumbnail (lost reply), so the recheck below runs in
+        # doubt too, not only on success (3B-1, Later-1).
         client = get_admin_client()
-        await asyncio.to_thread(
-            lambda: client.storage.from_("html-files").upload(
-                thumb_path,
-                thumb_bytes,
-                file_options={"content-type": "image/jpeg", "upsert": "true"},
-            ),
-        )
+        try:
+            await asyncio.to_thread(
+                lambda: client.storage.from_("html-files").upload(
+                    thumb_path,
+                    thumb_bytes,
+                    file_options={"content-type": "image/jpeg", "upsert": "true"},
+                ),
+            )
+        except Exception:
+            # In doubt: remove without looking. A missing preview is fine, a
+            # public one is not.
+            await _remove_late_thumbnail(client, thumb_path)
+            return None
 
         logger.info("Thumbnail generated: %s", thumb_path)
+        # A public thumbnail may only outlive its request while its share is
+        # still plain, unlimited and live. The row can change while the
+        # decoder runs — an encrypt or rewrite moves storage_path, a
+        # set-password gates the share, a delete or a batch rollback removes
+        # the row — so the share is read again after the store (3B-1, Later-1).
+        if not await _share_still_plain(storage_path):
+            await _remove_late_thumbnail(client, thumb_path)
+            return None
         return public_object_url("html-files", thumb_path)
 
     except Exception as exc:
         logger.warning("Thumbnail generation failed for %s: %s", storage_path, exc)
         return None
+
+
+async def _remove_late_thumbnail(client, thumb_path: str) -> None:
+    """Remove a late thumbnail; a failed removal is tried once more after a
+    short wait. When both fail it stays: the next encrypt, restore or
+    set-password of its share removes it again, and a deleted share has no
+    next transition, so a manual removal is the last resort. Mamori judges
+    this trade-off (3B-1, Later-1)."""
+    for attempt in (1, 2):
+        try:
+            await asyncio.to_thread(
+                lambda: client.storage.from_("html-files").remove([thumb_path]),
+            )
+            return
+        except Exception:
+            logger.warning(
+                "Failed to remove the late thumbnail %s (attempt %d)",
+                thumb_path,
+                attempt,
+                exc_info=True,
+            )
+            if attempt == 1:
+                await asyncio.sleep(2)
+
+
+async def _share_still_plain(storage_path: str) -> bool:
+    """Whether the share that owns `storage_path` may still show a public
+    thumbnail. Read failure answers False: a missing preview is fine, a
+    public one is not."""
+    try:
+        resp = await asyncio.to_thread(
+            lambda: get_admin_client()
+            .table("shares")
+            .select(
+                "storage_path, encrypted, enc_version, password_hash,"
+                " max_downloads, burn_after_reading, one_time_download,"
+                " expires_at"
+            )
+            .eq("storage_path", storage_path)
+            .limit(1)
+            .execute(),
+        )
+    except Exception:
+        logger.warning(
+            "Could not re-read the share of %s; removing its thumbnail",
+            storage_path,
+            exc_info=True,
+        )
+        return False
+    rows = resp.data or []
+    if not rows or rows[0].get("storage_path") != storage_path:
+        return False
+    row = rows[0]
+    if row.get("encrypted") or row.get("enc_version") is not None:
+        return False
+    if row.get("password_hash"):
+        return False
+    if row.get("max_downloads") is not None or row.get("burn_after_reading") or row.get("one_time_download"):
+        return False
+    expires_at = row.get("expires_at")
+    if expires_at:
+        from datetime import datetime, timezone
+
+        try:
+            if datetime.fromisoformat(str(expires_at).replace("Z", "+00:00")) < datetime.now(timezone.utc):
+                return False
+        except ValueError:
+            return False
+    return True
 
 
 def _generate_thumb_bytes(content: bytes | BinaryIO) -> bytes | None:

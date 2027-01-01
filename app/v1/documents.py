@@ -21,6 +21,7 @@ from app.internal.content_swap import (
     retire_object,
     sweep_share_objects,
 )
+from app.internal.content_swap import finishes_once_started
 from app.internal.storage import ensure_storage_capacity
 from app.internal.upload_body import DOCUMENT_BODY, UploadRoute, bounded_body, call_dependency
 from app.v1.document_helpers import (
@@ -207,6 +208,7 @@ _DOCUMENT_WRITE = replace(DOCUMENT_BODY, before_read=_write_key_first)
 
 @router.post("", response_model=DocumentResponse, status_code=201, summary="Create document")
 @bounded_body(_DOCUMENT_WRITE)
+@finishes_once_started
 async def create_document(
     body: DocumentCreate,
     response: Response,
@@ -235,7 +237,15 @@ async def create_document(
             ),
         )
     except Exception as exc:
+        # A put that raised can still have stored the object (lost reply):
+        # take it down best effort (3B-1).
         logger.error("Storage upload failed for %s: %s", storage_path, exc)
+        try:
+            await asyncio.to_thread(
+                lambda: client.storage.from_(_STORAGE_BUCKET).remove([storage_path]),
+            )
+        except Exception:
+            logger.warning("Could not remove %s after a failed put", storage_path, exc_info=True)
         raise HTTPException(status_code=500, detail="Failed to upload document") from exc
 
     row_data = {
@@ -271,13 +281,49 @@ async def create_document(
         share_row = resp.data[0]
     except Exception as exc:
         logger.error("Share insert failed: %s", db_error(exc))
+        # The insert can have committed and lost its reply: re-read before
+        # undoing, or the answer deletes a stored document behind its row.
+        committed: bool | None
         try:
-            await asyncio.to_thread(
-                lambda: client.storage.from_(_STORAGE_BUCKET).remove([storage_path]),
+            re_resp = await asyncio.to_thread(
+                lambda: client.table("shares")
+                .select("id")
+                .eq("slug", slug)
+                .eq("delete_token", row_data["delete_token"])
+                .execute(),
             )
-        except Exception:
-            pass
-        raise HTTPException(status_code=500, detail="Failed to create document") from exc
+            committed = bool(re_resp.data)
+        except Exception as re_exc:
+            logger.error("Re-read of document slug=%s failed: %s", slug, db_error(re_exc))
+            committed = None
+        if committed is True:
+            logger.warning(
+                "Insert reply lost for slug=%s; the document stays and the answer is success",
+                slug,
+            )
+            share_row = (await asyncio.to_thread(
+                lambda: client.table("shares")
+                .select("*")
+                .eq("slug", slug)
+                .eq("delete_token", row_data["delete_token"])
+                .execute(),
+            )).data[0]
+        elif committed is False:
+            try:
+                await asyncio.to_thread(
+                    lambda: client.storage.from_(_STORAGE_BUCKET).remove([storage_path]),
+                )
+            except Exception:
+                pass
+            raise HTTPException(status_code=500, detail="Failed to create document") from exc
+        else:
+            # Cannot tell: the object stays (a stray file is safer than a
+            # document without its file), the answer is an error.
+            logger.error(
+                "Could not re-read document slug=%s after a failed insert; the object stays (3B-1)",
+                slug,
+            )
+            raise HTTPException(status_code=500, detail="Failed to create document") from exc
 
     if auth.team_id:
         try:

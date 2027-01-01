@@ -9,7 +9,9 @@ from fastapi import APIRouter, Depends, HTTPException, Request, UploadFile, Form
 from fastapi.exceptions import HTTPException as HTTPExc
 
 from app.dependencies import get_client_ip
+from app.internal.content_swap import finishes_once_started
 from app.internal.stored_file import file_size
+
 from app.internal.upload_body import (
     BodyRule,
     Room,
@@ -198,6 +200,7 @@ async def _file_request_room(request: Request) -> Room:
 
 @router.post("/requests/{slug}/upload", tags=["File Requests"], summary="Upload a file to a request (anonymous)")
 @bounded_body(BodyRule(max_bytes=lambda: _MAX_FILE_BYTES, room=_file_request_room))
+@finishes_once_started
 async def upload_to_file_request(
     request: Request,
     slug: str,
@@ -304,7 +307,9 @@ async def upload_to_file_request(
     if uploader_email and "\x00" in uploader_email:
         raise HTTPExc(status_code=400, detail="Uploader email contains a NUL character.")
 
-    # Upload to Supabase Storage
+    # Upload to Supabase Storage. The body read is inside the try: a failure
+    # there (a spooled-file rollover, a failed handle dup) gets the same
+    # best-effort takedown and the clean 500 (3B-1).
     try:
         body = stored_body(file.file, size)
         await asyncio.to_thread(
@@ -316,7 +321,16 @@ async def upload_to_file_request(
             ),
         )
     except Exception as exc:
+        # A put or a body read that raised can still have stored the object
+        # (lost reply):
+        # take it down best effort (3B-1).
         logger.error("Storage upload failed for file request %s: %s", slug, exc)
+        try:
+            await asyncio.to_thread(
+                lambda: client.storage.from_("html-files").remove([storage_path]),
+            )
+        except Exception:
+            logger.warning("Could not remove %s after a failed put", storage_path, exc_info=True)
         raise HTTPExc(status_code=500, detail="Failed to upload file") from exc
 
     # Insert upload record
@@ -337,14 +351,43 @@ async def upload_to_file_request(
         )
     except Exception as exc:
         logger.error("DB insert failed for file request upload: %s", exc)
-        # Cleanup storage
+        # The insert can have committed and lost its reply: re-read before
+        # undoing, or the answer deletes a stored file behind its row.
+        committed: bool | None
         try:
-            await asyncio.to_thread(
-                lambda: client.storage.from_("html-files").remove([storage_path]),
+            re_resp = await asyncio.to_thread(
+                lambda: client.table("file_request_uploads")
+                .select("id")
+                .eq("file_request_id", request_id)
+                .eq("storage_path", storage_path)
+                .execute(),
             )
-        except Exception:
-            pass
-        raise HTTPExc(status_code=500, detail="Failed to save upload") from exc
+            committed = bool(re_resp.data)
+        except Exception as re_exc:
+            logger.error("Re-read of the upload for request %s failed: %s", request_id, re_exc)
+            committed = None
+        if committed is True:
+            logger.warning(
+                "Upload row reply lost for request %s (%s); the file stays and the answer is success",
+                request_id, storage_path,
+            )
+            upload_resp = re_resp
+        elif committed is False:
+            try:
+                await asyncio.to_thread(
+                    lambda: client.storage.from_("html-files").remove([storage_path]),
+                )
+            except Exception:
+                pass
+            raise HTTPExc(status_code=500, detail="Failed to save upload") from exc
+        else:
+            # Cannot tell: the object stays with its row if there is one
+            # (a stray file is safer than a row without its file).
+            logger.error(
+                "Could not re-read the upload for request %s (%s); the object stays (3B-1)",
+                request_id, storage_path,
+            )
+            raise HTTPExc(status_code=500, detail="Failed to save upload") from exc
 
     upload_row = upload_resp.data[0] if upload_resp.data else upload_data
 
@@ -362,32 +405,27 @@ async def upload_to_file_request(
             exc,
         )
         claimed = "error"
+
+    # One shape for both claim outcomes: object first, then the row. The
+    # answer is False when something could not go — then what stayed keeps
+    # its slot and the count is not written (3B-1).
     if claimed is None or claimed == "error":
-        try:
-            await asyncio.to_thread(
-                lambda: client.table("file_request_uploads")
-                .delete()
-                .eq("id", upload_row["id"])
-                .execute(),
-            )
-        except Exception as undo_exc:
+        undone = await _undo_file_request_upload(client, storage_path, upload_row)
+        if claimed is None:
+            # Full: nothing was counted, so the count is not written.
+            raise HTTPExc(status_code=400, detail=f"Maximum {req['max_files']} files allowed for this request")
+        if undone:
+            try:
+                await _refund_file_request_slot(client, request_id)
+            except Exception as count_exc:
+                logger.error("Slot-count refund for request %s failed: %s", request_id, count_exc)
+        else:
             logger.error(
-                "Undo of upload %s (%s) failed: %s", upload_row.get("id", ""), storage_path, undo_exc
-            )
-        try:
-            await asyncio.to_thread(
-                lambda: client.storage.from_("html-files").remove([storage_path]),
-            )
-        except Exception as undo_exc:
-            logger.error(
-                "Undo of object %s for upload %s failed: %s",
-                storage_path,
+                "Upload %s (%s) stays with its claimed slot after a failed claim (3B-1)",
                 upload_row.get("id", ""),
-                undo_exc,
+                storage_path,
             )
-        if claimed == "error":
-            raise HTTPExc(status_code=500, detail="Failed to save upload")
-        raise HTTPExc(status_code=400, detail=f"Maximum {req['max_files']} files allowed for this request")
+        raise HTTPExc(status_code=500, detail="Failed to save upload")
 
     return {
         "id": upload_row.get("id", ""),
@@ -396,3 +434,78 @@ async def upload_to_file_request(
         "mime_type": content_type,
         "message": "File uploaded successfully",
     }
+
+
+async def _undo_file_request_upload(client, storage_path: str, upload_row: dict) -> bool:
+    """Take a refused or failed-claim upload down: the object first, then its
+    row. False when something could not be removed — what stayed keeps its
+    slot, and the caller does not write the count."""
+    try:
+        await asyncio.to_thread(
+            lambda: client.storage.from_("html-files").remove([storage_path]),
+        )
+    except Exception as undo_exc:
+        logger.error(
+            "Undo of object %s for upload %s failed: %s",
+            storage_path,
+            upload_row.get("id", ""),
+            undo_exc,
+        )
+        return False
+    try:
+        await asyncio.to_thread(
+            lambda: client.table("file_request_uploads")
+            .delete()
+            .eq("id", upload_row["id"])
+            .execute(),
+        )
+    except Exception as undo_exc:
+        logger.error(
+            "Undo of upload %s (%s) failed: %s", upload_row.get("id", ""), storage_path, undo_exc
+        )
+        return False
+    return True
+
+
+async def _refund_file_request_slot(client, request_id) -> None:
+    """Set the request's count and bytes from its upload rows, with the
+    current upload_count in the WHERE (the claim's own pattern). One query
+    carries the sizes; its length is the count."""
+    for _ in range(_MAX_CLAIM_ROUNDS):
+        cur = await asyncio.to_thread(
+            lambda: client.table("file_requests")
+            .select("upload_count")
+            .eq("id", request_id)
+            .execute(),
+        )
+        rows = cur.data or []
+        if not rows:
+            return
+        owned = await asyncio.to_thread(
+            lambda: client.table("file_request_uploads")
+            .select("file_size")
+            .eq("file_request_id", request_id)
+            .execute(),
+        )
+        real_count = len(owned.data or [])
+        real_bytes = sum(u["file_size"] or 0 for u in owned.data or [])
+        updated = await asyncio.to_thread(
+            lambda c=rows[0]["upload_count"], n=real_count, b=real_bytes: client.table(
+                "file_requests"
+            )
+            .update({"upload_count": n, "total_size_bytes": b})
+            .eq("id", request_id)
+            .eq("upload_count", c)
+            .execute(),
+        )
+        if updated.data:
+            return
+    # Every round raced a concurrent writer; after the last one the count is
+    # still not written. Say so once, instead of returning without a word
+    # (3B-1 review).
+    logger.warning(
+        "Slot refund for file request %s gave up after %d rounds;"
+        " its count is not written",
+        request_id,
+        _MAX_CLAIM_ROUNDS,
+    )

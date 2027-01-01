@@ -18,7 +18,6 @@ import secrets
 
 from fastapi import HTTPException
 
-from app.internal.upload import ALLOWED_TYPES, EXT_MAP
 from core.db import db_error
 from core.supabase import get_admin_client
 from core.thumbnail import remove_thumbnail, thumbnail_key
@@ -192,6 +191,10 @@ async def sweep_share_objects(slug: str) -> None:
     ``shares/x.v2.html`` and ``shares/x.v2/``, the live objects of the other
     share ``x.v2`` (security High-1 of PR #77). A slug cannot carry ``/``, so
     the directory prefixes match this slug only."""
+    # A local import: app.internal.upload imports this module for
+    # finishes_once_started, so a module-level import would be circular.
+    from app.internal.upload import ALLOWED_TYPES, EXT_MAP
+
     store = get_admin_client().storage
     exact = sorted(
         {
