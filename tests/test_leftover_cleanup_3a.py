@@ -20,7 +20,7 @@ import json
 import time
 from uuid import uuid4
 
-from core.db import StorageBucket
+from core.db import QueryBuilder, StorageBucket
 from core.thumbnail import thumbnail_key
 from tests.conftest import unique_ip
 from tests.test_e2ee import _encrypt_slug, make_container, object_bytes, row_of
@@ -77,10 +77,12 @@ def _plant_late_image(seed, tag: str, owner_id: str) -> str:
 # L1: the switch decides; before it nothing public is removed
 # ---------------------------------------------------------------------------
 
-def test_l1_failed_encrypt_keeps_the_image_thumbnail(client, seed, monkeypatch):
-    """An image share: its thumbnail exists (the upload made it), and prepare
-    removed it before the switch — a failed encrypt left the plain image
-    share without its public thumbnail (Kensa's F-1)."""
+def test_l1_a_failed_switch_keeps_the_image_thumbnail(client, seed, monkeypatch):
+    """An image share: its thumbnail exists (the upload made it), the record
+    is written listing it, and then the row switch fails. The share stays
+    plain and keeps its public thumbnail — prepare no longer removes it
+    before the switch (Kensa's F-1: the old version faulted the container
+    upload, which happens before the record, and passed on main)."""
     from tests.test_page_images import IMG_BYTES
     owner = seed.user()
     from tests.conftest import act_as
@@ -100,15 +102,16 @@ def test_l1_failed_encrypt_keeps_the_image_thumbnail(client, seed, monkeypatch):
     html0.upload(thumb, b"thumb-bytes", file_options={"content-type": "image/jpeg"})
     assert object_bytes(html0, thumb) is not None
 
-    original_upload = StorageBucket.upload
+    real_execute = QueryBuilder.execute
 
-    def upload_boom(self, path, file, file_options=None):
-        # only the fresh ciphertext key fails; the prepare record still lands
-        if path.startswith(f"shares/{slug}/"):
-            raise RuntimeError("ciphertext upload failed")
-        return original_upload(self, path, file, file_options)
+    def switch_boom(qb):
+        # only the row switch fails: the record is written first, listing
+        # the thumbnail, and the switch answers nothing
+        if qb._table == "shares" and qb._op == "update" and "enc_version" in qb._payload:
+            raise ConnectionError("the row switch failed")
+        return real_execute(qb)
 
-    monkeypatch.setattr(StorageBucket, "upload", upload_boom)
+    monkeypatch.setattr(QueryBuilder, "execute", switch_boom)
     container, dek = make_container(canary=f"3A-L1-{slug}")
     resp = _encrypt_slug(client, slug, container, dek)
     monkeypatch.undo()
@@ -210,6 +213,11 @@ def test_l2_a_failed_record_update_is_not_a_clean_success(client, seed, monkeypa
 # ---------------------------------------------------------------------------
 
 def test_l3_the_loop_pages_past_the_first_page(client, seed, monkeypatch):
+    """The loop's listing follows S3 continuation tokens: more than one page
+    of records is read, and a record beyond the first page is cleared. On
+    main the loop used `list` (MaxKeys=1000, no continuation), so the record
+    past the first 1000 stayed behind (Kensa's F-2: the old version patched
+    `list`, which the loop no longer calls, and proved nothing)."""
     owner = seed.user()
     img, slug, row = _page_share(client, seed, owner)
     container, dek = make_container(canary=f"3A-L3-{slug}")
@@ -217,21 +225,34 @@ def test_l3_the_loop_pages_past_the_first_page(client, seed, monkeypatch):
     row = row_of(seed, slug)
 
     html = html_files(seed)
-    for _ in range(12):
+    for _ in range(1005):
         _plant_record(html, row)
 
-    original_list = StorageBucket.list
+    # the first listing call answers only 5 keys, forcing a real S3
+    # truncation and a continuation token for the rest
+    real_client = html._client()
+    real_list = real_client.list_objects_v2
+    calls = {"first": 0}
 
-    def list_clamped(self, prefix="", limit=1000):
-        # the shared helper keeps its contract; only the page size shrinks
-        return original_list(self, prefix, limit=5)
+    def paged(**kwargs):
+        if calls["first"] == 0 and "ContinuationToken" not in kwargs:
+            calls["first"] += 1
+            kwargs = dict(kwargs, MaxKeys=5)
+        return real_list(**kwargs)
 
-    monkeypatch.setattr(StorageBucket, "list", list_clamped)
+    class Shim:
+        def __getattr__(self, name):
+            return getattr(real_client, name)
+
+        def list_objects_v2(self, **kwargs):
+            return paged(**kwargs)
+
+    monkeypatch.setattr(StorageBucket, "_client", lambda self: Shim())
     from app.internal.plain_leftovers import cleanup_plain_leftovers
 
     cleared = asyncio.run(cleanup_plain_leftovers())
     monkeypatch.undo()
-    assert cleared >= 12
+    assert cleared >= 1005
     assert html.list(prefix=f"cleanup/plain/{row['id']}/") == []
 
 

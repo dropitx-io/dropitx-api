@@ -8,6 +8,7 @@ share is the old one or the new one, never a mix.
 from __future__ import annotations
 
 import asyncio
+import json
 import uuid
 
 import pytest
@@ -486,14 +487,22 @@ def test_plain_revisions_left_by_a_failed_removal_are_not_served(client, seed, m
 
 
 @pytest.mark.parametrize("route", ["password", "container"])
-def test_a_thumbnail_that_cannot_be_removed_leaves_the_share_as_it_was(
+def test_a_thumbnail_that_cannot_be_removed_is_pending_and_goes_by_the_loop(
     route, client, seed, monkeypatch
 ):
+    """NEX-65 3A (L-1): the switch decides, so a thumbnail removal that fails
+    no longer fails the encryption. The answer says the cleanup is pending,
+    the record lists the thumbnail, the public thumbnail stays until the
+    cleanup loop removes it and then the record."""
     owner = seed.user()
     act_as(owner)
     share = seed.share(owner, content_text="private body")
     slug = share["slug"]
     before = row_of(seed, share)
+    thumb = thumbnail_key(before["storage_path"])
+    seed.db.storage.from_("html-files").upload(
+        thumb, b"jpg", file_options={"content-type": "image/jpeg"}
+    )
     real_remove = StorageBucket.remove
 
     def remove(bucket, paths):
@@ -514,12 +523,25 @@ def test_a_thumbnail_that_cannot_be_removed_leaves_the_share_as_it_was(
             data={"dek_wrapped_owner": dek},
             headers=unique_ip(),
         )
+    monkeypatch.undo()
 
-    assert resp.status_code == 500, resp.text
-    assert row_of(seed, share) == before
-    assert keys_of(seed, slug) == [("html-files", before["storage_path"])]
+    # encrypted, with the cleanup pending: the old failure is gone
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["cleanup_pending"] is True
+    after = row_of(seed, share)
+    assert after.get("encrypted") or after.get("enc_version") is not None
+
+    # the record lists the thumbnail and the public thumbnail is still open
+    keys = records_of(seed, share["id"])
+    assert len(keys) == 1
+    record = json.loads(seed.db.storage.from_("html-files").download(keys[0]))
+    assert thumb in record["thumbnails"]
+    assert stored(seed, "html-files", thumb) == b"jpg"
+
+    # one loop run removes the thumbnail and then the record
+    assert asyncio.run(cleanup_plain_leftovers()) >= 1
+    assert stored(seed, "html-files", thumb) is None
     assert records_of(seed, share["id"]) == []
-    sweep(seed, slug)
 
 
 # ---------------------------------------------------------------------------

@@ -217,7 +217,10 @@ async def sweep_share_objects(slug: str) -> None:
     # Every swept object's public thumbnail goes too: thumbnail_key maps every
     # shares/<slug>.<ext> to one key, so a swept image left a readable thumb
     # behind (NEX-65 3A, Mamori's L-4). The slug cannot carry a slash, so a
-    # thumbnail under these keys belongs to this slug alone.
+    # thumbnail under these keys belongs to this slug alone — except a dotted
+    # neighbour with no extension (`x`'s sweep maps `x.v2`, whose thumbnail
+    # collides with `x`'s own key); no current route creates that case
+    # (Kensa's I-2).
     thumbs = list(dict.fromkeys(thumbnail_key(k) for k in all_keys))
     if thumbs:
         try:

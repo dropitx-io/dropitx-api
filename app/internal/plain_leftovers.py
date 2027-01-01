@@ -41,9 +41,12 @@ def _is_encrypted(row: dict) -> bool:
 async def record_plain_past(
     client, share: dict, live_paths: list[str], image_keys: list[str] | None = None
 ) -> str:
-    """Call before the switch. Removes the public thumbnails, which no route
-    can hide, and records everything else that is readable now. Raises 500,
-    with the share unchanged, when either cannot be done."""
+    """Call before the switch. Records everything readable now, including
+    the public thumbnails: they are listed in the record's `thumbnails`
+    field and removed after the switch and by the cleanup loop — never
+    here, so a failed or cancelled write keeps a plain share's thumbnails
+    (NEX-65 3A). Raises 500, with the share unchanged, when the record
+    cannot be written."""
     slug, share_id = share["slug"], share["id"]
     store = client.storage.from_(_BUCKET)
     try:
