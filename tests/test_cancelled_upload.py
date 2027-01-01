@@ -293,10 +293,15 @@ async def test_x3_publish_cancelled_cleanup_failure_keeps_the_row(client, seed, 
 
 
 # ---------------------------------------------------------------------------
-# X4 — a second cancel while the handler waits: the row is kept (publish)
+# X4 — a second cancel while the handler waits: the undo still runs (publish)
 # ---------------------------------------------------------------------------
 
-async def test_x4_publish_second_cancel_keeps_the_row(client, seed, monkeypatch, caplog):
+async def test_x4_publish_second_cancel_does_not_stop_the_undo(client, seed, monkeypatch, caplog):
+    """A second cancel while the handler waits cannot strand the pair: the
+    undo runs in a task of its own and finishes once the thread is out of
+    its gate. (3B-2 reworded X4: the short-circuit it pinned — row kept,
+    'its end was not awaited' — was the bug the cancel guard in
+    test_row_first_create_undo.py caught; red on 0e8a66b.)"""
     user = seed.user()
     slug = f"cx-{uuid.uuid4().hex[:10]}"
     gate = _gate_upload(monkeypatch)
@@ -308,13 +313,18 @@ async def test_x4_publish_second_cancel_keeps_the_row(client, seed, monkeypatch,
     task.cancel()  # the second cancel, as at the end of a graceful shutdown
     with pytest.raises(asyncio.CancelledError):
         await task
-    gate.set()  # release the stub at the end
-    await asyncio.sleep(0.5)
-    assert _row_for(slug) is not None, "the row must be kept when the end was not awaited"
-    assert "was not awaited" in caplog.text
-    # The thread stored the object before failing; clean the pair here.
-    get_admin_client().storage.from_("html-files").remove([row["storage_path"]])
-    get_admin_client().table("shares").delete().eq("slug", slug).execute()
+    gate.set()  # release the stub; the undo takes the pair down
+    for _ in range(50):
+        if _row_for(slug) is None:
+            break
+        await asyncio.sleep(0.2)
+    assert _row_for(slug) is None, "the second cancel stranded the row"
+    bucket = get_admin_client().storage.from_("html-files")
+    for _ in range(50):
+        if not bucket.list(prefix=row["storage_path"]):
+            break
+        await asyncio.sleep(0.2)
+    assert not bucket.list(prefix=row["storage_path"]), "the second cancel left the object"
 
 
 # ---------------------------------------------------------------------------

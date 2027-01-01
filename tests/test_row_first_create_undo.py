@@ -40,6 +40,24 @@ from tests.test_page_images import IMG_BYTES
 _PNG = IMG_BYTES
 
 
+def _snapshot(seed):
+    """Everything this test could leave behind, before it starts."""
+    bucket = seed.db.storage.from_("html-files")
+    return {
+        "objs": set(bucket.list(prefix="shares/")),
+        "rows": {r["id"] for r in seed.db.table("shares").select("id").execute().data},
+    }
+
+
+def _back_to(seed, snap):
+    """True once the bucket and the shares table hold exactly the snapshot —
+    nothing added (and, for the undo tests, nothing of ours left)."""
+    bucket = seed.db.storage.from_("html-files")
+    return set(bucket.list(prefix="shares/")) == snap["objs"] and {
+        r["id"] for r in seed.db.table("shares").select("id").execute().data
+    } == snap["rows"]
+
+
 def _b64url(raw: bytes) -> str:
     import base64
 
@@ -112,6 +130,7 @@ def test_cli_lost_row_reply_completes_and_answers_200(client, seed, monkeypatch)
 def test_cli_lost_put_reply_removes_row_and_object(client, seed, monkeypatch):
     """The put stores the object and then raises: both the row and the
     stored object are gone — no orphan byte behind a dead link."""
+    snap = _snapshot(seed)
     put_stores_then_raises(monkeypatch)
     resp = client.post(
         "/api/cli/upload",
@@ -120,14 +139,13 @@ def test_cli_lost_put_reply_removes_row_and_object(client, seed, monkeypatch):
     )
     monkeypatch.undo()
     assert resp.status_code == 500
-    html = seed.db.storage.from_("html-files")
-    assert wait_for(lambda: not html.list(prefix="shares/")), "the object stayed"
-    assert wait_for(lambda: not seed.db.table("shares").select("id").execute().data), "the row stayed"
+    assert wait_for(lambda: _back_to(seed, snap)), "the object or the row stayed"
 
 
 def test_cli_in_doubt_re_read_keeps_row_and_logs_it(client, seed, monkeypatch, caplog):
     """The insert commits, its reply is lost and the re-read fails: the row
     is kept (fail closed) and the log names the slug and a request id."""
+    snap = _snapshot(seed)
     insert_fault(monkeypatch, "shares", "lost")
     # make the re-read's shares select raise, without touching the insert
     from core.db import QueryBuilder
@@ -148,13 +166,15 @@ def test_cli_in_doubt_re_read_keeps_row_and_logs_it(client, seed, monkeypatch, c
         )
     monkeypatch.undo()
     assert resp.status_code == 500
-    rows = seed.db.table("shares").select("id").execute().data
-    assert len(rows) == 1, "the kept row was removed"
+    new = {
+        r["id"] for r in seed.db.table("shares").select("id").execute().data
+    } - snap["rows"]
+    assert len(new) == 1, "the kept row was removed"
     assert caplog.records, "nothing was logged"
     text = caplog.records[-1].getMessage()
     assert "slug=" in text and "request_id=" in text, text
-    for row in rows:
-        seed.db.table("shares").delete().eq("id", row["id"]).execute()
+    for row_id in new:
+        seed.db.table("shares").delete().eq("id", row_id).execute()
 
 
 def test_cli_slug_taken_answers_409_and_touches_nothing(client, seed):
@@ -175,6 +195,7 @@ def test_cli_slug_taken_answers_409_and_touches_nothing(client, seed):
 
 def test_cli_failed_row_insert_leaves_nothing(client, seed, monkeypatch):
     """A plain insert failure (no commit): nothing stored, nothing left."""
+    snap = _snapshot(seed)
     insert_fault(monkeypatch, "shares", "fail")
     resp = client.post(
         "/api/cli/upload",
@@ -183,23 +204,21 @@ def test_cli_failed_row_insert_leaves_nothing(client, seed, monkeypatch):
     )
     monkeypatch.undo()
     assert resp.status_code == 500
-    assert wait_for(lambda: not seed.db.table("shares").select("id").execute().data)
-    assert wait_for(lambda: not seed.db.storage.from_("html-files").list(prefix="shares/"))
+    assert wait_for(lambda: _back_to(seed, snap)), "something was left behind"
 
 
 async def test_cli_cancelled_during_upload_removes_row_and_object(client, seed, monkeypatch):
     """A cancel during the object write: the undo takes both down. Red on
     0e8a66b — the undo there was cut short by a re-delivered cancellation
     and left both behind; fixed in cancelled_upload.py."""
+    snap = _snapshot(seed)
     state = await cancel_during(
         monkeypatch, "shares/", 0, "POST", "/api/cli/upload",
         files={"file": ("a.txt", b"hello world", "text/plain")},
         headers=unique_ip(),
     )
     assert state["paths"], "no object write happened"
-    html = seed.db.storage.from_("html-files")
-    assert wait_for(lambda: not html.list(prefix="shares/")), "the object stayed"
-    assert wait_for(lambda: not seed.db.table("shares").select("id").execute().data), "the row stayed"
+    assert wait_for(lambda: _back_to(seed, snap)), "the object or the row stayed"
 
 
 # ---------------------------------------------------------------------------
@@ -222,6 +241,7 @@ def test_cli_text_lost_row_reply_completes_and_answers_200(client, seed, monkeyp
 
 
 def test_cli_text_lost_put_reply_removes_row_and_object(client, seed, monkeypatch):
+    snap = _snapshot(seed)
     put_stores_then_raises(monkeypatch)
     resp = client.post(
         "/api/cli/upload/text",
@@ -230,9 +250,7 @@ def test_cli_text_lost_put_reply_removes_row_and_object(client, seed, monkeypatc
     )
     monkeypatch.undo()
     assert resp.status_code == 500
-    html = seed.db.storage.from_("html-files")
-    assert wait_for(lambda: not html.list(prefix="shares/")), "the object stayed"
-    assert wait_for(lambda: not seed.db.table("shares").select("id").execute().data), "the row stayed"
+    assert wait_for(lambda: _back_to(seed, snap)), "the object or the row stayed"
 
 
 def test_cli_text_slug_taken_answers_409_and_touches_nothing(client, seed):
@@ -267,13 +285,12 @@ def test_publish_lost_row_reply_completes_and_answers_200(client, seed, monkeypa
 
 def test_publish_lost_put_reply_removes_row_and_object(client, seed, monkeypatch):
     act_as(seed.user())
+    snap = _snapshot(seed)
     put_stores_then_raises(monkeypatch)
     resp = client.post("/api/publish", json={"content": "<p>hello</p>"}, headers=unique_ip())
     monkeypatch.undo()
     assert resp.status_code == 500
-    html = seed.db.storage.from_("html-files")
-    assert wait_for(lambda: not html.list(prefix="shares/")), "the object stayed"
-    assert wait_for(lambda: not seed.db.table("shares").select("id").execute().data), "the row stayed"
+    assert wait_for(lambda: _back_to(seed, snap)), "the object or the row stayed"
 
 
 def test_publish_slug_taken_answers_409_and_touches_nothing(client, seed):
@@ -318,6 +335,7 @@ def test_encrypted_lost_put_reply_removes_row_and_container(client, seed, monkey
     """Row 7's put-failure path already takes both down (main's behaviour,
     kept — this pins it through the rework)."""
     act_as(seed.user())
+    snap = _snapshot(seed)
     put_stores_then_raises(monkeypatch)
     resp = client.post(
         "/api/encrypted",
@@ -327,13 +345,12 @@ def test_encrypted_lost_put_reply_removes_row_and_container(client, seed, monkey
     )
     monkeypatch.undo()
     assert resp.status_code == 500
-    html = seed.db.storage.from_("html-files")
-    assert wait_for(lambda: not html.list(prefix="shares/")), "the container stayed"
-    assert wait_for(lambda: not seed.db.table("shares").select("id").execute().data), "the row stayed"
+    assert wait_for(lambda: _back_to(seed, snap)), "the container or the row stayed"
 
 
 def test_encrypted_in_doubt_re_read_keeps_row_and_logs_it(client, seed, monkeypatch, caplog):
     act_as(seed.user())
+    snap = _snapshot(seed)
     insert_fault(monkeypatch, "shares", "lost")
     from core.db import QueryBuilder
 
@@ -354,13 +371,15 @@ def test_encrypted_in_doubt_re_read_keeps_row_and_logs_it(client, seed, monkeypa
         )
     monkeypatch.undo()
     assert resp.status_code == 500
-    rows = seed.db.table("shares").select("id").execute().data
-    assert len(rows) == 1, "the kept row was removed"
+    new = {
+        r["id"] for r in seed.db.table("shares").select("id").execute().data
+    } - snap["rows"]
+    assert len(new) == 1, "the kept row was removed"
     assert caplog.records, "nothing was logged"
     text = caplog.records[-1].getMessage()
     assert "slug=" in text and "request_id=" in text, text
-    for row in rows:
-        seed.db.table("shares").delete().eq("id", row["id"]).execute()
+    for row_id in new:
+        seed.db.table("shares").delete().eq("id", row_id).execute()
 
 
 def test_encrypted_slug_taken_answers_409_and_touches_nothing(client, seed):
