@@ -25,14 +25,16 @@ import threading
 import uuid
 
 import pytest
+from fastapi import HTTPException
 from fastapi.datastructures import UploadFile
 from starlette.requests import Request
 
 from app.dependencies import User
+from app.internal import cancelled_upload
 from app.internal.cancelled_upload import insert_with_cancel_rollback
 from app.internal.cli_upload import cli_upload, cli_upload_text
 from app.internal.e2ee import AccountIdentity, create_encrypted_share
-from app.internal.publish import PublishRequest, publish
+from app.internal.publish import PublishRequest, PublishResponse, publish
 from core.db import QueryBuilder, StorageBucket, StorageRemoveError
 from core.supabase import get_admin_client
 from tests.conftest import seed  # noqa: F401 — fixtures come from conftest
@@ -135,7 +137,13 @@ async def _row_at_gate(gate: _Gate, slug: str) -> dict:
 
 
 def _key_empty(key: str) -> bool:
-    return not get_admin_client().storage.from_("html-files").list(prefix=key)
+    """The exact key holds no object. Prefix-based emptiness would let a
+    longer sibling key stand in for the object."""
+    return key not in get_admin_client().storage.from_("html-files").list(prefix=key)
+
+
+def _read_back(key: str) -> bytes:
+    return get_admin_client().storage.from_("html-files").download(key)
 
 
 def _publish_call(user: User, slug: str, ip: str):
@@ -521,3 +529,92 @@ async def test_x11_a_row_without_a_delete_token_is_refused(row):
     with pytest.raises(ValueError, match="delete_token"):
         await insert_with_cancel_rollback(lambda: calls.append(1), row={"slug": "cx-no-token", **row})
     assert calls == []
+
+# ---------------------------------------------------------------------------
+# X13/X14 — cancelled, and the put outlives the undo's wait cap. The key is
+# the slug's and the put has upsert, so the row is the claim that keeps the
+# key unwritable by anyone else: at the cap the row stays, the cancelled
+# caller stops waiting, and the undo goes on alone until the put settles
+# (publish)
+# ---------------------------------------------------------------------------
+
+async def _wait_row_gone(slug: str) -> None:
+    deadline = asyncio.get_event_loop().time() + 10
+    while _row_for(slug) is not None and asyncio.get_event_loop().time() < deadline:
+        await asyncio.sleep(0.1)
+    assert _row_for(slug) is None, f"the row for slug={slug} outlived its settled put"
+
+
+async def test_x13_a_put_running_past_the_cap_keeps_the_slug_claimed(client, seed, monkeypatch, caplog):
+    """The cap bounds the cancelled caller's wait, not the claim. At the cap
+    with the put still running, the row stays — so a second publish on the
+    slug answers 409 — and the undo goes on alone: when the put settles it
+    removes the object and then the row, and the slug becomes free. A share
+    taken after that serves only its own content, never the cancelled one.
+
+    Red on 14179ef and on 8e034cb: the cap deleted the row while the put
+    ran, the second publish took the slug (200), and A's late put landed
+    under B's claim."""
+    caplog.set_level(logging.WARNING, logger=LOG_NAME)
+    # raising=False: on the pre-PR-B heads the constant does not exist and
+    # the fixed 10 s cap applies, so this goes red on the behaviour itself.
+    monkeypatch.setattr(cancelled_upload, "UPLOAD_UNDO_WAIT", 0.5, raising=False)
+    gate = _gate_upload(monkeypatch)
+
+    slug = f"cx-{uuid.uuid4().hex[:10]}"
+    task_a = asyncio.create_task(_publish_call(seed.user(), slug, _ip())())
+    row = await _row_at_gate(gate, slug)
+
+    task_a.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task_a
+    assert _row_for(slug) is not None, "the cap deleted the row while the put ran"
+
+    # The route is called directly here, so its 409 arrives raised.
+    with pytest.raises(HTTPException) as taken_slug:
+        await _publish_call(seed.user(), slug, _ip())()
+    assert taken_slug.value.status_code == 409, taken_slug.value.detail
+    assert taken_slug.value.detail == (
+        "Slug already taken — pick another; slugs free up when shares expire."
+    ), taken_slug.value.detail
+
+    gate.set()
+    await _wait_row_gone(slug)
+    assert _key_empty(row["storage_path"]), "the settled put's object stayed behind with no row"
+
+    taken = await publish(
+        PublishRequest(content="<h1>the next share</h1>", custom_slug=slug),
+        _fake_request(_ip()),
+        user=seed.user(),
+    )
+    assert isinstance(taken, PublishResponse), taken
+    assert _read_back(row["storage_path"]) == b"<h1>the next share</h1>", (
+        f"a share taken after the cancel serves someone else's content: {_read_back(row['storage_path'])!r}"
+    )
+    assert slug in caplog.text
+
+
+async def test_x14_a_put_failing_after_the_cap_still_takes_the_row_down(client, seed, monkeypatch, caplog):
+    """Same road as X13 with the put failing when it finally runs: the undo
+    removes the object (nothing landed), then the row, and nothing stays.
+
+    Red on 14179ef and on 8e034cb: the cap deleted the row before the put
+    failed — the claim was dropped while a put for the key could still
+    run."""
+    caplog.set_level(logging.WARNING, logger=LOG_NAME)
+    monkeypatch.setattr(cancelled_upload, "UPLOAD_UNDO_WAIT", 0.5, raising=False)
+    gate = _fail_after_gate_upload(monkeypatch)
+
+    slug = f"cx-{uuid.uuid4().hex[:10]}"
+    task = asyncio.create_task(_publish_call(seed.user(), slug, _ip())())
+    row = await _row_at_gate(gate, slug)
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert _row_for(slug) is not None, "the cap deleted the row while the put ran"
+
+    gate.set()
+    await _wait_row_gone(slug)
+    assert _key_empty(row["storage_path"]), "an object stayed behind the failed put"
+    assert slug in caplog.text

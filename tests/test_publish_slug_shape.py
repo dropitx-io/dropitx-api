@@ -250,7 +250,7 @@ def test_d_encrypted_flow_with_a_taken_slug_while_its_check_fails_answers_409(
 ):
     """D: the encrypted flow's slug check is made to raise, so the publish
     proceeds onto a taken slug and the claim insert fails with SQLSTATE 23505.
-    The publish path answers 409 "Slug already taken" there; the encrypted flow
+    The publish path answers 409 "Slug already taken — pick another; slugs free up when shares expire." there; the encrypted flow
     answered 500 "Failed to save share" for the same failure. The stub records
     that it replaced the check and that the check raised, so a refactor that
     silences the stub cannot turn this into a duplicate of the healthy check."""
@@ -304,7 +304,7 @@ def test_d_encrypted_flow_with_a_taken_slug_while_its_check_fails_answers_409(
 
     assert replaced == ["select('slug') on shares"], replaced
     assert raised == ["slug-check execute"], raised
-    assert (resp.status_code, resp.json()["detail"]) == (409, "Slug already taken"), (
+    assert (resp.status_code, resp.json()["detail"]) == (409, "Slug already taken — pick another; slugs free up when shares expire."), (
         f"encrypted publish with a taken slug answered {resp.status_code} {resp.text}"
     )
     rows = seed.db.table("shares").select("id").eq("slug", slug).execute().data

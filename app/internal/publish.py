@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from app.dependencies import User, get_client_ip, get_current_user
 from app.internal.cancelled_upload import (
+    SLUG_TAKEN_DETAIL,
     insert_with_cancel_rollback,
     own_insert_state,
     upload_with_cancel_rollback,
@@ -255,7 +256,7 @@ async def publish(
         except Exception as exc:
             if getattr(exc, "sqlstate", None) == "23505":  # unique_violation: slug taken
                 logger.info("Publish refused, slug already taken: slug=%s", slug)
-                raise HTTPException(status_code=409, detail="Slug already taken") from exc
+                raise HTTPException(status_code=409, detail=SLUG_TAKEN_DETAIL) from exc
             state, committed = await own_insert_state(client, share_data)
             if state == "committed":
                 logger.warning(
@@ -349,7 +350,7 @@ async def _resolve_custom_slug(custom_slug: str) -> str:
         )
         if resp.data:
             raise HTTPException(
-                status_code=409, detail="Slug already taken"
+                status_code=409, detail=SLUG_TAKEN_DETAIL
             )
     except HTTPException:
         raise

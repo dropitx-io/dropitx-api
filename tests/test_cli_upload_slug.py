@@ -8,7 +8,7 @@ share this way, without an account, and got a 500 for it.
 
 Now the shares row is inserted first: its unique slug is the atomic claim (the
 same order as the encrypted share flow, `app/internal/e2ee.py`). A taken slug
-answers 409 "Slug already taken" — the web publish path's contract — before any
+answers 409 "Slug already taken — pick another; slugs free up when shares expire." — the web publish path's contract — before any
 byte is stored. If the storage upload fails afterwards, the row this request
 inserted is removed again and the slug is free.
 
@@ -92,7 +92,7 @@ def test_t1_second_upload_with_a_taken_slug_answers_409_and_keeps_the_original(
         f"second upload answered {second.status_code} {second.text}; "
         f"content read back from shares/taken-page.txt: {back!r}"
     )
-    assert second.json()["detail"] == "Slug already taken"
+    assert second.json()["detail"] == "Slug already taken — pick another; slugs free up when shares expire."
     rows = seed.db.table("shares").select("id").eq("slug", "taken-page").execute().data
     assert len(rows) == 1, rows
 
@@ -115,7 +115,7 @@ def test_t2_taken_slug_with_another_file_type_answers_409_and_leaves_no_second_o
     )
 
     assert second.status_code == 409, second.text
-    assert second.json()["detail"] == "Slug already taken"
+    assert second.json()["detail"] == "Slug already taken — pick another; slugs free up when shares expire."
     assert _read_back("shares/taken-page.txt") == b"original text content"
     keys = get_admin_client().storage.from_("html-files").list(prefix="shares/taken-page")
     assert keys == ["shares/taken-page.txt"], keys
@@ -146,7 +146,7 @@ def test_t3_two_racing_uploads_with_the_same_slug_decide_exactly_one_winner(seed
     ]
     winner = next(which for which, response in results if response.status_code == 200)
     loser = next(response for _, response in results if response.status_code == 409)
-    assert loser.json()["detail"] == "Slug already taken"
+    assert loser.json()["detail"] == "Slug already taken — pick another; slugs free up when shares expire."
 
     seed.adopt(slug)
     assert _read_back(f"shares/{slug}.txt") == payloads[winner]

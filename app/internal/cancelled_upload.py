@@ -11,7 +11,11 @@ caller is gone, the share is removed the way the app's own delete does —
 object first, then the row — and the ``CancelledError`` moves on. A request
 that completes normally never takes the rollback path, and a request whose
 cleanup fails keeps its row (the expiry sweep or the owner can still remove
-it); a row whose upload has started is never deleted alone.
+it); a row whose upload has started is never deleted alone. The undo waits
+for the thread at most ``UPLOAD_UNDO_WAIT`` on the caller's clock; past the
+cap it keeps the row (the row is the slug's claim on its key) and goes on
+waiting in a task of its own, so a put that is slow can never land on a
+slug another request has taken, and a cancelled caller never hangs on it.
 
 The insert has the same hole one step earlier: a caller cancelled after the
 insert commits and before its answer is back never reaches the upload, so
@@ -165,16 +169,63 @@ async def insert_with_cancel_rollback(insert_call, *, row: dict):
         raise
 
 
+UPLOAD_UNDO_WAIT = 10
+"""Seconds the undo waits for a cancelled caller's upload thread."""
+
+SLUG_TAKEN_DETAIL = "Slug already taken — pick another; slugs free up when shares expire."
+"""One sentence for every share-slug claim: the old words plus the harmless
+pointer. No countdown, no data about the share holding the slug."""
+
+
+async def _delete_share_row(row_id: str, slug: str) -> bool:
+    """Delete a cancelled share's row by id; every failure keeps the row."""
+    try:
+        await asyncio.to_thread(
+            lambda: get_admin_client().table("shares").delete().eq("id", row_id).execute(),
+        )
+    except Exception as exc:
+        logger.error(
+            "Upload for share slug=%s was cancelled and the row could not be"
+            " deleted (%s); the row is kept.",
+            slug,
+            type(exc).__name__,
+        )
+        return False
+    return True
+
+
 async def _undo_upload(fut, *, bucket: str, key: str, row_id: str, slug: str) -> None:
     """Wait a cancelled caller's upload thread, then take the object and the
-    row down. Runs in a task of its own: a task that was cancelled once can
-    have the cancellation re-delivered at its next await, which used to cut
-    this undo short and leave both the object and the row behind (measured
-    on 0e8a66b). A fresh task has no cancellation to deliver."""
+    row down. Runs in a task of its own: a task was cancelled once can have
+    the cancellation re-delivered at its next await, which used to cut this
+    undo short and leave both the object and the row behind (measured on
+    0e8a66b). A fresh task has no cancellation to deliver.
+
+    The key is the slug's, so the row is the claim that keeps the key
+    unwritable by anyone else: the slug is never free while a put for its
+    key can still land. At the cap with the put still running, the undo
+    therefore deletes nothing — it logs and goes on waiting for the thread
+    (the cancelled caller stopped waiting at the cap; this task runs on in
+    _undo_tasks). When the thread has settled, the order is the one every
+    cancel undo ships: object first, then row. If the process stops while
+    the undo waits, both leftovers are safe: with an object there is a
+    complete share that expires or can be deleted by its owner; with no
+    object the objectless-row sweep removes the row after 30 minutes."""
     try:
-        await asyncio.wait([fut], timeout=10)
+        await asyncio.wait([fut], timeout=UPLOAD_UNDO_WAIT)
     except Exception:
         pass
+    if not fut.done():
+        logger.warning(
+            "Upload for share slug=%s was cancelled and its upload is still in"
+            " flight after %s s; the row keeps the slug until the put settles.",
+            slug,
+            UPLOAD_UNDO_WAIT,
+        )
+        try:
+            await fut
+        except Exception:
+            pass
     try:
         await asyncio.to_thread(
             lambda: get_admin_client().storage.from_(bucket).remove([key]),
@@ -187,17 +238,7 @@ async def _undo_upload(fut, *, bucket: str, key: str, row_id: str, slug: str) ->
             type(exc).__name__,
         )
         return
-    try:
-        await asyncio.to_thread(
-            lambda: get_admin_client().table("shares").delete().eq("id", row_id).execute(),
-        )
-    except Exception as exc:
-        logger.error(
-            "Upload for share slug=%s was cancelled and the row could not be"
-            " deleted (%s); the row is kept.",
-            slug,
-            type(exc).__name__,
-        )
+    if not await _delete_share_row(row_id, slug):
         return
     logger.warning("Removed share slug=%s after its request was cancelled.", slug)
 
@@ -215,10 +256,13 @@ async def upload_with_cancel_rollback(
     ``upload_call`` is a zero-argument callable (the site's storage upload).
     An ``Exception`` from it moves on to the site's own ``except Exception``
     branch, which keeps today's behaviour for a caller that is still there.
-    A ``CancelledError`` from the await is handled here: the undo waits for
-    the thread in a task of its own, takes the object down through the
-    app's own remove, and only then deletes the row; every failure keeps
-    the row and is logged, and the caller's ``CancelledError`` re-raises.
+    A ``CancelledError`` from the await is handled here: the undo takes the
+    object down through the app's own remove and only then deletes the row
+    — every failure keeps the row and is logged, and the caller's
+    ``CancelledError`` re-raises. The caller waits for the undo at most
+    ``UPLOAD_UNDO_WAIT``: if the put is still running at the cap, the row
+    stays (it is the slug's claim on its key) and the undo goes on alone in
+    ``_undo_tasks`` until the thread has settled.
     """
     fut = asyncio.ensure_future(asyncio.to_thread(upload_call))
     fut.add_done_callback(_retrieve_outcome)
@@ -229,10 +273,12 @@ async def upload_with_cancel_rollback(
         _undo_tasks.add(undo)
         undo.add_done_callback(_undo_tasks.discard)
         try:
-            await asyncio.shield(undo)
+            await asyncio.wait([undo], timeout=UPLOAD_UNDO_WAIT)
         except asyncio.CancelledError:
             # The undo survives this re-delivery: it runs in its own task and
             # is kept alive in _undo_tasks until it is done.
+            pass
+        if not undo.done():
             logger.warning(
                 "Upload for share slug=%s: its undo continues in the background.",
                 slug,
