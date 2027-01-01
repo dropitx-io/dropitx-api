@@ -1059,6 +1059,13 @@ async def _transition_plain_to_encrypted(
     except Exception:
         logger.warning("Failed to re-read the page of slug=%s after encrypting it", slug, exc_info=True)
 
+    if late_keys:
+        # The second collect found images the record does not list: write them
+        # in, so the cleanup loop retries what this request cannot remove. A
+        # failed write is never answered as a clean success (NEX-65 3A).
+        from app.internal.plain_leftovers import record_late_images
+        if not await record_late_images(client, record, late_keys):
+            removed = False
     if not await _purge_plain_history(client, slug, share_id, live_paths, plain_bucket):
         removed = False
     if not await retire_page_images(
@@ -1191,6 +1198,13 @@ async def _purge_plain_history(
         if plain_snapshots:
             await asyncio.to_thread(
                 lambda: client.storage.from_("html-files").remove(plain_snapshots)
+            )
+            # Their thumbnails too: prepare no longer removes any thumbnail
+            # (NEX-65 3A), so the orphan sweep owns these now.
+            from core.thumbnail import thumbnail_key as _thumbnail_key
+            orphan_thumbs = list(dict.fromkeys(_thumbnail_key(k) for k in plain_snapshots))
+            await asyncio.to_thread(
+                lambda t=orphan_thumbs: client.storage.from_("html-files").remove(t)
             )
     except Exception:
         removed = False

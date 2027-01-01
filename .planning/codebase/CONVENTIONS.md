@@ -19,7 +19,7 @@
 
 **Variables:**
 - `snake_case` for locals and module-level constants.
-- Module-level constants in `UPPER_SNAKE`: `_FIREBASE_CERTS_URL`, `_CERTS_TTL`, `_VALID_PREFIXES`, `_ALLOWED_TYPES`, `_STORAGE_BUCKET`. Private constants are prefixed with `_` (`_STORAGE_BUCKET`, `_EXT_MAP`).
+- Module-level constants in `UPPER_SNAKE`: `_FIREBASE_CERTS_URL`, `_CERTS_TTL`, `_VALID_PREFIXES`, `_STORAGE_BUCKET`. Private constants are prefixed with `_` (`_STORAGE_BUCKET`). Constants shared across modules are public, no underscore: `TEXT_TYPES`, `EXT_MAP`, `ALLOWED_TYPES` (all in `app/internal/upload.py`, `ALLOWED_TYPES` also imported by `app/internal/cli_upload.py`).
 
 **Types:**
 - Pydantic models are `PascalCase`: `ShareCreate`, `ShareResponse`, `SessionProfile`, `DocumentUpdate`, `RateLimitResult`.

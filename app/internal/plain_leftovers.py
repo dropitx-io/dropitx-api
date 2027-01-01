@@ -63,8 +63,10 @@ async def record_plain_past(
             + [v["storage_path"] for v in versions.data or [] if v.get("storage_path")]
             + [k for k in orphans if not k.endswith(".dxe")]
         ))
-        if paths:
-            await asyncio.to_thread(store.remove, [thumbnail_key(p) for p in paths])
+        # The public thumbnails are only listed here, never removed before the
+        # switch: a failed or cancelled write keeps a plain share's thumbnails.
+        # They go first after the switch (_purge_plain_history), and a record
+        # that is left behind has the cleanup loop remove them (NEX-65 3A).
         key = f"{_PREFIX}{share_id}/{secrets.token_hex(8)}.json"
         body = json.dumps({
             "share": {k: share.get(k) for k in ("id", "slug", "user_id", "source")},
@@ -72,6 +74,7 @@ async def record_plain_past(
             "version_ids": [v["id"] for v in versions.data or []],
             "revision_ids": [r["id"] for r in revisions.data or []],
             "image_keys": image_keys or [],
+            "thumbnails": [thumbnail_key(p) for p in paths],
             "written": time.time(),
         }).encode()
         await asyncio.to_thread(
@@ -83,6 +86,25 @@ async def record_plain_past(
             status_code=500, detail="Failed to prepare the share for encryption; retry the request"
         ) from exc
     return key
+
+
+async def record_late_images(client, key: str, extra: list[str]) -> bool:
+    """Write images the second collect found into an existing record, so the
+    cleanup loop retries them. False when the record could not be updated:
+    the caller must not answer a clean success (NEX-65 3A)."""
+    try:
+        record = await _load(client, key)
+        record["image_keys"] = list(dict.fromkeys(
+            list(record.get("image_keys") or []) + list(extra or [])
+        ))
+        await asyncio.to_thread(
+            client.storage.from_(_BUCKET).upload, key,
+            json.dumps(record).encode(), file_options={"content-type": "application/json"},
+        )
+    except Exception:
+        logger.warning("Failed to record the late images of %s", key, exc_info=True)
+        return False
+    return True
 
 
 async def forget(client, key: str) -> bool:
@@ -117,8 +139,12 @@ async def hidden_history(client, share: dict) -> tuple[set, set]:
             revisions.update(record["revision_ids"])
     except Exception as exc:
         # Not knowing what is left over, serving history could show it.
+        # Fail closed with a retryable status, not an unhandled 500 (NEX-65 3A).
         logger.error("Failed to read the cleanup records of share %s: %s", share["id"], exc)
-        raise HTTPException(status_code=500, detail="Failed to load history") from exc
+        raise HTTPException(
+            status_code=503,
+            detail="History is temporarily unavailable; the cleanup records could not be read",
+        ) from exc
     return versions, revisions
 
 
@@ -129,6 +155,19 @@ async def _remove_recorded(client, record: dict) -> bool:
     from app.v1.document_helpers import bucket_for
 
     share = record["share"]
+    # The public thumbnails go first: no route can hide them (NEX-65 3A).
+    # Records written before 3A have no `thumbnails` field; their thumbnails
+    # were already removed at prepare time by that code.
+    thumbs_ok = True
+    thumbs = list(dict.fromkeys(record.get("thumbnails") or []))
+    if thumbs:
+        try:
+            await asyncio.to_thread(
+                client.storage.from_(_BUCKET).remove, thumbs,
+            )
+        except Exception:
+            thumbs_ok = False
+            logger.error("Failed to remove the recorded thumbnails of %s", share.get("id"), exc_info=True)
     # Rows first: they name the objects, and an object a row names stays.
     # Two literal deletes: the schema inventory reads literal table names.
     if record["revision_ids"]:
@@ -145,7 +184,7 @@ async def _remove_recorded(client, record: dict) -> bool:
             .in_("id", record["version_ids"])
             .execute()
         )
-    removed = True
+    removed = thumbs_ok
     for bucket in dict.fromkeys([bucket_for(share), _BUCKET]):
         for path in record["paths"]:
             removed = await retire_object(bucket, path) and removed
@@ -156,7 +195,9 @@ async def cleanup_plain_leftovers() -> int:
     """Finish the removals that failed. Returns the number of records cleared."""
     client = get_admin_client()
     try:
-        keys = await asyncio.to_thread(client.storage.from_(_BUCKET).list, _PREFIX)
+        # Pages past the first 1000 keys: the shared list caps at MaxKeys with
+        # no continuation (NEX-65 3A, Mamori's L-3).
+        keys = await asyncio.to_thread(client.storage.from_(_BUCKET).list_paginated, _PREFIX)
     except Exception as exc:
         logger.error("Failed to list the plain copies to remove: %s", exc)
         return 0
