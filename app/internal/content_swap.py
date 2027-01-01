@@ -18,6 +18,7 @@ import secrets
 
 from fastapi import HTTPException
 
+from app.internal.upload import EXT_MAP
 from core.db import db_error
 from core.supabase import get_admin_client
 from core.thumbnail import remove_thumbnail
@@ -184,17 +185,24 @@ async def sweep_share_objects(slug: str) -> None:
     """Remove every content object a share's slug ever had, live or version
     snapshot, for a share that is being deleted or retired: what an interrupted
     rewrite or a failed removal left behind goes with it. Only call while the row
-    still holds the slug."""
+    still holds the slug.
+
+    The fixed-key era objects are removed by exact key, never by a ``.``-suffix
+    prefix: slugs may contain a dot, and ``shares/x.`` also matches
+    ``shares/x.v2.html`` and ``shares/x.v2/``, the live objects of the other
+    share ``x.v2`` (security High-1 of PR #77). A slug cannot carry ``/``, so
+    the directory prefixes match this slug only."""
     store = get_admin_client().storage
+    exact = [f"shares/{slug}.html", *(f"shares/{slug}{ext}" for ext in EXT_MAP)]
     for bucket in ("html-files", "shares"):
         try:
-            keys = []
-            for prefix in (f"shares/{slug}/", f"shares/{slug}.", f"versions/{slug}/"):
+            keys = list(exact)
+            for prefix in (f"shares/{slug}/", f"versions/{slug}/"):
                 keys += await asyncio.to_thread(
                     lambda b=bucket, p=prefix: store.from_(b).list(prefix=p)
                 )
             if keys:
-                await asyncio.to_thread(lambda b=bucket: store.from_(b).remove(keys))
+                await asyncio.to_thread(lambda b=bucket, k=keys: store.from_(b).remove(k))
         except Exception:
             logger.warning("Failed to sweep the objects of slug=%s in %s", slug, bucket, exc_info=True)
 

@@ -654,3 +654,53 @@ def test_a_share_with_a_new_style_key_is_read_updated_and_deleted(route, client,
     assert resp.status_code == 200, resp.text
     assert stored(seed, "html-files", live) is None
     sweep(seed, case.slug)
+
+
+# ---------------------------------------------------------------------------
+# Security High-1 regression: a dotted neighbour is another share
+# ---------------------------------------------------------------------------
+
+def test_deleting_a_share_leaves_a_dotted_neighbour_untouched(client, seed):
+    """Security High-1: slug x.v2 is another share. The old sweep listed the
+    prefix shares/x., which also matches shares/x.v2.html and shares/x.v2/,
+    so deleting x deleted another user's live object. The sweep must touch
+    exact keys only."""
+    owner = seed.user()
+    act_as(owner)
+    share = seed.share(owner, slug="x", body="delete me")
+    # The fixture uploads to its own random key; put the object at the
+    # canonical fixed key the bug needs and point the row at it.
+    seed.db.storage.from_("html-files").upload(
+        "shares/x.html", b"delete me", file_options={"content-type": "text/html"}
+    )
+    seed.db.table("shares").update({"storage_path": "shares/x.html"}).eq(
+        "id", share["id"]
+    ).execute()
+    own_path = row_of(seed, share)["storage_path"]
+    assert own_path == "shares/x.html"
+
+    neighbour_owner = seed.user()
+    neighbour = seed.share(neighbour_owner, slug="x.v2", body="stay")
+    seed.db.storage.from_("html-files").upload(
+        "shares/x.v2.html", b"stay", file_options={"content-type": "text/html"}
+    )
+    seed.db.table("shares").update({"storage_path": "shares/x.v2.html"}).eq(
+        "id", neighbour["id"]
+    ).execute()
+    n_row = row_of(seed, neighbour)
+
+    act_as(owner)
+    deleted = client.request("DELETE", "/api/shares/x", headers=unique_ip())
+    assert deleted.status_code == 200, deleted.text
+
+    # The neighbour keeps its row, its object and its public page.
+    assert row_of(seed, neighbour)["storage_path"] == n_row["storage_path"]
+    assert stored(seed, "html-files", n_row["storage_path"]) is not None
+    act_as(neighbour_owner)
+    page = client.get("/api/shares/x.v2/content", headers=unique_ip())
+    assert page.status_code == 200, page.text
+
+    # The deleted share's own object is gone.
+    assert stored(seed, "html-files", own_path) is None
+    sweep(seed, "x")
+    sweep(seed, "x.v2")

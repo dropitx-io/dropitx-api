@@ -81,8 +81,9 @@ _ALLOWED_TYPES: dict[str, str] = {
     "application/x-tar": "tar",
 }
 
-# Extension-to-content_type mapping for fallback detection
-_EXT_MAP: dict[str, str] = {
+# Extension-to-content_type mapping for fallback detection (public: the
+# delete sweep enumerates the fixed-key names from it).
+EXT_MAP: dict[str, str] = {
     ".html": "text/html",
     ".htm": "text/html",
     ".md": "text/markdown",
@@ -586,7 +587,7 @@ def _resolve_content_type(file: UploadFile) -> str | None:
     # Fallback: check filename extension
     if file.filename:
         fname = file.filename.lower()
-        for ext, mapped_ct in _EXT_MAP.items():
+        for ext, mapped_ct in EXT_MAP.items():
             if fname.endswith(ext):
                 return mapped_ct
 

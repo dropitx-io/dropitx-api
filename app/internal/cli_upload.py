@@ -48,7 +48,7 @@ router = APIRouter(prefix="/cli", tags=["CLI"], route_class=UploadRoute)
 # Reuse the same allowed types from internal upload
 from app.internal.upload import (
     _ALLOWED_TYPES,
-    _EXT_MAP,
+    EXT_MAP,
     TEXT_TYPES,
     _MAX_SIZE_TEXT,
     _MAX_SIZE_BINARY,
@@ -166,7 +166,7 @@ def _resolve_content_type_from_bytes(data: bytes, filename: str | None) -> str |
         return "application/octet-stream"
     
     fname = filename.lower()
-    for ext, mapped_ct in _EXT_MAP.items():
+    for ext, mapped_ct in EXT_MAP.items():
         if fname.endswith(ext):
             return mapped_ct
     
