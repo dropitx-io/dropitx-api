@@ -131,7 +131,7 @@ def test_the_read_answers_the_shared_version_with_its_keys(client, seed):
 
 
 def test_a_stale_revision_is_refused_and_stores_nothing(client, seed):
-    owner, recipient, name, vault_id, _item, _sender_key = _share_ready(client, seed, with_item=False)
+    owner, _recipient, name, vault_id, _item, _sender_key = _share_ready(client, seed, with_item=False)
     act_as(owner)
     item_id = str(uuid.uuid4())
     _store_version(client, vault_id, item_id, b"v1")
@@ -148,7 +148,7 @@ def test_a_stale_revision_is_refused_and_stores_nothing(client, seed):
 
 
 def test_the_sender_key_is_checked(client, seed):
-    owner, recipient, name, vault_id, item_id, sender_key = _share_ready(client, seed)
+    owner, _recipient, name, vault_id, item_id, sender_key = _share_ready(client, seed)
     act_as(owner)
 
     # An account without a share key cannot share at all.
@@ -232,11 +232,11 @@ def test_the_recipient_key_is_checked(client, seed):
 
 
 def test_a_repeated_request_id_replays_and_conflicts(client, seed):
-    owner, recipient, name, vault_id, _item, _sender_key = _share_ready(client, seed, with_item=False)
+    owner, _recipient, name, vault_id, _item, _sender_key = _share_ready(client, seed, with_item=False)
     act_as(owner)
     item_id = str(uuid.uuid4())
     _store_version(client, vault_id, item_id, b"v1")
-    other, other_name = _recipient_with_key(client, seed)
+    _other, other_name = _recipient_with_key(client, seed)
     act_as(owner)
 
     first_wrap = wrap(os.urandom(32), os.urandom(32), SHARE_CONTEXT)
@@ -287,7 +287,7 @@ def test_a_repeated_request_id_replays_and_conflicts(client, seed):
 
 
 def test_the_snapshot_counts_against_the_sharers_quota_and_a_revoke_frees_it(client, seed):
-    owner, recipient, name, vault_id, _item, _sender_key = _share_ready(client, seed, with_item=False)
+    owner, _recipient, name, vault_id, _item, _sender_key = _share_ready(client, seed, with_item=False)
     act_as(owner)
     item_id = str(uuid.uuid4())
     version_1 = _store_version(client, vault_id, item_id, b"v1")
@@ -300,7 +300,7 @@ def test_the_snapshot_counts_against_the_sharers_quota_and_a_revoke_frees_it(cli
 
     # Room for the sharer's one snapshot, but not for a second one: the
     # refused grant goes to another recipient (one active grant per pair).
-    other, other_name = _recipient_with_key(client, seed)
+    _other, other_name = _recipient_with_key(client, seed)
     act_as(owner)
     try:
         seed.db.table("plans").update({"storage_limit_bytes": used_after + 100}).eq("id", "free").execute()
@@ -404,7 +404,7 @@ def test_the_history_migration_is_the_same_sql_as_its_init_file():
 
 
 def test_both_migrations_apply_twice(client, seed):
-    owner, recipient, name, vault_id, _item, _sender_key = _share_ready(client, seed, with_item=False)
+    owner, _recipient, name, vault_id, _item, _sender_key = _share_ready(client, seed, with_item=False)
     act_as(owner)
     item_id = str(uuid.uuid4())
     version_1 = _store_version(client, vault_id, item_id, b"v1")

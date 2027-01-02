@@ -8,7 +8,8 @@ and an idempotency key; one transaction checks the owner, the live revision,
 both share keys and the limits, then stores the wrap, a copy of the
 container's bytes and those ids together. The stored copy counts against the
 sharer's storage. The wrap itself is opaque — canonical base64url of exactly
-60 bytes; what the two clients make of it is the DXE1 share wrap.
+60 bytes; what the two clients make of it is the DXE1 share wrap
+(docs/e2ee-share-wrap.md, with its test vectors).
 
 Reads are one direction: the recipient's incoming list and item fetch answer
 only while the grant is active, so a revoke stops the next pull (a recipient

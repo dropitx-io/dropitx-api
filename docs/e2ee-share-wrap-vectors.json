@@ -1,0 +1,86 @@
+{
+  "v": 1,
+  "format": "dh = X25519(sk_sender, pk_recipient); kek = HKDF-SHA256(ikm=dh, salt=00*32, info='DXE1 share wrap'||pk_sender||pk_recipient, 32); aad = 'DXE1 wrap share'||SHA-256(container)||item_id(raw 16)||u32be(revision); wrap = iv(12) || AES-256-GCM(kek, iv, DEK, aad) \u2014 60 bytes, 80 base64url chars",
+  "note": "test-only fixture material; sk_* are vector seeds, never account keys",
+  "inputs": {
+    "item_id": "5f0e3d5a-8c1b-4a7e-9d2f-6b3c8e1a4d70",
+    "revision": 1,
+    "sk_sender_share": "2Z8I68Nv6NKkhyuRerIHfw06nVzI8Elcd5veXo67yus",
+    "sk_recipient_share": "eSS1loHbSZT4cxI1n1ibI_FtVIZetP9sthPe8ZR6qhw",
+    "data_key": "4OKpNQSCtt1iDpoCJ5mPb2MITqK4B06e1-3n7mjvaRw",
+    "iv": "XaIJS5-9fyQYb9Vk",
+    "chunk_iv": "UwDrRJ6UFa_A-F5M"
+  },
+  "public_keys": {
+    "sender": "XewNFu3XQ6TxKJ5EN2Onj6JKhE8f_32FtOpbFraih2A",
+    "recipient": "QQ7UiKStGtN-M6srRRSGvGOVpswezWhpX_BOR-8QDRA",
+    "recipient_key_id": "qs4l7ImM8iW-X-_-3qG8uA"
+  },
+  "container": {
+    "b64": "RFhFMQAQAAAAAAAAAAAAgQAAAJ1TAOtEnpQVr8D4XkydpM+20CiP9pYUeKkdTufag+x5Mlp5vwR/qGRgWNYCE/mgC/1DEkFdLxUKn1x4YfB7v8MHb9eOcJNaHhf6P9VzGJe6I1xvywaAFzg4aDYvcmk0IBHO6nEo3W2s0P5k+MM7RYSaXjW/btOZTz+7j6HCbmw/pgnBVbGCTWpiSPJnjHdKy9PuKbGRlZYPW9R10O03",
+    "sha256_hex": "e6d23a798390cc2ee2777fcff3f15710c500232f1e9f84a842dcee01963d71b6",
+    "meta": {
+      "v": 1,
+      "id": "5f0e3d5a-8c1b-4a7e-9d2f-6b3c8e1a4d70",
+      "name": "note.md",
+      "mime": "text/markdown",
+      "kind": "text"
+    },
+    "plain_len": 129,
+    "chunk_size": 1048576
+  },
+  "must_open": {
+    "wrap": "XaIJS5-9fyQYb9VkdnF8ybSWCWJzkr7CScF-uJb-ZTr29OS_wgfFQq75m1g-fCHFLu76hCWwFDGwjXDx",
+    "opened_key": "4OKpNQSCtt1iDpoCJ5mPb2MITqK4B06e1-3n7mjvaRw"
+  },
+  "must_fail": [
+    {
+      "name": "keys_swapped",
+      "why": "info carries the recipient key first: the wrap answers to its sender as if the other person had shared it",
+      "wrap": "XaIJS5-9fyQYb9VkdnF8ybSWCWJzkr7CScF-uJb-ZTr29OS_wgfFQq75m1g-fCHFLu76hCWwFDGwjXDx",
+      "open_with": {
+        "hkdf_info_pks": [
+          "recipient",
+          "sender"
+        ]
+      },
+      "expect": "DECRYPT_FAILED"
+    },
+    {
+      "name": "another_container",
+      "why": "one wrap opens exactly one container",
+      "wrap": "XaIJS5-9fyQYb9VkdnF8ybSWCWJzkr7CScF-uJb-ZTr29OS_wgfFQq75m1g-fCHFLu76hCWwFDGwjXDx",
+      "open_with": {
+        "container_b64": "RFhFMQAQAAAAAAAAAAAAgQAAAJ1TAOtEnpQVr8D4XkydpM+20CiP9pYUeKkdTufag+x5Mlp5vwR/qGRgWNYCE/mgC/1DEkFdLxUKn1x4YfB7v8MHb9eOcJNaHhf6P9VzGJe6I1xvywaAFzg4aDYvcmk0IBHO6nEo3W2s0P5k+MM7RYSaXjW/btOZTz+7j6HCbmw/pgnBVbGCTWpiSPJnjHdKy9PuKbGRlZYPW9R10O02"
+      },
+      "expect": "DECRYPT_FAILED"
+    },
+    {
+      "name": "another_item",
+      "why": "the server cannot show a right note under another item",
+      "wrap": "XaIJS5-9fyQYb9VkdnF8ybSWCWJzkr7CScF-uJb-ZTr29OS_wgfFQq75m1g-fCHFLu76hCWwFDGwjXDx",
+      "open_with": {
+        "item_id": "00000000-0000-0000-0000-000000000000"
+      },
+      "expect": "DECRYPT_FAILED"
+    },
+    {
+      "name": "another_revision",
+      "why": "the server cannot show a right note under another revision",
+      "wrap": "XaIJS5-9fyQYb9VkdnF8ybSWCWJzkr7CScF-uJb-ZTr29OS_wgfFQq75m1g-fCHFLu76hCWwFDGwjXDx",
+      "open_with": {
+        "revision": 2
+      },
+      "expect": "DECRYPT_FAILED"
+    },
+    {
+      "name": "all_zero_dh",
+      "why": "a low-order (all-zero) recipient key gives an all-zero dh: refuse before deriving (the Python reference refuses at the X25519 exchange; Web Crypto must check the dh)",
+      "wrap": "XaIJS5-9fyQYb9VkdnF8ybSWCWJzkr7CScF-uJb-ZTr29OS_wgfFQq75m1g-fCHFLu76hCWwFDGwjXDx",
+      "open_with": {
+        "recipient_public_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      },
+      "expect": "REFUSED"
+    }
+  ]
+}
