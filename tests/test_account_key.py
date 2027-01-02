@@ -289,7 +289,12 @@ def test_rotation_moves_the_old_public_key_to_previous(client, seed):
     current = client.get("/api/account/key").json()["updated_at"]
 
     second = b64url(os.urandom(32))
-    swapped = _put(client, {**key_body(), "public_key": second, "prev_updated_at": current})
+    # A rotation must carry the matching new wrapped private key (NEX-138 §3).
+    swapped = _put(
+        client,
+        {**key_body(), "public_key": second, "share_privkey_wrapped": b64url(os.urandom(60)),
+         "prev_updated_at": current},
+    )
     assert swapped.status_code == 200, swapped.text
     assert swapped.json()["public_key"] == second
     assert swapped.json()["previous_public_key"] == first["public_key"]
@@ -397,6 +402,7 @@ def test_forged_previous_on_a_rotating_replace_is_ignored(client, seed):
 
     second = b64url(os.urandom(32))
     swapped = _put(client, {**key_body(), "public_key": second,
+                            "share_privkey_wrapped": b64url(os.urandom(60)),
                             "previous_public_key": b64url(os.urandom(32)),
                             "prev_updated_at": current})
     assert swapped.status_code == 200, swapped.text
