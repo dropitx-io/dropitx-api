@@ -269,14 +269,30 @@ def test_the_schema_refuses_a_self_grant_and_a_revoked_row_without_a_time(client
 
 
 def test_an_active_row_on_a_tombstone_is_still_not_served(client, seed):
-    """A delete revokes the grants; the fetch refuses a tombstone on its own too."""
+    """A delete revokes the grants; the fetch refuses a tombstone on its own
+    too — the snapshot read still checks the item, because the contract
+    answers 404 for a deleted note whatever the grant row says."""
     owner, vault, item_id, recipient, name, grant_id = _grant_to_recipient(client, seed)
     act_as(owner)
     deleted = client.delete(
         f"/api/vaults/{vault['id']}/items/{item_id}", params={"expected_revision": 1}, headers=unique_ip()
     )
     assert deleted.status_code == 200, deleted.text
-    seed.db.table("vault_item_keys").update({"status": "active", "revoked_at": None}).eq("id", grant_id).execute()
+
+    # Put the row back to active, as a complete snapshot row (the delete
+    # freed its stored copy): the tombstone alone must refuse the read.
+    async def reactivate():
+        conn = await asyncpg.connect(settings.database_url)
+        try:
+            await conn.execute(
+                "UPDATE vault_item_keys SET status = 'active', revoked_at = NULL, blob = $2, revision = 1 "
+                "WHERE id = $1",
+                uuid.UUID(grant_id), b"DXE1" + b"\x00" * 96,
+            )
+        finally:
+            await conn.close()
+
+    asyncio.run(reactivate())
     act_as(recipient)
     got = client.get(f"/api/share-grants/{grant_id}/item", headers=unique_ip())
     assert got.status_code == 404 and got.json() == {"detail": {"code": "not_found"}}, got.text

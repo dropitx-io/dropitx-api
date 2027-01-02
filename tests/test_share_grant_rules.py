@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import os
 import uuid
 from pathlib import Path
 
@@ -24,10 +25,14 @@ from core.db import QueryBuilder, RPCBuilder
 from core.supabase import get_admin_client
 from tests.conftest import act_as, unique_ip
 from tests.test_share_grants import (
+    _put_key,
     _recipient_with_key,
+    b64url,
     container,
     create_vault,
+    fingerprint_key,
     grant,
+    key_body,
     put_item,
     wrapped,
 )
@@ -205,8 +210,21 @@ def test_the_total_limit_counts_only_the_sharers_own_shares(client, seed, monkey
 
 _GRANT_SQL = (
     "SELECT vault_grant_item(p_user_id => $1, p_vault_id => $2, p_item_id => $3, "
-    "p_recipient_id => $4, p_wrap => $5, p_max_total => $6, p_max_per_recipient => $7) AS r"
+    "p_recipient_id => $4, p_revision => $5, p_sender_public_key => $6, "
+    "p_recipient_key_id => $7, p_wrap => $8, p_request_id => $9, "
+    "p_max_total => $10, p_max_per_recipient => $11) AS r"
 )
+
+
+def _probe_grant_args(owner, recipient, vault_id, item_id, *, wrap, sender_key,
+                      recipient_key_id, max_total, max_per_recipient):
+    """The direct-RPC probe's arguments: the caller has put a share key on
+    both sides (the function checks them under lock) and names a request_id
+    of its own."""
+    return (
+        owner.id, uuid.UUID(vault_id), uuid.UUID(item_id), recipient, 1,
+        sender_key, recipient_key_id, wrap, uuid.uuid4().hex, max_total, max_per_recipient,
+    )
 
 
 @pytest.mark.parametrize(
@@ -219,15 +237,24 @@ def test_two_grants_at_the_same_moment_cannot_pass_a_limit(
     """The first grant is not committed yet: the second must wait for it, then
     count it."""
     owner, vault_id, items = _owner_with_items(client, seed, 2)
+    act_as(owner)
+    sender_key = b64url(os.urandom(32))
+    assert _put_key(client, key_body(public_key=sender_key, share_privkey_wrapped=wrapped())).status_code == 201
     recipient = seed.user()
+    act_as(recipient)
+    recipient_key = b64url(os.urandom(32))
+    assert _put_key(client, key_body(public_key=recipient_key, share_privkey_wrapped=wrapped())).status_code == 201
 
     async def go():
         a = await asyncpg.connect(settings.database_url)
         b = await asyncpg.connect(settings.database_url)
         try:
             def args(item_id):
-                return (owner.id, uuid.UUID(vault_id), uuid.UUID(item_id), recipient.id,
-                        wrapped(), max_total, max_per_recipient)
+                return _probe_grant_args(
+                    owner, recipient.id, vault_id, item_id, wrap=wrapped(),
+                    sender_key=sender_key, recipient_key_id=fingerprint_key(recipient_key),
+                    max_total=max_total, max_per_recipient=max_per_recipient,
+                )
 
             tx = a.transaction()
             await tx.start()
@@ -250,7 +277,13 @@ def test_two_grants_at_the_same_moment_cannot_pass_a_limit(
 
 def test_a_grant_does_not_slip_past_a_delete_that_is_not_committed(client, seed):
     owner, vault_id, (item_id,) = _owner_with_items(client, seed)
+    act_as(owner)
+    sender_key = b64url(os.urandom(32))
+    assert _put_key(client, key_body(public_key=sender_key, share_privkey_wrapped=wrapped())).status_code == 201
     recipient = seed.user()
+    act_as(recipient)
+    recipient_key = b64url(os.urandom(32))
+    assert _put_key(client, key_body(public_key=recipient_key, share_privkey_wrapped=wrapped())).status_code == 201
 
     async def go():
         a = await asyncpg.connect(settings.database_url)
@@ -264,8 +297,12 @@ def test_a_grant_does_not_slip_past_a_delete_that_is_not_committed(client, seed)
                 owner.id, uuid.UUID(vault_id), uuid.UUID(item_id),
             )
             second = asyncio.create_task(b.fetchval(
-                _GRANT_SQL, owner.id, uuid.UUID(vault_id), uuid.UUID(item_id),
-                recipient.id, wrapped(), 1000, 100,
+                _GRANT_SQL,
+                *_probe_grant_args(
+                    owner, recipient.id, vault_id, item_id, wrap=wrapped(),
+                    sender_key=sender_key, recipient_key_id=fingerprint_key(recipient_key),
+                    max_total=1000, max_per_recipient=100,
+                ),
             ))
             await asyncio.wait({second}, timeout=0.5)
             await tx.commit()
@@ -511,11 +548,22 @@ def test_the_migration_applies_twice_and_ends_shares_already_on_tombstones(clien
     act_as(owner)
     stale = grant(client, vault_id, dead, name).json()["id"]
     live = grant(client, vault_id, alive, name).json()["id"]
-    # A row from before the rule: active on a tombstone.
+    # A row from before the rule: active on a tombstone. Under the snapshot
+    # shape an active row carries its stored copy, so the fake row gets the
+    # columns back (the delete freed its blob) — 017's apply knows nothing
+    # of them and revokes it all the same.
     _delete_item(client, vault_id, dead)
-    _sql("UPDATE vault_item_keys SET status = 'active', revoked_at = NULL WHERE id = $1", uuid.UUID(stale))
+    _sql(
+        "UPDATE vault_item_keys SET status = 'active', revoked_at = NULL, blob = $2, revision = $3 WHERE id = $1",
+        uuid.UUID(stale), b"DXE1" + b"\x00" * 96, 1,
+    )
 
     sql = MIGRATION_SQL.read_text()
+
+    later = [
+        ROOT / "infra" / "init" / "15_share_grant_snapshots.sql",
+        ROOT / "infra" / "init" / "16_share_key_history.sql",
+    ]
 
     async def apply_twice():
         conn = await asyncpg.connect(settings.database_url)
@@ -524,6 +572,13 @@ def test_the_migration_applies_twice_and_ends_shares_already_on_tombstones(clien
             first = await conn.fetchval("SELECT revoked_at FROM vault_item_keys WHERE id = $1", uuid.UUID(stale))
             await conn.execute(sql)
             second = await conn.fetchval("SELECT revoked_at FROM vault_item_keys WHERE id = $1", uuid.UUID(stale))
+            # A live database applies the files in numeric order and the last
+            # definition of each object is the one in force: put 018 and 019
+            # back, so this run ends in the production state (the revoke
+            # trigger that frees the stored copy, among the rest).
+            for path in later:
+                if path.exists():
+                    await conn.execute(path.read_text())
             return first, second
         finally:
             await conn.close()
