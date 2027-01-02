@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import logging
 import re
 import secrets
@@ -274,6 +275,37 @@ async def get_account_key(
     return JSONResponse(content=_account_key_payload(row), headers=_NO_STORE_HEADERS)
 
 
+@account_router.get("/account/share-key/history", tags=["Account key"])
+async def get_share_key_history(
+    identity: AccountIdentity = Depends(identity_reader),
+):
+    # The account's past share key pairs, newest first (NEX-138 §3). Only the
+    # account itself can read them: the wrapped private keys are what keep its
+    # old received shares openable after a rotation.
+    client = get_admin_client()
+    resp = await asyncio.to_thread(
+        lambda: client.table("account_share_key_history")
+        .select("recipient_key_id, public_key, share_privkey_wrapped, rotated_at")
+        .eq("user_id", identity.user_id)
+        .order("rotated_at", desc=True)
+        .execute()
+    )
+    history = []
+    for r in resp.data or []:
+        rotated_at = r.get("rotated_at")
+        if isinstance(rotated_at, datetime):
+            rotated_at = rotated_at.isoformat()
+        history.append(
+            {
+                "recipient_key_id": r["recipient_key_id"],
+                "public_key": r["public_key"],
+                "share_privkey_wrapped": r["share_privkey_wrapped"],
+                "rotated_at": rotated_at,
+            }
+        )
+    return JSONResponse(content={"history": history}, headers=_NO_STORE_HEADERS)
+
+
 @account_router.put("/account/key", tags=["Account key"])
 async def put_account_key(
     request: Request,
@@ -331,16 +363,52 @@ async def put_account_key(
     if prev is None or not _same_timestamp(prev, existing.get("updated_at")):
         raise HTTPException(status_code=409, detail={"code": "account_key_conflict"})
 
-    # A changed public key is a rotation: the old value is kept one version in
-    # previous_public_key, so a peer can tell that a key it cached was rotated.
-    # The same value again is not a rotation, and an absent value keeps the
-    # stored key (an old client's rewrap changes nothing). The share private
-    # key wrap is bound to the master key, which never changes, so an absent
-    # value keeps it too.
+    # A changed public key is a rotation (NEX-138 §3): the old pair (public
+    # key and wrapped private key) moves into the account's history and the
+    # row turns over, in one transaction, under the row lock — the CAS guard
+    # on updated_at rides inside the same RPC. A rotation must carry the
+    # matching new private key wrap: a public key without a private half
+    # would be unreadable on every device, so it is refused, never accepted
+    # the way a pre-NEX-138 rotation was. The same value again is not a
+    # rotation, and an absent value keeps the stored key (an old client's
+    # rewrap changes nothing); the share private key wrap is bound to the
+    # master key, which never changes.
     new_public_key = fields["public_key"]
     if new_public_key is not None and new_public_key != existing.get("public_key"):
-        update_values["public_key"] = new_public_key
-        update_values["previous_public_key"] = existing.get("public_key")
+        if fields["share_privkey_wrapped"] is None:
+            raise HTTPException(
+                status_code=400,
+                detail={"code": "share_key_wrap_required"},
+                headers=_NO_STORE_HEADERS,
+            )
+        answer = await asyncio.to_thread(
+            lambda: client.rpc(
+                "account_share_key_rotate",
+                {
+                    "p_user_id": identity.user_id,
+                    "p_prev_updated_at": existing["updated_at"],
+                    "p_new_public_key": new_public_key,
+                    "p_new_share_privkey_wrapped": fields["share_privkey_wrapped"],
+                },
+            ).execute()
+        )
+        try:
+            outcome = json.loads(answer.data) if isinstance(answer.data, str) else (answer.data or {})
+        except (TypeError, ValueError):
+            outcome = {}
+        if outcome.get("status") == "conflict" or outcome.get("status") == "not_found":
+            raise HTTPException(status_code=409, detail={"code": "account_key_conflict"})
+        if outcome.get("status") != "rotated":
+            logger.error(
+                "Account share key rotate failed for user_id=%s: %s",
+                identity.user_id, outcome,
+            )
+            raise HTTPException(status_code=500, detail="Failed to update account key")
+        logger.info("account share key rotated user_id=%s", identity.user_id)
+        row = await _fetch_account_key(client, identity.user_id)
+        if row is None:  # unreachable: the rotation above just updated this row
+            raise HTTPException(status_code=500, detail="Account key replaced but not found")
+        return JSONResponse(content=_account_key_payload(row), headers=_NO_STORE_HEADERS)
     if fields["share_privkey_wrapped"] is not None:
         update_values["share_privkey_wrapped"] = fields["share_privkey_wrapped"]
 

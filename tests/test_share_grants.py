@@ -10,6 +10,7 @@ answers 404, never 403.
 from __future__ import annotations
 
 import base64
+import hashlib
 import os
 import uuid
 
@@ -17,11 +18,17 @@ import asyncpg
 import pytest
 
 from core.config import settings
+from core.supabase import get_admin_client
 from tests.conftest import act_as, unique_ip
 
 
 def b64url(raw: bytes) -> str:
     return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def fingerprint_key(public_key: str) -> str:
+    """What the server's share_key_fingerprint computes for a canonical key."""
+    return b64url(hashlib.sha256(public_key.encode("ascii")).digest()[:16])
 
 
 def b64std(raw: bytes) -> str:
@@ -71,11 +78,65 @@ def put_item(client, vault_id) -> str:
     return item_id
 
 
-def grant(client, vault_id, item_id, username, wrap=None, **kwargs):
+def _one(db, table: str, select: str, column: str, value) -> dict | None:
+    """One row by an exact column, or None (a malformed uuid lands here too)."""
+    try:
+        rows = db.table(table).select(select).eq(column, value).limit(1).execute().data or []
+    except Exception:
+        return None
+    return rows[0] if rows else None
+
+
+def grant(client, vault_id, item_id, username, wrap=None, *, revision=None,
+          recipient_key_id=None, sender_public_key=None, request_id=None, **kwargs):
+    """POST one share grant with the full snapshot body (NEX-138). Whatever
+    the caller does not pin is completed from the database: the live
+    revision, the recipient's key id (the fingerprint of its stored public
+    key) and the sender's public key — which the grant route now requires,
+    so a caller without a share key gets one, the way a real sharer has one."""
+    db = get_admin_client()
+    owner = _one(db, "vaults", "user_id", "id", vault_id)
+    owner_id = owner["user_id"] if owner else None
+    key_row = _one(db, "account_keys", "public_key", "user_id", owner_id) if owner_id else None
+    if key_row and key_row.get("public_key"):
+        sender_public_key = sender_public_key or key_row["public_key"]
+    elif owner_id is not None and sender_public_key is None:
+        body = key_body(public_key=b64url(os.urandom(32)), share_privkey_wrapped=wrapped())
+        db.table("account_keys").insert({
+            "user_id": owner_id,
+            "kdf_id": "PBKDF2-SHA256",
+            "kdf_iterations": 600_000,
+            "salt": body["salt"],
+            "mk_wrapped_pass": body["mk_wrapped_pass"],
+            "mk_wrapped_recovery": body["mk_wrapped_recovery"],
+            "public_key": body["public_key"],
+            "share_privkey_wrapped": body["share_privkey_wrapped"],
+        }).execute()
+        sender_public_key = sender_public_key or body["public_key"]
+    if recipient_key_id is None:
+        profile = _one(db, "user_profiles", "user_id", "username", (username or "").strip().lower())
+        recipient_row = (
+            _one(db, "account_keys", "public_key", "user_id", profile["user_id"]) if profile else None
+        )
+        recipient_key_id = (
+            fingerprint_key(recipient_row["public_key"])
+            if recipient_row and recipient_row.get("public_key")
+            else fingerprint_key(b64url(os.urandom(32)))
+        )
+    if revision is None:
+        item_row = _one(db, "vault_items", "revision", "id", item_id)
+        revision = item_row["revision"] if item_row else 1
     headers = {**unique_ip(), **kwargs.pop("headers", {})}
     return client.post(
         f"/api/vaults/{vault_id}/items/{item_id}/shares",
-        json={"username": username, "wrap": wrap or wrapped()},
+        json={
+            "username": username,
+            "revision": revision,
+            "recipient_key_id": recipient_key_id,
+            "sender_public_key": sender_public_key or b64url(os.urandom(32)),
+            "wrap": wrap or wrapped(),
+            "request_id": request_id or uuid.uuid4().hex,
+        },
         headers=headers,
         **kwargs,
     )
@@ -182,7 +243,11 @@ def test_grant_misses(client, seed):
     # resolve at all: a keyless owner hits the same 404 as everyone else.
     act_as(owner)
     owner_name = seed.username(owner)
-    assert _put_key(client, key_body(public_key=b64url(os.urandom(32)))).status_code == 201
+    # The owner's share key already exists: the grant helper created it when
+    # the owner's first grant went out without one, so this is a read, not a
+    # create (a create would answer 409 account_key_conflict here).
+    owner_key = seed.db.table("account_keys").select("public_key").eq("user_id", owner.id).limit(1).execute().data
+    assert owner_key, "the grant helper should have given the owner a share key"
     self_grant = grant(client, vault["id"], item_id, owner_name)
     assert self_grant.status_code == 400
     assert self_grant.json()["detail"] == {"code": "self_share_not_allowed"}
@@ -422,9 +487,13 @@ def test_the_grant_table_has_no_plaintext_columns(client, seed):
         finally:
             await conn.close()
         names = {r["column_name"] for r in columns}
+        # NEX-138 added the snapshot columns: the pinned version's bytes
+        # (blob — ciphertext only, like every other container), its revision
+        # and the ids the wrap was made for. Still no plaintext column.
         assert names == {
             "id", "vault_id", "item_id", "granter_id", "recipient_id",
             "wrap", "status", "created_at", "revoked_at",
+            "blob", "revision", "recipient_key_id", "sender_public_key", "request_id",
         }
 
     asyncio.run(probe())

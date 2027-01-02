@@ -64,7 +64,12 @@ def test_lookup_serves_key_and_previous_after_a_rotation(client, seed):
     assert _put_key(client, key_body(public_key=first)).status_code == 201
     current = client.get("/api/account/key").json()["updated_at"]
     second = b64url(os.urandom(32))
-    swapped = _put_key(client, {**key_body(), "public_key": second, "prev_updated_at": current})
+    # A rotation must carry the matching new wrapped private key (NEX-138 §3).
+    swapped = _put_key(
+        client,
+        {**key_body(), "public_key": second, "share_privkey_wrapped": b64url(os.urandom(60)),
+         "prev_updated_at": current},
+    )
     assert swapped.status_code == 200, swapped.text
 
     requester = seed.user()
@@ -242,7 +247,12 @@ def test_the_lookup_serves_previous_public_key_as_stored_comparison_only(client,
     current = client.get("/api/account/key").json()["updated_at"]
     rotated = client.put(
         "/api/account/key",
-        json={**key_body(), "public_key": b64url(os.urandom(32)), "prev_updated_at": current},
+        json={
+            **key_body(),
+            "public_key": b64url(os.urandom(32)),
+            "share_privkey_wrapped": b64url(os.urandom(60)),
+            "prev_updated_at": current,
+        },
         headers=unique_ip(),
     )
     assert rotated.status_code == 200, rotated.text

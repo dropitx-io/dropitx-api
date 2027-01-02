@@ -1,17 +1,25 @@
-"""Share grants (Stage 3 A3): read-only access to one vault item for one recipient.
+"""Share grants (Stage 3 A3): read-only access to one version of one vault
+item for one recipient.
 
-The sender's client wraps the item's data key under the recipient's share
-public key (fetched from the A2 lookup) and posts that opaque blob here; the
-server stores it and nothing else — there is no plaintext column. Reads are
-one direction: the recipient's incoming list and item fetch answer only while
-the grant is active, so a revoke stops the next pull (advisory until a DEK
-rotation ships — the recipient may hold plaintext already read).
+A grant pins one version (NEX-138, D1: a shared note stays as it was when it
+was shared). The create body carries the version the client saw (revision),
+the recipient's key id its wrap was made for, the sender's own public key
+and an idempotency key; one transaction checks the owner, the live revision,
+both share keys and the limits, then stores the wrap, a copy of the
+container's bytes and those ids together. The stored copy counts against the
+sharer's storage. The wrap itself is opaque — canonical base64url of exactly
+60 bytes; what the two clients make of it is the DXE1 share wrap
+(docs/e2ee-share-wrap.md, with its test vectors).
 
-- POST   /api/vaults/{vault_id}/items/{item_id}/shares              grant {username, wrap}
+Reads are one direction: the recipient's incoming list and item fetch answer
+only while the grant is active, so a revoke stops the next pull (a recipient
+that already opened a share cannot be made to forget it).
+
+- POST   /api/vaults/{vault_id}/items/{item_id}/shares              grant {username, revision, recipient_key_id, sender_public_key, wrap, request_id}
 - GET    /api/vaults/{vault_id}/items/{item_id}/shares              the item's grants (owner, paged)
-- DELETE /api/vaults/{vault_id}/items/{item_id}/shares/{grant_id}   revoke (owner, idempotent)
+- DELETE /api/vaults/{vault_id}/items/{item_id}/shares/{grant_id}   revoke (owner, idempotent; frees the stored copy)
 - GET    /api/share-grants/incoming                                 grants granted to me (active, paged)
-- GET    /api/share-grants/{grant_id}/item                          the granted container (active)
+- GET    /api/share-grants/{grant_id}/item                          the granted snapshot (active)
 
 Every vault, item or grant that is not the caller's answers 404, never 403:
 ids are capability-shaped and an answer must not confirm existence. The wrap
@@ -48,6 +56,7 @@ from app.internal.e2ee import (
     identity_writer,
 )
 from app.internal.share_keys import resolve_share_target
+from app.internal.storage import StorageLimitExceeded
 from app.internal.vaults import _parse_limit
 from core.db import db_error
 from core.rate_limit import (
@@ -74,6 +83,11 @@ MAX_ACTIVE_SHARES_PER_RECIPIENT = 100
 # What vault_grant_item refuses, as the answer.
 _GRANT_REFUSALS = {
     "not_found": (404, _NOT_FOUND),
+    "sender_key_missing": (409, {"code": "sender_key_missing"}),
+    "sender_key_changed": (409, {"code": "sender_key_changed"}),
+    "recipient_key_changed": (409, {"code": "recipient_key_changed"}),
+    "revision_conflict": (409, {"code": "revision_conflict"}),
+    "request_id_conflict": (409, {"code": "request_id_conflict"}),
     "exists": (409, {"code": "grant_exists"}),
     "limit_total": (409, {"code": "share_limit_total"}),
     "limit_per_recipient": (409, {"code": "share_limit_per_recipient"}),
@@ -82,7 +96,11 @@ _GRANT_REFUSALS = {
 
 class GrantRequest(BaseModel):
     username: str
+    revision: int
+    recipient_key_id: str
+    sender_public_key: str
     wrap: str
+    request_id: str
 
 
 def _uuid_or_none(value: str) -> str | None:
@@ -239,6 +257,12 @@ async def grant_item(
     # decode_b64url raises 400 on any violation; the row stores the canonical
     # string the client sent (decode_b64url itself answers the decoded bytes).
     decode_b64url(body.wrap, expected_len=60, field="wrap")
+    decode_b64url(body.sender_public_key, expected_len=32, field="sender_public_key")
+    decode_b64url(body.recipient_key_id, expected_len=16, field="recipient_key_id")
+    if isinstance(body.revision, bool) or body.revision < 1:
+        raise _bad("invalid_revision", "revision must be an integer of at least 1")
+    if not 1 <= len(body.request_id) <= 128:
+        raise _bad("invalid_request_id", "request_id must be 1 to 128 characters")
     wrap_stored = body.wrap
 
     client = get_admin_client()
@@ -270,7 +294,11 @@ async def grant_item(
                     "p_vault_id": vault_uuid,
                     "p_item_id": item_uuid,
                     "p_recipient_id": recipient_id,
+                    "p_revision": body.revision,
+                    "p_sender_public_key": body.sender_public_key,
+                    "p_recipient_key_id": body.recipient_key_id,
                     "p_wrap": wrap_stored,
+                    "p_request_id": body.request_id,
                     "p_max_total": MAX_ACTIVE_SHARES_PER_SHARER,
                     "p_max_per_recipient": MAX_ACTIVE_SHARES_PER_RECIPIENT,
                 },
@@ -280,6 +308,24 @@ async def grant_item(
         logger.error("share grant failed for user=%s: %s", identity.user_id, db_error(exc))
         raise HTTPException(status_code=500, detail={"code": "grant_failed"}, headers=_NO_STORE) from exc
     row = json.loads(answer.data) if isinstance(answer.data, str) else (answer.data or {})
+    if row.get("status") == "replayed":
+        # An idempotent retry: the first grant, with its real status.
+        logger.info("share grant replayed user=%s grant=%s", identity.user_id, row.get("id"))
+        return JSONResponse(
+            status_code=200,
+            content={
+                "id": row.get("id"),
+                "vault_id": vault_uuid,
+                "item_id": item_uuid,
+                "username": (body.username or "").strip().lower(),
+                "status": row.get("grant_status"),
+            },
+            headers=_NO_STORE,
+        )
+    if row.get("status") == "storage_limit":
+        raise StorageLimitExceeded(
+            int(row.get("used_bytes") or 0), int(row.get("limit_bytes") or 0)
+        )
     if row.get("status") != "created":
         status_code, detail = _GRANT_REFUSALS.get(row.get("status"), (500, {"code": "grant_failed"}))
         raise HTTPException(status_code=status_code, detail=detail, headers=_NO_STORE)
@@ -404,7 +450,7 @@ async def revoke_grant(
         revoked_at = datetime.now(timezone.utc).isoformat()
         await asyncio.to_thread(
             lambda: client.table("vault_item_keys")
-            .update({"status": "revoked", "revoked_at": revoked_at})
+            .update({"status": "revoked", "revoked_at": revoked_at, "blob": None})
             .eq("id", grant_uuid)
             .execute()
         )
@@ -461,10 +507,10 @@ async def granted_item(grant_id: str, identity: AccountIdentity = Depends(identi
 
     client = get_admin_client()
 
-    def read() -> tuple[list[dict], list[dict]]:
+    def read() -> tuple[list[dict], bool]:
         grants = (
             client.table("vault_item_keys")
-            .select("vault_id, item_id, wrap")
+            .select("vault_id, item_id, revision, recipient_key_id, sender_public_key, wrap, blob")
             .eq("id", grant_uuid)
             .eq("recipient_id", identity.user_id)
             .eq("status", "active")
@@ -473,31 +519,40 @@ async def granted_item(grant_id: str, identity: AccountIdentity = Depends(identi
         )
         grant_rows = grants.data or []
         if not grant_rows:
-            return [], []
+            return [], False
         items = (
             client.table("vault_items")
-            .select("revision, blob, deleted")
+            .select("deleted")
             .eq("vault_id", grant_rows[0]["vault_id"])
             .eq("id", grant_rows[0]["item_id"])
             .limit(1)
             .execute()
         )
-        return grant_rows, items.data or []
+        item_rows = items.data or []
+        # The content is the pinned version from the grant row, never the
+        # live item: an edit after the share changes nothing here. A delete
+        # of the item ends the grant (the trigger revokes); the tombstone is
+        # refused on its own too, so a deleted note answers 404 whatever the
+        # grant row says.
+        return grant_rows, bool(item_rows) and not item_rows[0]["deleted"]
 
     try:
-        grant_rows, item_rows = await asyncio.to_thread(read)
+        grant_rows, item_live = await asyncio.to_thread(read)
     except Exception as exc:
         logger.error("granted item failed for user=%s: %s", identity.user_id, db_error(exc))
         raise HTTPException(status_code=500, detail={"code": "grant_failed"}, headers=_NO_STORE) from exc
-    # A delete revokes the item's grants; the tombstone is refused here as well.
-    if not grant_rows or not item_rows or item_rows[0]["deleted"]:
+    if not grant_rows or not item_live:
         raise HTTPException(status_code=404, detail=_NOT_FOUND, headers=_NO_STORE)
-    blob = bytes(item_rows[0]["blob"])
+    row = grant_rows[0]
+    blob = bytes(row["blob"])
     return JSONResponse(
         status_code=200,
         content={
-            "revision": item_rows[0]["revision"],
-            "wrap": grant_rows[0]["wrap"],
+            "item_id": row["item_id"],
+            "revision": row["revision"],
+            "recipient_key_id": row["recipient_key_id"],
+            "sender_public_key": row["sender_public_key"],
+            "wrap": row["wrap"],
             "blob": base64.b64encode(blob).decode("ascii"),
         },
         headers=_NO_STORE,
