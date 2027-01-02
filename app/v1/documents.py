@@ -533,6 +533,14 @@ async def update_document(
             new_row = (toggled.data or [None])[0]
             if new_row is None:
                 raise HTTPException(status_code=500, detail="Failed to update document")
+            # NEX-157: the preview's removal follows the write. The preview
+            # maker is fire-and-forget (app/internal/upload.py): one that
+            # stores after an earlier removal re-reads the still-public row
+            # and keeps its preview; after the write its own re-read sees the
+            # private row (core/thumbnail.py) and one stored before is
+            # removed here.
+            if body.is_private and new_row.get("storage_path"):
+                await remove_thumbnail(new_row["storage_path"])
             response.headers["ETag"] = etag_for(new_row)
             return _to_response(new_row, "")
 
@@ -623,6 +631,13 @@ async def update_document(
             raise content_gone_410()
         if attempt == attempts - 1:
             raise revision_conflict(await current_revision(client, row["id"]))
+
+    # NEX-157: a public preview may exist only while the share is unprotected
+    # and live (core/thumbnail.py), and is_private hides the share from
+    # everyone but its owner (app/public/_share_auth.py). The removal follows
+    # the write, for the reason spelled out on the encrypted branch above.
+    if body.is_private and updated.get("storage_path"):
+        await remove_thumbnail(updated["storage_path"])
 
     if body.content:
         # A retire that ran after the switch may have read the row before it:
